@@ -1,5 +1,5 @@
 //! The mixer itself. No devices in here: audio goes in, mixes come out.
-use crate::dsp::{db, dynamics::*, eq::EqChain, from_db, noise::*, spatial::Virtualizer};
+use crate::dsp::{db, dynamics::*, eq::EqChain, feedback::HowlGuard, from_db, noise::*, spatial::Virtualizer};
 use crate::params::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,11 @@ pub struct Shared {
     tap: Mutex<Vec<f32>>,
     pub gate_open: AtomicBool,
     pub gate_level: AtomicU32,
+    pub dewhine: AtomicBool,
+    /// Loudness of the whine being removed from the mic.
+    pub whine: AtomicU32,
+    /// How far "Hear yourself" is turned down to stop a howl; 1 is not at all.
+    pub howl_ceiling: AtomicU32,
 }
 
 pub const MASTER_METER: usize = CHANNELS + 1;
@@ -26,6 +31,9 @@ pub const STREAM_METER: usize = CHANNELS + 2;
 impl Shared {
     pub fn new(p: Params) -> Arc<Self> {
         Arc::new(Self {
+            dewhine: AtomicBool::new(p.mic.dewhine),
+            whine: AtomicU32::new(0),
+            howl_ceiling: AtomicU32::new(1f32.to_bits()),
             params: Mutex::new(Arc::new(p)),
             version: AtomicU32::new(1),
             meters: Default::default(),
@@ -37,6 +45,7 @@ impl Shared {
     }
 
     pub fn set_params(&self, p: &Params) {
+        self.dewhine.store(p.mic.dewhine, Relaxed);
         *self.params.lock().unwrap() = Arc::new(p.clone());
         self.version.fetch_add(1, Relaxed);
     }
@@ -90,6 +99,9 @@ struct MicFx {
     gate: NoiseGate,
     comp: Compressor,
     smart: SmartVolume,
+    guard: HowlGuard,
+    side_was: f32,
+    side: Vec<f32>,
 }
 
 /// Glides between gain settings so faders never click.
@@ -224,7 +236,19 @@ impl Engine {
         self.shared.meter(MIC, &b.mic, m.out.gain());
         self.to_mic_out.add(m.out.gain(), &b.mic, &mut b.mic_out);
         let side = if m.sidetone.on { m.sidetone.amount * m.sidetone.amount } else { 0.0 };
-        self.to_monitor[MIC].add(side, &b.mic, &mut b.monitor);
+        if side < fx.side_was {
+            fx.guard.reset();
+        }
+        fx.side_was = side;
+        if side > 0.0 {
+            fx.side.clear();
+            fx.side.extend_from_slice(&b.mic);
+            fx.guard.process(&mut fx.side);
+            self.to_monitor[MIC].add(side, &fx.side, &mut b.monitor);
+        } else {
+            self.to_monitor[MIC].add(0.0, &b.mic, &mut b.monitor);
+        }
+        self.shared.howl_ceiling.store(fx.guard.ceiling().to_bits(), Relaxed);
         let stream = if p.streamer_mode { m.stream.gain() } else { 0.0 };
         self.to_stream[MIC].add(stream, &b.mic, &mut b.stream);
 

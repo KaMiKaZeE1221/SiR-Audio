@@ -1,8 +1,10 @@
 pub mod dynamics;
 pub mod eq;
+pub mod feedback;
 pub mod noise;
 pub mod ring;
 pub mod spatial;
+pub mod whine;
 
 pub const RATE: f32 = 48_000.0;
 

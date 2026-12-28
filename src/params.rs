@@ -186,6 +186,8 @@ pub struct Mic {
     /// Hearing yourself.
     pub sidetone: Toggle,
     pub gain_db: f32,
+    /// Remove the whine that USB microphones pick up.
+    pub dewhine: bool,
     pub eq: Eq,
     pub gate: Gate,
     pub denoise: Toggle,
@@ -204,6 +206,7 @@ impl Default for Mic {
             stream: Fader::default(),
             sidetone: Toggle { on: false, amount: 0.5 },
             gain_db: 0.0,
+            dewhine: true,
             eq: Eq::default(),
             gate: Gate::default(),
             denoise: Toggle { on: true, amount: 0.8 },

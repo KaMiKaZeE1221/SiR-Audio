@@ -7,6 +7,7 @@ use super::process::{parents, ProcessRef};
 use super::{devices, policy, stream::*};
 use crate::config::*;
 use crate::dsp::ring::{self, Reader, Writer};
+use crate::dsp::whine::WhineFilter;
 use crate::engine::{Block, Engine};
 use crate::params::CHANNELS;
 use crate::routing::capture_roots;
@@ -78,6 +79,28 @@ fn render_worker(id: String, mut from: Reader) -> Worker {
             from.add_to(&mut buf);
             out.write(&buf)?;
         }
+        Ok(())
+    })
+}
+
+/// The whine has to go before the ring, which bends its pitch.
+fn mic_worker(state: Arc<State>, id: String, mut to: Writer) -> Worker {
+    Worker::new(move |stop| {
+        let shared = &state.shared;
+        let mut cap = Capture::input(Some(&id))?;
+        let (mut buf, mut filter) = (Vec::new(), WhineFilter::default());
+        while !stop.load(Relaxed) {
+            buf.clear();
+            cap.read(&mut buf, 100)?;
+            if shared.dewhine.load(Relaxed) {
+                filter.process(&mut buf);
+                shared.whine.store(filter.level().to_bits(), Relaxed);
+            } else {
+                shared.whine.store(0, Relaxed);
+            }
+            to.push(&buf);
+        }
+        shared.whine.store(0, Relaxed);
         Ok(())
     })
 }
@@ -225,15 +248,14 @@ impl Live {
         })
     }
 
-    fn sync_devices(&mut self, c: &Config) {
+    fn sync_devices(&mut self, state: &Arc<State>, c: &Config) {
         let want = |d: &Option<DeviceRef>| d.as_ref().map(|d| d.id.clone());
         let id = want(&c.devices.mic);
         if self.mic.as_ref().map(|m| &m.0) != id.as_ref() {
             self.mic = id.map(|id| {
                 let (w, r) = ring::pair(BUFFER);
                 let _ = self.patches.send(Patch::Mic(Some(r)));
-                let device = id.clone();
-                (id, capture_worker(move || Capture::input(Some(&device)), w))
+                (id.clone(), mic_worker(state.clone(), id, w))
             });
             if self.mic.is_none() {
                 let _ = self.patches.send(Patch::Mic(None));
@@ -484,7 +506,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         let seen = look(&mut names);
         if let Ok(r) = &routing {
             if let Some(l) = &mut live {
-                l.sync_devices(&c);
+                l.sync_devices(state, &c);
                 l.sync_apps(state, r, &c, &seen);
             }
             if !c.moved.is_empty() {
