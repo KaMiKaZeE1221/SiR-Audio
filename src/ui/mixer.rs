@@ -5,6 +5,15 @@ use super::*;
 /// What is being dragged: an exe name.
 struct Dragged(String);
 
+/// Closed apps that still have to be put back.
+fn waiting(c: &Config) -> String {
+    let names: Vec<_> = c.moved.keys().map(|p| p.rsplit('\\').next().unwrap_or(p).trim_end_matches(".exe")).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(" Still to go back to their old output: {}. Open them while SiR Audio is running and it does that by itself.", names.join(", "))
+}
+
 impl App {
     pub(super) fn mixer(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
         ui.horizontal(|ui| {
@@ -105,7 +114,7 @@ impl App {
                 Some(p) => p.to_string(),
                 None => {
                     let n = |d: &Option<DeviceRef>| d.as_ref().map_or(String::new(), |d| d.name.clone());
-                    format!("Ready. You'll listen on {}. The mixer will use {} behind the scenes and mute it.", n(&c.devices.output), n(&c.devices.spare))
+                    format!("Ready. You'll listen on {}. The mixer will use {} behind the scenes and mute it.{}", n(&c.devices.output), n(&c.devices.spare), waiting(c))
                 }
             }
         } else if status.other_mixer {
@@ -151,7 +160,7 @@ impl App {
             }
         }
         let hint = if app.stuck {
-            format!("{name} picks its own output. Set its output to Default in its own settings, then restart it.")
+            format!("{name} is still playing on its old output. Restart it. If that doesn't help, set its output to Default in its own settings.")
         } else {
             format!("{name}: drag it to another channel")
         };

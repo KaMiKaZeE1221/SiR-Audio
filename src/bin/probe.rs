@@ -14,7 +14,7 @@ fn main() {
 
 #[cfg(windows)]
 mod win {
-    use sir_audio::win::{devices, policy::{forget, AppRouting}, stream::*};
+    use sir_audio::win::{devices, policy::AppRouting, stream::*};
     use std::fmt::Write;
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
@@ -122,16 +122,34 @@ mod win {
             v.join(" | ")
         };
         let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
-        for kind in ["modern", "classic"] {
-            let _ = writeln!(log, "--- {kind} app");
+        let names = |c: &sir_audio::config::AppChoice| {
+            c.iter().map(|d| d.as_deref().map_or("default".into(), name_of)).collect::<Vec<_>>().join(", ")
+        };
+        // Stands in for an output the user had already chosen for an app.
+        let chosen = outputs.iter().find(|d| d.id != park.id && default.as_deref() != Some(&d.id));
+        for (kind, earlier) in [("modern", None), ("modern", chosen), ("classic", None)] {
+            let _ = writeln!(log, "--- {kind} app, earlier choice: {}", earlier.map_or("none", |d| &d.name));
             let mut child = spawn(kind);
             let pid = child.id();
             wait(1000);
+            if let Some(d) = earlier {
+                let _ = writeln!(log, "choose hr={:?}", routing.set(pid, Some(&d.id)));
+                wait(500);
+            }
             let _ = writeln!(log, "starts on: {}", place(pid));
+            let before = match routing.choice(pid) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = writeln!(log, "can't read the current choice: {e:?}");
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
+                }
+            };
+            let _ = writeln!(log, "choice before: {}", names(&before));
             if let Ok(mut c) = Capture::process(pid) {
                 let _ = writeln!(log, "level before routing:  {}", level(&mut c));
-                let _ = writeln!(log, "route hr={:?} readback={:?}", routing.set(pid, Some(&park.id)),
-                    routing.get(pid).map(|d| d.map(|d| name_of(&d))));
+                let _ = writeln!(log, "route hr={:?} readback={:?}", routing.set(pid, Some(&park.id)), routing.choice(pid).map(|c| names(&c)));
                 wait(500);
                 let _ = writeln!(log, "0.5 s after routing: {}", place(pid));
                 let _ = writeln!(log, "spare muted:           {}", level(&mut c));
@@ -141,17 +159,20 @@ mod win {
             }
             let _ = child.kill();
             let _ = child.wait();
+            let _ = writeln!(log, "put back while closed: {}", routing.restore(pid, &before));
             let mut child = spawn(kind);
             wait(1000);
             let _ = writeln!(log, "relaunch starts on: {}", place(child.id()));
+            let _ = writeln!(log, "put back while running: {}", routing.restore(child.id(), &before));
+            wait(500);
+            let _ = writeln!(log, "0.5 s after putting back: {}", place(child.id()));
             let _ = child.kill();
             let _ = child.wait();
-            let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
-            let _ = writeln!(log, "records removed while closed: {}", forget(&[me], &park.id));
             let mut child = spawn(kind);
             wait(1000);
-            let _ = writeln!(log, "relaunch after removal starts on: {}", place(child.id()));
-            let _ = writeln!(log, "clear while running hr={:?}", routing.set(child.id(), None));
+            let _ = writeln!(log, "next launch starts on: {}", place(child.id()));
+            // Leave nothing chosen for the test sound.
+            let _ = writeln!(log, "clear hr={:?}", routing.set(child.id(), None));
             let _ = child.kill();
             let _ = child.wait();
         }

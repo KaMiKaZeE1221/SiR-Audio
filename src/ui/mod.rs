@@ -168,6 +168,7 @@ impl App {
             // parts it owns are kept from there.
             self.state.edit(|live| {
                 c.undo = live.undo.clone();
+                c.moved = live.moved.clone();
                 if live.params != before.params {
                     c.params = live.params.clone();
                 }

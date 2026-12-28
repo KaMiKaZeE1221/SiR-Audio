@@ -13,7 +13,9 @@ A Sonar-style audio mixer for Windows, written in Rust with a native Rust window
 
 ## How it works without a driver
 
-Windows can send each app to a chosen output. SiR Audio sends your apps to a *spare* output (one you don't listen on), keeps it muted, records each app from there, processes it, and plays the mix on your headphones. Everything is put back when the mixer stops.
+Windows can send each app to a chosen output. SiR Audio sends your apps to a *spare* output (one you don't listen on), keeps it muted, records each app from there, processes it, and plays the mix on your headphones. When the mixer stops, each app gets back the output it had before.
+
+Windows only lets an app be put back while it is open. Apps you closed while the mixer was on are put back the next time you open them with SiR Audio running (the mixer can be off). The window lists the ones still waiting.
 
 Sending the processed mic or the stream mix to *other apps* does need a virtual cable, such as VB-CABLE.
 

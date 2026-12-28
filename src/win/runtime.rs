@@ -153,7 +153,6 @@ struct Live {
     patches: mpsc::Sender<Patch>,
     running: Arc<AtomicBool>,
     taken: HashMap<u32, Taken>,
-    routing: policy::AppRouting,
     mic: Option<(String, Worker)>,
     mic_out: Option<(String, Worker)>,
     stream_out: Option<(String, Worker)>,
@@ -205,12 +204,10 @@ impl Live {
         let (Some(output), Some(spare)) = (&c.devices.output, &c.devices.spare) else {
             return Err("Choose your devices in Settings first.".into());
         };
-        let routing = policy::AppRouting::new()
-            .map_err(|e| format!("This version of Windows won't let apps be moved between outputs ({:#010x}).", e.0))?;
         let was_muted = devices::endpoint_muted(&spare.id).map_err(|_| format!("{} isn't connected.", spare.name))?;
         // Written down first, so that a crash can always be undone.
         state.edit(|c| {
-            c.undo = Some(Undo { spare_id: spare.id.clone(), spare_was_muted: was_muted, exe_paths: Vec::new() });
+            c.undo = Some(Undo { spare_id: spare.id.clone(), spare_was_muted: was_muted });
         });
         state.save(true);
         devices::set_endpoint_mute(&spare.id, true).map_err(|e| format!("Couldn't mute {}: {e}", spare.name))?;
@@ -222,7 +219,6 @@ impl Live {
             patches,
             running,
             taken: HashMap::new(),
-            routing,
             mic: None,
             mic_out: None,
             stream_out: None,
@@ -263,41 +259,23 @@ impl Live {
     }
 
     fn release(&mut self, pid: u32) {
-        if let Some(t) = self.taken.remove(&pid) {
+        if self.taken.remove(&pid).is_some() {
             let _ = self.patches.send(Patch::RemoveApp(pid));
-            if t.process.running() {
-                let _ = self.routing.set(pid, None);
-            }
         }
     }
 
-    fn sync_apps(&mut self, state: &State, c: &Config, seen: &[Seen]) {
+    fn sync_apps(&mut self, state: &State, routing: &policy::AppRouting, c: &Config, seen: &[Seen]) {
         let now = Instant::now();
         for s in seen {
             let Some(channel) = c.channel_for(&s.exe) else {
-                if let Some(t) = self.taken.get(&s.pid) {
-                    let path = t.process.path();
-                    self.release(s.pid);
-                    if let Some(p) = path {
-                        policy::forget(&[p], &self.spare);
-                    }
-                }
+                self.release(s.pid);
                 continue;
             };
             let fresh = self.taken.get(&s.pid).is_none_or(|t| !t.process.running());
             if fresh {
                 self.release(s.pid);
                 let Some(process) = ProcessRef::open(s.pid) else { continue };
-                let known = state.get().undo.is_some_and(|u| u.exe_paths.contains(&s.path));
-                if !known {
-                    state.edit(|c| {
-                        if let Some(u) = &mut c.undo {
-                            u.exe_paths.push(s.path.clone());
-                        }
-                    });
-                    state.save(true);
-                }
-                let _ = self.routing.set(s.pid, Some(&self.spare));
+                send_to_spare(state, routing, s, &self.spare);
                 self.taken.insert(s.pid, Taken {
                     process,
                     exe: s.exe.clone(),
@@ -316,7 +294,7 @@ impl Live {
             // app insists on its own choice. Capturing it would play it twice.
             let elsewhere = s.places.iter().any(|p| *p != self.spare);
             if elsewhere && now - t.last_try > Duration::from_secs(2) {
-                let _ = self.routing.set(s.pid, Some(&self.spare));
+                send_to_spare(state, routing, s, &self.spare);
                 t.last_try = now;
             }
             t.stuck = elsewhere && now - t.since > Duration::from_secs(3);
@@ -350,19 +328,62 @@ impl Live {
         }
     }
 
-    fn stop(mut self, state: &State) {
-        for pid in self.taken.keys().copied().collect::<Vec<_>>() {
-            self.release(pid);
-        }
-        undo(state);
+    fn stop(self, state: &State, routing: &policy::AppRouting) {
+        let mut running: Vec<(u32, String)> = self.taken.iter()
+            .filter(|(_, t)| t.process.running())
+            .filter_map(|(pid, t)| Some((*pid, t.process.path()?))).collect();
+        running.extend(look(&mut HashMap::new()).into_iter().filter(|s| !self.taken.contains_key(&s.pid)).map(|s| (s.pid, s.path)));
+        put_back(state, routing, &running, |_| false);
+        unmute_spare(state);
         drop(self.mixer);
     }
 }
 
-/// Puts Windows back the way it was. Safe to call at any time.
-fn undo(state: &State) {
+/// Moves an app, after writing down what it used before.
+fn send_to_spare(state: &State, routing: &policy::AppRouting, s: &Seen, spare: &str) {
+    if !state.get().moved.contains_key(&s.path) {
+        // Without knowing the old choice there would be no way back.
+        let Ok(before) = routing.choice(s.pid) else { return };
+        state.edit(|c| c.moved.insert(s.path.clone(), before));
+        state.save(true);
+    }
+    let _ = routing.set(s.pid, Some(spare));
+}
+
+/// Gives running apps their old output again, except those to `keep`. The rest
+/// stay on the list, because Windows refuses to change apps that are closed.
+fn put_back(state: &State, routing: &policy::AppRouting, running: &[(u32, String)], keep: impl Fn(&str) -> bool) {
+    for (path, before) in state.get().moved {
+        if keep(&exe_of(&path)) {
+            continue;
+        }
+        let mut done = false;
+        for (pid, _) in running.iter().filter(|r| r.1 == path) {
+            done |= routing.restore(*pid, &before);
+        }
+        if done {
+            state.edit(|c| c.moved.remove(&path));
+            state.save(true);
+        }
+    }
+}
+
+/// Forgets apps that were uninstalled or updated to a new folder.
+fn drop_missing(state: &State) {
+    let missing = |p: &str| {
+        let p = std::path::Path::new(p);
+        let drive_present = p.ancestors().last().is_some_and(|root| root.exists());
+        drive_present && matches!(p.try_exists(), Ok(false))
+    };
+    let gone: Vec<String> = state.get().moved.into_keys().filter(|p| missing(p)).collect();
+    if !gone.is_empty() {
+        state.edit(|c| gone.iter().for_each(|p| drop(c.moved.remove(p))));
+    }
+}
+
+/// Safe to call at any time.
+fn unmute_spare(state: &State) {
     let Some(u) = state.get().undo else { return };
-    policy::forget(&u.exe_paths, &u.spare_id);
     if !u.spare_was_muted {
         let _ = devices::set_endpoint_mute(&u.spare_id, false);
     }
@@ -406,7 +427,9 @@ pub fn shut_down(state: &State) {
 
 fn control(state: &Arc<State>, stop: &AtomicBool) {
     // Left over from a crash or a power cut.
-    undo(state);
+    unmute_spare(state);
+    let routing = policy::AppRouting::new()
+        .map_err(|e| format!("This version of Windows won't let apps be moved between outputs ({:#010x}).", e.0));
     let mut live: Option<Live> = None;
     let mut started_with = Devices::default();
     let mut names = HashMap::new();
@@ -420,7 +443,9 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         let moved = c.devices.output != started_with.output || c.devices.spare != started_with.spare;
         let wanted = c.running && c.device_problem().is_none();
         if live.is_some() && (!wanted || moved) {
-            live.take().unwrap().stop(state);
+            if let (Some(l), Ok(r)) = (live.take(), &routing) {
+                l.stop(state, r);
+            }
         }
         if !c.running || moved {
             error = None;
@@ -428,22 +453,28 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         }
         if wanted && live.is_none() && Instant::now() >= retry {
             started_with = c.devices.clone();
-            match Live::start(state, &c) {
+            match routing.as_ref().map_err(Clone::clone).and_then(|_| Live::start(state, &c)) {
                 Ok(l) => {
                     live = Some(l);
                     error = None;
                 }
                 Err(e) => {
-                    undo(state);
+                    unmute_spare(state);
                     error = Some(e);
                     retry = Instant::now() + Duration::from_secs(3);
                 }
             }
         }
         let seen = look(&mut names);
-        if let Some(l) = &mut live {
-            l.sync_devices(&c);
-            l.sync_apps(state, &c, &seen);
+        if let Ok(r) = &routing {
+            if let Some(l) = &mut live {
+                l.sync_devices(&c);
+                l.sync_apps(state, r, &c, &seen);
+            }
+            if !c.moved.is_empty() {
+                let running: Vec<_> = seen.iter().map(|s| (s.pid, s.path.clone())).collect();
+                put_back(state, r, &running, |exe| live.is_some() && c.channel_for(exe).is_some());
+            }
         }
 
         let mut apps: Vec<AppInfo> = Vec::new();
@@ -460,6 +491,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         apps.sort_by_key(|a| a.exe.to_lowercase());
         if slow.elapsed() > Duration::from_secs(2) {
             slow = Instant::now();
+            drop_missing(state);
             other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
             let (outs, ins) = (list_devices(false), list_devices(true));
             let mut st = state.status.lock().unwrap();
@@ -479,7 +511,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         state.save(false);
         sleep(Duration::from_millis(200));
     }
-    if let Some(l) = live {
-        l.stop(state);
+    if let (Some(l), Ok(r)) = (live, &routing) {
+        l.stop(state, r);
     }
 }

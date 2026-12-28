@@ -1,8 +1,12 @@
 //! Per-app output selection: the same (undocumented) interface behind the
 //! "App volume and device preferences" page in Windows Settings.
+//!
+//! Windows remembers the choice per exe after the app closes. It can only be
+//! changed while the app runs: a process that has exited is refused, and the
+//! audio service ignores edits to its registry records until it restarts.
 use std::ffi::c_void;
-use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::System::Registry::*;
+use crate::config::AppChoice;
+use windows::core::{GUID, HRESULT, HSTRING, PCWSTR};
 
 #[link(name = "combase.dll", kind = "raw-dylib", modifiers = "+verbatim")]
 extern "system" {
@@ -28,6 +32,7 @@ const RENDER: i32 = 0;
 const CONSOLE: i32 = 0;
 const MULTIMEDIA: i32 = 1;
 const COMMUNICATIONS: i32 = 2;
+const ROLES: [i32; 3] = [CONSOLE, MULTIMEDIA, COMMUNICATIONS];
 
 pub struct AppRouting {
     raw: *mut c_void,
@@ -66,27 +71,38 @@ impl AppRouting {
     /// Send a process to `device_id`, or back to the Windows default with `None`.
     /// Windows answers E_INVALIDARG until the process has opened an audio session.
     pub fn set(&self, pid: u32, device_id: Option<&str>) -> HRESULT {
-        let id = match device_id {
-            Some(d) => HSTRING::from(format!("{PREFIX}{d}{RENDER_SUFFIX}")),
-            None => HSTRING::new(),
-        };
+        self.set_roles(pid, [device_id; 3])
+    }
+
+    fn set_roles(&self, pid: u32, devices: [Option<&str>; 3]) -> HRESULT {
         let mut result = HRESULT(0);
-        for role in [MULTIMEDIA, CONSOLE] {
+        for (role, device) in ROLES.into_iter().zip(devices) {
+            let id = device.map_or(HSTRING::new(), |d| HSTRING::from(format!("{PREFIX}{d}{RENDER_SUFFIX}")));
             let hr = unsafe { (self.vtbl().set)(self.raw, pid, RENDER, role, hstring_ptr(&id)) };
-            if hr.is_err() {
+            // Voice apps ask for this role; older Windows versions may refuse it.
+            if hr.is_err() && role != COMMUNICATIONS {
                 result = hr;
             }
         }
-        // Voice apps ask for this role; older Windows versions may refuse it.
-        let _ = unsafe { (self.vtbl().set)(self.raw, pid, RENDER, COMMUNICATIONS, hstring_ptr(&id)) };
         result
     }
 
+    /// What is chosen for a process now, to hand to `restore` later.
+    pub fn choice(&self, pid: u32) -> Result<AppChoice, HRESULT> {
+        Ok([self.get(pid, CONSOLE)?, self.get(pid, MULTIMEDIA)?, self.get(pid, COMMUNICATIONS).unwrap_or(None)])
+    }
+
+    /// Put back an earlier choice, or the Windows default if that output is gone.
+    /// False if Windows refuses, which it does for a process without sound.
+    pub fn restore(&self, pid: u32, choice: &AppChoice) -> bool {
+        self.set_roles(pid, choice.each_ref().map(|d| d.as_deref())).is_ok() || self.set(pid, None).is_ok()
+    }
+
     /// The endpoint id chosen for a process, if any.
-    pub fn get(&self, pid: u32) -> Result<Option<String>, HRESULT> {
+    fn get(&self, pid: u32, role: i32) -> Result<Option<String>, HRESULT> {
         let mut out = HSTRING::new();
         let hr = unsafe {
-            (self.vtbl().get)(self.raw, pid, RENDER, MULTIMEDIA, &mut out as *mut _ as *mut *mut c_void)
+            (self.vtbl().get)(self.raw, pid, RENDER, role, &mut out as *mut _ as *mut *mut c_void)
         };
         if hr.is_err() {
             return Err(hr);
@@ -96,70 +112,6 @@ impl AppRouting {
         let s = s.strip_suffix(RENDER_SUFFIX).unwrap_or(s);
         Ok((!s.is_empty()).then(|| s.to_string()))
     }
-}
-
-/// Windows remembers each app's choice here, by exe path, after the app closes.
-const STORE: &str = r"Software\Microsoft\Multimedia\Audio\DefaultEndpoint";
-
-/// `C:\Games\a.exe` and `\Device\HarddiskVolume3\Games\a.exe` both become `games\a.exe`.
-fn without_volume(path: &str) -> String {
-    let p = path.to_lowercase();
-    let rest = match p.strip_prefix(r"\device\harddiskvolume") {
-        Some(r) => r.trim_start_matches(|c: char| c.is_ascii_digit()),
-        None => p.get(2..).filter(|_| p.as_bytes().get(1) == Some(&b':')).unwrap_or(&p),
-    };
-    rest.trim_start_matches('\\').to_string()
-}
-
-unsafe fn read_string(key: HKEY, name: &HSTRING) -> Option<String> {
-    let mut buf = vec![0u8; 4096];
-    let mut len = buf.len() as u32;
-    let ok = RegQueryValueExW(key, name, None, None, Some(buf.as_mut_ptr()), Some(&mut len));
-    ok.is_ok().then(|| {
-        let wide: Vec<u16> = buf[..len as usize].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        String::from_utf16_lossy(&wide).trim_end_matches('\0').to_string()
-    })
-}
-
-/// Remove the remembered choice for these apps, but only where it points at
-/// `device_id`. Works for apps that are closed. Returns how many were removed.
-pub fn forget(exe_paths: &[String], device_id: &str) -> usize {
-    let wanted: Vec<String> = exe_paths.iter().map(|p| without_volume(p)).collect();
-    let device = device_id.to_lowercase();
-    let mut removed = 0;
-    unsafe {
-        let mut root = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(STORE), None, KEY_READ | KEY_WRITE, &mut root).is_err() {
-            return 0;
-        }
-        let mut names = Vec::new();
-        loop {
-            let mut buf = [0u16; 256];
-            let mut len = buf.len() as u32;
-            let index = names.len() as u32;
-            if RegEnumKeyExW(root, index, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
-                break;
-            }
-            names.push(HSTRING::from_wide(&buf[..len as usize]));
-        }
-        for name in names {
-            let mut key = HKEY::default();
-            if RegOpenKeyExW(root, &name, None, KEY_READ, &mut key).is_err() {
-                continue;
-            }
-            let app = read_string(key, &HSTRING::new()).map(|p| without_volume(&p));
-            let ours = app.is_some_and(|a| wanted.contains(&a))
-                && ["000_000", "001_000"].iter().any(|v| {
-                    read_string(key, &HSTRING::from(*v)).is_some_and(|t| t.to_lowercase().contains(&device))
-                });
-            let _ = RegCloseKey(key);
-            if ours && RegDeleteTreeW(root, PCWSTR(name.as_ptr())).is_ok() {
-                removed += 1;
-            }
-        }
-        let _ = RegCloseKey(root);
-    }
-    removed
 }
 
 /// Make an output the Windows default for every kind of sound.

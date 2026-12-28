@@ -91,8 +91,11 @@ pub struct Hotkey {
 pub struct Undo {
     pub spare_id: String,
     pub spare_was_muted: bool,
-    pub exe_paths: Vec<String>,
 }
+
+/// An app's output per kind of sound (console, multimedia, calls), as device
+/// ids. `None` is the Windows default.
+pub type AppChoice = [Option<String>; 3];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,6 +112,10 @@ pub struct Config {
     pub hotkeys: BTreeMap<Action, Hotkey>,
     pub close_to_tray: bool,
     pub undo: Option<Undo>,
+    /// Apps sent to the spare output, by exe path, with what they used before.
+    /// Windows only lets an app be put back while it runs, so closed ones wait
+    /// here until they are next opened.
+    pub moved: BTreeMap<String, AppChoice>,
 }
 
 impl Default for Config {
@@ -123,6 +130,7 @@ impl Default for Config {
             hotkeys: BTreeMap::new(),
             close_to_tray: true,
             undo: None,
+            moved: BTreeMap::new(),
         }
     }
 }
@@ -365,6 +373,7 @@ mod tests {
         c.params.strips[1].eq.bands[3].gain = -4.5;
         c.hotkeys.insert(Action::MuteMic, Hotkey { ctrl: true, alt: false, shift: true, key: 77 });
         c.rules.insert("a.exe".into(), None);
+        c.moved.insert(r"C:\a.exe".into(), [None, Some("{0.0.0.00000000}.{x}".into()), None]);
         let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
         let old: Config = serde_json::from_str(r#"{"params":{"chatmix":0.5}}"#).unwrap();
