@@ -6,12 +6,20 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let demo_mode = args.iter().any(|a| a == "--demo") || cfg!(not(windows));
     #[cfg(windows)]
+    if args.iter().any(|a| a == "--restore") {
+        std::process::exit(sir_audio::win::system::restore());
+    }
+    #[cfg(windows)]
     if !demo_mode && !sir_audio::win::system::claim_single_instance() {
         return Ok(());
     }
     let state = if demo_mode { State::new(Default::default(), None) } else { State::load() };
     #[cfg(windows)]
     let runtime = (!demo_mode).then(|| sir_audio::win::runtime::Runtime::start(state.clone()));
+    #[cfg(windows)]
+    if !demo_mode {
+        sir_audio::win::system::listen_for_quit(state.clone());
+    }
     if demo_mode {
         state.edit(|c| c.running = true);
         demo::start(state.clone());

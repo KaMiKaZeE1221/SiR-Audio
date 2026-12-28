@@ -25,8 +25,9 @@ If the app is ever killed while running, start it again: it undoes what was left
 
     cargo test
     cargo build --release
+    powershell -File installer\build.ps1
 
-The app is `target/release/sir-audio.exe`. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
+The app is `target/release/sir-audio.exe`; the last line needs NSIS 3 and puts the installer in `dist`. `sir-audio.exe --restore` closes a running copy and undoes its changes without opening a window. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
 
 `sir-audio-probe.exe` checks what this PC's audio allows. It only touches its own test sound and one unused output, and writes `probe-report.txt`.
 

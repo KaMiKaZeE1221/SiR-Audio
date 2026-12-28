@@ -1,0 +1,20 @@
+# Builds the app and its installer into dist\. Needs NSIS 3; downloads nothing itself.
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+if (-not $makensis) {
+    $makensis = @("$env:LOCALAPPDATA\tauri\NSIS-3.13\makensis.exe", "${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe") |
+        Where-Object { Test-Path $_ } | Select-Object -First 1
+}
+if (-not $makensis) { throw 'makensis.exe was not found. Install NSIS 3 from https://nsis.sourceforge.io' }
+
+$version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
+Push-Location $root
+try { cargo build --release --bin sir-audio } finally { Pop-Location }
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+New-Item -ItemType Directory -Force "$root\dist" | Out-Null
+$out = "$root\dist\SiR-Audio-Setup-$version.exe"
+& $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSRCDIR=$root\target\release" "/DROOTDIR=$root" "/DOUTFILE=$out" "$PSScriptRoot\sir-audio.nsi"
+if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
+Get-Item $out | Select-Object FullName, Length

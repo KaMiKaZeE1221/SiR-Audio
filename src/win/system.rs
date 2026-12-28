@@ -2,13 +2,13 @@
 use crate::config::*;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,15 +38,62 @@ pub fn hide_window() -> bool {
     true
 }
 
+/// True if no other copy is running. The claim lasts until this process ends.
+fn claim() -> bool {
+    unsafe {
+        let Ok(made) = CreateMutexW(None, false, w!("Local\\SiRAudioMixer")) else { return false };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(made);
+            return false;
+        }
+    }
+    true
+}
+
+const QUIT: windows::core::PCWSTR = w!("Local\\SiRAudioQuit");
+
+/// Lets `--restore` end this copy the same way the tray's Quit does. Closing the
+/// window isn't enough, because that may only hide it.
+pub fn listen_for_quit(state: Arc<State>) {
+    std::thread::spawn(move || unsafe {
+        let Ok(event) = CreateEventW(None, false, false, QUIT) else { return };
+        if WaitForSingleObject(event, INFINITE).0 == 0 {
+            super::runtime::shut_down(&state);
+            std::process::exit(0);
+        }
+    });
+}
+
+/// `--restore`, for the installer: quits a running copy, then undoes whatever is
+/// left. Returns 0 when done, 1 if the other copy won't quit, and 2 if some apps
+/// can't be put back because they are closed; their names are printed.
+pub fn restore() -> i32 {
+    use std::io::Write;
+    let start = Instant::now();
+    while !claim() {
+        if start.elapsed() > Duration::from_secs(15) {
+            return 1;
+        }
+        unsafe {
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, QUIT) {
+                let _ = SetEvent(event);
+                let _ = CloseHandle(event);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Loaded only now, after the other copy has saved.
+    let waiting = super::runtime::restore(&State::load());
+    let _ = write!(std::io::stdout(), "{}", waiting.join(", "));
+    if waiting.is_empty() { 0 } else { 2 }
+}
+
 /// A second copy brings the first one's window forward and gives up.
 pub fn claim_single_instance() -> bool {
+    if claim() {
+        return true;
+    }
     unsafe {
-        let made = CreateMutexW(None, false, w!("Local\\SiRAudioMixer"));
-        if made.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS {
-            // Held until the process ends.
-            std::mem::forget(made);
-            return true;
-        }
         if let Ok(h) = FindWindowW(None, w!("SiR Audio")) {
             show_window(h);
         }

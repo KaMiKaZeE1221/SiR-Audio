@@ -391,6 +391,22 @@ fn unmute_spare(state: &State) {
     state.save(true);
 }
 
+/// Undoes what an earlier run left behind, without starting anything. Returns
+/// the apps that are closed and so can't be put back yet.
+pub fn restore(state: &State) -> Vec<String> {
+    devices::init_com();
+    unmute_spare(state);
+    drop_missing(state);
+    if !state.get().moved.is_empty() {
+        if let Ok(routing) = policy::AppRouting::new() {
+            let running: Vec<_> = look(&mut HashMap::new()).into_iter().map(|s| (s.pid, s.path)).collect();
+            put_back(state, &routing, &running, |_| false);
+        }
+    }
+    state.save(true);
+    state.get().moved.keys().map(|p| exe_of(p)).collect()
+}
+
 fn to_refs(list: Vec<DeviceInfo>) -> Vec<DeviceRef> {
     list.into_iter().map(|d| DeviceRef { id: d.id, name: d.name }).collect()
 }
