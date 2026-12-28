@@ -25,15 +25,16 @@ mod win {
     pub fn tone() {
         devices::init_com();
         let modern = std::env::args().nth(2).as_deref() == Some("modern");
+        let length = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(25);
         let start = Instant::now();
         let mut n = 0u32;
-        while start.elapsed() < Duration::from_secs(25) {
+        while start.elapsed() < Duration::from_secs(length) {
             let open = if modern { Render::following_default() } else { Render::new(None) };
             let Ok(mut r) = open else {
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            while start.elapsed() < Duration::from_secs(25) {
+            while start.elapsed() < Duration::from_secs(length) {
                 let Ok(frames) = r.wait() else { break };
                 let mut b = Vec::with_capacity(frames * 2);
                 for _ in 0..frames {

@@ -15,8 +15,17 @@ if ((Get-FileHash $driver -Algorithm SHA256).Hash -ne $sum) { throw "$driver is 
 
 $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 Push-Location $root
-try { cargo build --release --bin sir-audio } finally { Pop-Location }
+# Settings for quick test builds must not end up in the real one.
+$kept = @{}
+foreach ($n in 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+try { cargo build --release --bin sir-audio } finally {
+    Pop-Location
+    foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }
+}
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+$built = (Get-Item "$root\target\release\sir-audio.exe").VersionInfo.ProductVersion
+if ($built -notlike "$version*") { throw "The app that was built says it is $built, not $version" }
 
 New-Item -ItemType Directory -Force "$root\dist" | Out-Null
 $out = "$root\dist\SiR-Audio-Setup-$version.exe"

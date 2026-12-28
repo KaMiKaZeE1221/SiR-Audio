@@ -22,7 +22,7 @@ pub fn config(channels: usize, long_names: bool) -> Config {
     ];
     const LONG: [&str; 4] =
         ["Competitive shooters", "Discord with the whole squad", "Music while I work", "Everything else on this PC"];
-    let mut c = Config { running: true, ..Default::default() };
+    let mut c = Config { running: true, guessed: true, ..Default::default() };
     let p = &mut c.params;
     p.channels.truncate(channels);
     for (name, icon) in MORE.into_iter().cycle() {

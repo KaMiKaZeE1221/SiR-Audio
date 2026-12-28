@@ -37,6 +37,45 @@ pub enum Target {
     Channel(ChannelId),
 }
 
+/// "Speakers (2- USB Mic)" without the number, which Windows adds by itself
+/// when a device moves to another USB port.
+fn plain_name(name: &str) -> String {
+    match name.split_once('(') {
+        Some((kind, rest)) => {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let rest = if digits > 0 { rest[digits..].strip_prefix("- ").unwrap_or(rest) } else { rest };
+            format!("{kind}({rest}")
+        }
+        None => name.into(),
+    }
+}
+
+impl Devices {
+    /// Finds devices again that Windows gave a new id, as it does for a USB
+    /// device in another port. Only when there can be no doubt which one it is.
+    pub fn relink(&mut self, outputs: &[DeviceRef], inputs: &[DeviceRef]) -> bool {
+        let mut used: Vec<String> = [&self.output, &self.mic, &self.mic_out, &self.stream_out, &self.spare].into_iter().flatten().map(|d| d.id.clone()).collect();
+        let mut changed = false;
+        let slots = [(&mut self.output, outputs), (&mut self.spare, outputs), (&mut self.mic_out, outputs), (&mut self.stream_out, outputs), (&mut self.mic, inputs)];
+        for (slot, list) in slots {
+            let Some(d) = slot else { continue };
+            if list.iter().any(|l| l.id == d.id) {
+                continue;
+            }
+            let name = plain_name(&d.name);
+            let mut same = list.iter().filter(|l| plain_name(&l.name) == name);
+            if let (Some(found), None) = (same.next(), same.next()) {
+                if !used.contains(&found.id) {
+                    used.push(found.id.clone());
+                    *d = found.clone();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
 /// Something a keyboard shortcut can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Action {
@@ -180,6 +219,8 @@ pub struct Config {
     pub format: u32,
     pub params: Params,
     pub devices: Devices,
+    /// The first guess at them was made. After that an empty one was meant.
+    pub guessed: bool,
     /// Mixer on or off.
     pub running: bool,
     /// Lower-case exe name to channel. `None` means the user took it out.
@@ -205,6 +246,7 @@ impl Default for Config {
             format: FORMAT,
             params: Params::default(),
             devices: Devices::default(),
+            guessed: false,
             running: false,
             rules: BTreeMap::new(),
             catch_all: Some(GAME),
@@ -285,6 +327,22 @@ impl Config {
     /// its own choice. A channel the user picked here comes first.
     pub fn stays_on_card(&self, exe: &str, card: ChannelId) -> bool {
         self.rules.get(&exe.to_lowercase()).is_none_or(|r| *r == Some(card))
+    }
+
+    /// Takes over what the window changed since `before`, except where another
+    /// part of the app has written meanwhile or owns the setting.
+    pub fn merge(&mut self, mut window: Config, before: &Config) {
+        window.undo = self.undo.take();
+        window.moved = std::mem::take(&mut self.moved);
+        window.cards.plugged = std::mem::take(&mut self.cards.plugged);
+        window.cards.defaults = self.cards.defaults.take();
+        if self.params != before.params {
+            window.params = self.params.clone();
+        }
+        if window.devices == before.devices {
+            window.devices = self.devices.clone();
+        }
+        *self = window;
     }
 
     pub fn hotkey(&self, action: Action) -> Option<Hotkey> {
@@ -618,6 +676,46 @@ mod tests {
         assert!(c.stays_on_card("Discord.exe", CHAT));
         c.rules.insert("discord.exe".into(), None);
         assert!(!c.stays_on_card("Discord.exe", MEDIA));
+    }
+
+    #[test]
+    fn a_device_in_another_usb_port_is_found_again() {
+        let dev = |id: &str, name: &str| DeviceRef { id: id.into(), name: name.into() };
+        let start = Devices {
+            output: Some(dev("a", "Speakers (Card)")),
+            spare: Some(dev("old", "Speakers (2- USB Mic)")),
+            mic: Some(dev("old mic", "Microphone (USB Mic)")),
+            ..Default::default()
+        };
+        let mut d = start.clone();
+        assert!(d.relink(&[dev("a", "Speakers (Card)"), dev("new", "Speakers (USB Mic)")], &[dev("m", "Microphone (3- USB Mic)")]));
+        assert_eq!((d.output.unwrap().id, d.spare.unwrap().id, d.mic.unwrap().id), ("a".into(), "new".into(), "m".into()));
+        // Two that fit, something else, or nothing: left alone.
+        for outs in [vec![dev("x", "Speakers (USB Mic)"), dev("y", "Speakers (3- USB Mic)")], vec![dev("x", "Headphones (USB Mic)")], vec![]] {
+            let mut d = start.clone();
+            assert!(!d.relink(&outs, &[]));
+            assert_eq!(d, start);
+        }
+        // Never the one already in use for something else.
+        let mut d = Devices { output: Some(dev("x", "Speakers (USB Mic)")), spare: Some(dev("gone", "Speakers (2- USB Mic)")), ..Default::default() };
+        assert!(!d.relink(&[dev("x", "Speakers (USB Mic)")], &[]));
+        assert_eq!(plain_name("Speakers (7.1 Headset)"), "Speakers (7.1 Headset)");
+    }
+
+    #[test]
+    fn the_window_never_overwrites_what_others_wrote() {
+        let before = Config::default();
+        let mut live = before.clone();
+        live.cards.plugged.push(Plugged { port: 1, tcp: 2, bus: "1-1".into() });
+        live.cards.defaults = Some([Some("phones".into()), None, None, None]);
+        live.undo = Some(Undo::default());
+        live.devices.spare = Some(DeviceRef { id: "new".into(), name: "found again".into() });
+        let mut want = live.clone();
+        let mut window = before.clone();
+        window.show_volume = false;
+        want.show_volume = false;
+        live.merge(window, &before);
+        assert!(live == want);
     }
 
     #[test]

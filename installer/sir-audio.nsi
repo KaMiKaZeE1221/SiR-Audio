@@ -11,6 +11,7 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "Sections.nsh"
 
 !define APPNAME "SiR Audio"
 !define EXENAME "sir-audio.exe"
@@ -73,14 +74,6 @@ Var Finish
   Sleep 300 ; Windows may hold the exe for a moment after it exits
 !macroend
 
-Function .onInit
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "${APPNAME} requires 64-bit Windows 10 or later." /SD IDOK
-    Abort
-  ${EndIf}
-  StrCpy $Finish "${APPNAME} is installed."
-FunctionEnd
-
 Section "!${APPNAME} (required)" SecCore
   SectionIn RO
   ; The new copy does this, so it also works for one started from another folder.
@@ -142,6 +135,21 @@ SectionEnd
 Section /o "Start with Windows" SecStartup
   WriteRegStr HKCU "${RUNKEY}" "${APPNAME}" '"$INSTDIR\${EXENAME}"'
 SectionEnd
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "${APPNAME} requires 64-bit Windows 10 or later." /SD IDOK
+    Abort
+  ${EndIf}
+  ; For installing with /S when nobody is there to answer Windows.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/NODRIVER" $1
+  ${IfNot} ${Errors}
+    !insertmacro UnselectSection ${SecDriver}
+  ${EndIf}
+  StrCpy $Finish "${APPNAME} is installed."
+FunctionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
   !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "The mixer and a Start menu shortcut."

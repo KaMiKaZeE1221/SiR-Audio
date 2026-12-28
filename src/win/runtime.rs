@@ -659,6 +659,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let mut retry = Instant::now();
     let mut slow = Instant::now() - Duration::from_secs(60);
     let mut other_mixer = false;
+    let mut spare_lost = false;
     let mut icons: HashMap<String, Option<Arc<AppIcon>>> = HashMap::new();
     let mut speakers = (None, false);
     let (lines, mut ours) = (Lines::default(), Ours::default());
@@ -673,7 +674,8 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         // A different output or spare means starting over.
         let moved = c.devices.output != started_with.output || c.devices.spare != started_with.spare;
         let wanted = c.running && c.device_problem().is_none();
-        if live.is_some() && (!wanted || moved) {
+        // Without the spare output the apps would play past the mixer.
+        if live.is_some() && (!wanted || moved || std::mem::take(&mut spare_lost)) {
             if let (Some(l), Ok(r)) = (live.take(), &routing) {
                 l.stop(state, r);
             }
@@ -771,6 +773,13 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             if let (Ok(o), Ok(i)) = (outs, ins) {
                 st.outputs = ours.leave_out(o, &names);
                 st.inputs = ours.leave_out(i, &names);
+                let mut d = c.devices.clone();
+                if d.relink(&st.outputs, &st.inputs) {
+                    // Unless the user has just chosen something else.
+                    state.edit(|now| if now.devices == c.devices { now.devices = d });
+                }
+                let here = |d: &Option<DeviceRef>| d.as_ref().is_none_or(|d| st.outputs.iter().any(|o| o.id == d.id));
+                spare_lost = !here(&started_with.spare);
             }
             st.default_output = default.clone();
             st.default_input = devices::default_id(true);

@@ -340,7 +340,8 @@ impl App {
             }
             self.state.shared.tap_source.store(id, Relaxed);
         }
-        if !status.outputs.is_empty() {
+        if !c.guessed && !status.outputs.is_empty() {
+            c.guessed = true;
             suggest(&mut c.devices, &status.outputs, &status.inputs, status.default_output.as_deref());
         }
         self.capture(ui, &mut c);
@@ -361,14 +362,7 @@ impl App {
         if c != before {
             // A shortcut or the audio side may have written meanwhile; only the
             // parts it owns are kept from there.
-            self.state.edit(|live| {
-                c.undo = live.undo.clone();
-                c.moved = live.moved.clone();
-                if live.params != before.params {
-                    c.params = live.params.clone();
-                }
-                *live = c;
-            });
+            self.state.edit(|live| live.merge(c, &before));
         }
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
@@ -555,6 +549,17 @@ mod tests {
         w.frame(vec![press(Key::Escape, false)]);
         assert!(w.app.conflict.is_none());
         assert!(w.state.get().hotkey(Action::Mute(Target::Mic)).is_some());
+    }
+
+    #[test]
+    fn switching_the_mic_off_lasts() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        w.state.edit(|c| (c.devices, c.guessed) = (Devices::default(), false));
+        w.frame(vec![]);
+        assert!(w.state.get().devices.mic.is_some(), "the first guess");
+        w.state.edit(|c| c.devices.mic = None);
+        (0..5).for_each(|_| w.frame(vec![]));
+        assert!(w.state.get().devices.mic.is_none());
     }
 
     #[test]
