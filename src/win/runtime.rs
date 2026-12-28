@@ -1,5 +1,8 @@
-//! Connects the mixer engine to Windows: finds apps, moves them to the spare
-//! output, captures them, and plays the result.
+//! Connects the mixer engine to Windows.
+//!
+//! Normally apps play straight into our own sound devices, one per channel, and
+//! those are the Windows defaults while the mixer runs. Without the driver for
+//! them, apps are moved to a muted spare output and picked up from there.
 //!
 //! Threads: one control loop, one audio loop, and one small loop per captured
 //! app and per extra device. Audio crosses between them only through `ring`.
@@ -8,10 +11,11 @@ use super::{devices, policy, stream::*, usbip};
 use crate::cards::{CardState, unplug_left_behind, Keeper, Key, Lines};
 use crate::config::*;
 use crate::dsp::ring::{self, Reader, Writer};
-use crate::dsp::whine::WhineFilter;
 use crate::engine::Engine;
 use crate::params::ChannelId;
+use crate::dsp::noise::MicCleaner;
 use crate::routing::capture_roots;
+use crate::steady::{self, *};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -25,16 +29,23 @@ const BUFFER: usize = 720;
 struct Worker(Arc<AtomicBool>);
 
 impl Worker {
-    /// Runs `body` until told to stop, restarting it if a device goes away.
-    fn new(mut body: impl FnMut(&AtomicBool) -> Res<()> + Send + 'static) -> Self {
+    /// Runs `body` until told to stop, restarting it if a device goes away,
+    /// less and less often while that keeps failing.
+    fn new(what: String, mut body: impl FnMut(&AtomicBool) -> Res<()> + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         spawn(move || {
             devices::init_com();
             boost_priority();
+            let mut fails = 0u32;
             while !flag.load(Relaxed) {
-                if body(&flag).is_err() {
-                    sleep(Duration::from_millis(400));
+                let start = Instant::now();
+                let Err(e) = body(&flag) else { continue };
+                fails = if start.elapsed() > Duration::from_secs(30) { 1 } else { fails + 1 };
+                note!("{what} stopped: {e}");
+                let wait = Instant::now() + Duration::from_millis(400 << fails.min(4));
+                while !flag.load(Relaxed) && Instant::now() < wait {
+                    sleep(Duration::from_millis(50));
                 }
             }
         });
@@ -56,8 +67,8 @@ fn boost_priority() {
     }
 }
 
-fn capture_worker(mut open: impl FnMut() -> Res<Capture> + Send + 'static, mut to: Writer) -> Worker {
-    Worker::new(move |stop| {
+fn capture_worker(exe: String, mut open: impl FnMut() -> Res<Capture> + Send + 'static, mut to: Writer) -> Worker {
+    Worker::new(format!("Picking up {exe}"), move |stop| {
         let mut cap = open()?;
         let mut buf = Vec::new();
         while !stop.load(Relaxed) {
@@ -69,8 +80,9 @@ fn capture_worker(mut open: impl FnMut() -> Res<Capture> + Send + 'static, mut t
     })
 }
 
-fn render_worker(id: String, mut from: Reader) -> Worker {
-    Worker::new(move |stop| {
+fn render_worker(device: DeviceRef, mut from: Reader) -> Worker {
+    let id = device.id;
+    Worker::new(format!("Playing to {}", device.name), move |stop| {
         let mut out = Render::new(Some(&id))?;
         let mut buf = Vec::new();
         while !stop.load(Relaxed) {
@@ -84,24 +96,33 @@ fn render_worker(id: String, mut from: Reader) -> Worker {
     })
 }
 
-/// The whine has to go before the ring, which bends its pitch.
-fn mic_worker(state: Arc<State>, id: String, mut to: Writer) -> Worker {
-    Worker::new(move |stop| {
-        let shared = &state.shared;
+/// The AI runs here and not in the mixer, so that a slow moment can't disturb
+/// what you hear.
+fn mic_worker(state: Arc<State>, mic: DeviceRef, mut to: Writer) -> Worker {
+    let id = mic.id;
+    Worker::new(format!("Your mic, {},", mic.name), move |stop| {
+        let mut cleaner = MicCleaner::default();
+        // Loads the network before the first sound arrives.
+        cleaner.process(state.shared.denoise(), &mut [0.0; 2]);
         let mut cap = Capture::input(Some(&id))?;
-        let (mut buf, mut filter) = (Vec::new(), WhineFilter::default());
+        let mut buf = Vec::new();
+        let (mut busy, mut worst, mut sound, mut told) = (0.0f32, 0.0f32, 0.0f32, Instant::now());
         while !stop.load(Relaxed) {
             buf.clear();
             cap.read(&mut buf, 100)?;
-            if shared.dewhine.load(Relaxed) {
-                filter.process(&mut buf);
-                shared.whine.store(filter.level().to_bits(), Relaxed);
-            } else {
-                shared.whine.store(0, Relaxed);
-            }
+            let start = Instant::now();
+            cleaner.process(state.shared.denoise(), &mut buf);
+            let took = start.elapsed().as_secs_f32() * 1000.0;
             to.push(&buf);
+            (busy, worst, sound) = (busy + took, worst.max(took), sound + buf.len() as f32 / 96.0);
+            if told.elapsed() > Duration::from_secs(30) {
+                detail!("Noise cancellation took {:.1}% of the time, {worst:.1} ms at most", busy / sound.max(1.0) * 100.0);
+                if busy > sound * 0.8 && sound > 1000.0 {
+                    note!("This PC is too busy for the noise cancellation; the mic may stutter. The Light engine needs less.");
+                }
+                (busy, worst, sound, told) = (0.0, 0.0, 0.0, Instant::now());
+            }
         }
-        shared.whine.store(0, Relaxed);
         Ok(())
     })
 }
@@ -121,15 +142,17 @@ enum Patch {
 }
 
 /// The audio loop: the listening device sets the pace for everything.
-fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, live: Arc<AtomicBool>) -> Worker {
+fn mixer_worker(state: Arc<State>, output: DeviceRef, patches: mpsc::Receiver<Patch>, live: Arc<AtomicBool>) -> Worker {
+    let id = output.id;
     let mut engine = Engine::new(state.shared.clone());
     let mut apps: Vec<(u32, Arc<AtomicU32>, Reader)> = Vec::new();
     let mut cards: Vec<(ChannelId, Reader)> = Vec::new();
     let (mut mic, mut mic_out, mut stream_out) = (None::<Reader>, None::<Writer>, None::<Writer>);
     let (mut mic_card, mut stream_card) = (None::<Writer>, None::<Writer>);
-    Worker::new(move |stop| {
+    Worker::new(format!("Playing to {}", output.name), move |stop| {
         live.store(false, Relaxed);
         let mut out = Render::new(Some(&id))?;
+        detail!("The output is open");
         while !stop.load(Relaxed) {
             let frames = out.wait().inspect_err(|_| live.store(false, Relaxed))?;
             while let Ok(p) = patches.try_recv() {
@@ -180,13 +203,18 @@ struct Taken {
     since: Instant,
     last_seen: Instant,
     last_try: Instant,
+    tries: u32,
     capture: Option<Worker>,
     stuck: bool,
 }
 
 struct Live {
-    spare: String,
+    /// Set when apps are picked up from there instead of from our devices.
+    spare: Option<String>,
     mixer: Worker,
+    moves: Moves,
+    /// Where apps were heard, for the log.
+    told: HashMap<String, Option<ChannelId>>,
     patches: mpsc::Sender<Patch>,
     running: Arc<AtomicBool>,
     taken: HashMap<u32, Taken>,
@@ -204,23 +232,52 @@ struct Seen {
     path: String,
     playing: bool,
     /// Outputs with sound playing right now.
-    places: HashSet<String>,
-    /// Outputs it has open, playing or not.
-    open: HashSet<String>,
-    /// The channel whose own device this app chose to play into.
-    card: Option<ChannelId>,
+    places: BTreeSet<String>,
+    /// The same, playing or not.
+    open: BTreeSet<String>,
 }
 
 impl Seen {
-    /// Finds out whether the app is on one of our devices by choice, rather
-    /// than because that device happens to be the Windows default.
-    fn find_card(&mut self, ours: &mut Ours, routing: &policy::AppRouting, c: &Config, default: Option<&str>) {
-        let places = if self.places.is_empty() { &self.open } else { &self.places };
-        self.card = places.iter().find_map(|p| {
-            let Some(Key::Channel(id)) = ours.key(p) else { return None };
-            let by_default = default == Some(p) && routing.choice(self.pid).is_ok_and(|c| c[0].is_none());
-            (!by_default && c.stays_on_card(&self.exe, id)).then_some(id)
-        });
+    /// Ignores the difference between "Steam.exe" and "steam.exe".
+    fn key(&self) -> String {
+        self.exe.to_lowercase()
+    }
+}
+
+/// What the control loop knows about our own devices right now.
+#[derive(Default)]
+struct Field {
+    /// Those that are up and running, by channel.
+    cards: CardIds,
+    /// Windows' default outputs: for sound, and for calls.
+    default: Option<String>,
+    calls: Option<String>,
+    /// The channel that apps end up in by themselves, if ours is the default.
+    follow: Option<ChannelId>,
+}
+
+impl Field {
+    fn channel(&self, device: &str) -> Option<ChannelId> {
+        self.cards.iter().find(|c| c.1 == device).map(|c| *c.0)
+    }
+
+    /// Which channel an app is really playing into, if it is exactly one.
+    /// `own` says whether it was given an output of its own in Windows.
+    fn heard(&self, places: &BTreeSet<String>, sent: impl Fn(&str) -> bool, own: impl Fn() -> bool) -> Option<Heard> {
+        let mut all = places.iter();
+        let (Some(place), None) = (all.next(), all.next()) else { return None };
+        let channel = self.channel(place)?;
+        let is = |d: &Option<String>| d.as_deref() == Some(place);
+        if is(&self.calls) && !is(&self.default) && !own() {
+            // A game's voice chat lands here. That doesn't make it a chat app.
+            return None;
+        }
+        Some(Heard { channel, sent: sent(place) || (is(&self.default) && !own()) })
+    }
+
+    /// Whether an app may play there. `target` is where it belongs.
+    fn fine(&self, place: &str, target: &str, ruled: bool, sent: bool) -> bool {
+        place == target || (!ruled && !sent && self.channel(place).is_some() && self.default.as_deref() != Some(place))
     }
 }
 
@@ -246,10 +303,10 @@ impl Ours {
         self.known.get(id).copied().flatten()
     }
 
-    /// Leaves ours out. The mixer listening to itself would howl, so the name
+    /// Leaves ours out. The mixer must never listen to itself, so the name
     /// counts too.
     fn leave_out(&mut self, list: Vec<DeviceInfo>, cards: &[(Key, String)]) -> Vec<DeviceRef> {
-        let named = |name: &str| cards.iter().any(|c| name.ends_with(&format!("({})", c.1)) || name.ends_with(&format!("- {})", c.1)));
+        let named = |name: &str| cards.iter().any(|c| name.starts_with(&format!("{} (", c.1)) || name.ends_with(&format!("({})", c.1)) || name.ends_with(&format!("- {})", c.1)));
         list.into_iter().filter(|d| self.key(&d.id).is_none() && !named(&d.name)).map(|d| DeviceRef { id: d.id, name: d.name }).collect()
     }
 }
@@ -259,10 +316,10 @@ fn exe_of(path: &str) -> String {
 }
 
 /// Processes that hold audio sessions, with names looked up once.
-fn look(names: &mut HashMap<u32, (u64, String)>) -> Vec<Seen> {
+fn look(names: &mut HashMap<u32, (u64, String)>, sessions: Vec<devices::Session>) -> Vec<Seen> {
     let mut by_pid: HashMap<u32, Seen> = HashMap::new();
     let me = std::process::id();
-    for s in devices::sessions().unwrap_or_default() {
+    for s in sessions {
         if s.pid == me {
             continue;
         }
@@ -274,7 +331,7 @@ fn look(names: &mut HashMap<u32, (u64, String)>) -> Vec<Seen> {
                 names.insert(s.pid, (born, path));
             }
             let path = names[&s.pid].1.clone();
-            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: HashSet::new(), open: HashSet::new(), card: None });
+            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: BTreeSet::new(), open: BTreeSet::new() });
         }
         let seen = by_pid.get_mut(&s.pid).unwrap();
         seen.open.insert(s.device.clone());
@@ -284,26 +341,47 @@ fn look(names: &mut HashMap<u32, (u64, String)>) -> Vec<Seen> {
         }
     }
     names.retain(|pid, _| by_pid.contains_key(pid));
-    by_pid.into_values().collect()
+    // In a fixed order, or things would change from one look to the next.
+    let mut all: Vec<_> = by_pid.into_values().collect();
+    all.sort_by_key(|s| s.pid);
+    all
+}
+
+/// Every app that records from SiR Mic or from the mic itself, once, by name.
+fn mic_users(recording: &[Seen], c: &Config, mut ours: impl FnMut(&str) -> Option<Key>) -> Vec<MicApp> {
+    let raw = c.devices.mic.as_ref().map(|m| m.id.as_str());
+    let mut apps: BTreeMap<String, MicApp> = BTreeMap::new();
+    for s in recording {
+        let through = s.open.iter().any(|id| ours(id) == Some(Key::Mic));
+        let direct = s.open.iter().any(|id| Some(id.as_str()) == raw);
+        if !through && !direct {
+            continue;
+        }
+        let past = if s.playing { s.places.iter().any(|id| Some(id.as_str()) == raw) } else { !through };
+        let app = apps.entry(s.key()).or_insert_with(|| MicApp { exe: s.exe.clone(), ..Default::default() });
+        // What is recording now counts for more than what only could.
+        app.direct = if s.playing == app.active { app.direct || past } else if s.playing { past } else { app.direct };
+        app.active |= s.playing;
+    }
+    apps.into_values().collect()
 }
 
 impl Live {
-    fn start(state: &Arc<State>, c: &Config, lines: Lines) -> Result<Self, String> {
-        let (Some(output), Some(spare)) = (&c.devices.output, &c.devices.spare) else {
+    /// `own`: apps play into our devices, so no spare output is touched.
+    fn start(state: &Arc<State>, c: &Config, lines: Lines, own: bool) -> Result<Self, String> {
+        let Some(output) = &c.devices.output else {
             return Err("Choose your devices in Settings first.".into());
         };
-        let was_muted = devices::endpoint_muted(&spare.id).map_err(|_| format!("{} isn't connected.", spare.name))?;
-        // Written down first, so that a crash can always be undone.
-        state.edit(|c| {
-            c.undo = Some(Undo { spare_id: spare.id.clone(), spare_was_muted: was_muted });
-        });
-        state.save(true);
-        devices::set_endpoint_mute(&spare.id, true).map_err(|e| format!("Couldn't mute {}: {e}", spare.name))?;
+        if !own {
+            Self::take_spare(state, c)?;
+        }
         let (patches, rx) = mpsc::channel();
         let running = Arc::new(AtomicBool::new(false));
         Ok(Self {
-            spare: spare.id.clone(),
-            mixer: mixer_worker(state.clone(), output.id.clone(), rx, running.clone()),
+            spare: c.devices.spare.as_ref().filter(|_| !own).map(|s| s.id.clone()),
+            mixer: mixer_worker(state.clone(), output.clone(), rx, running.clone()),
+            moves: Moves::default(),
+            told: HashMap::new(),
             patches,
             running,
             taken: HashMap::new(),
@@ -313,6 +391,19 @@ impl Live {
             lines,
             cards: HashSet::new(),
         })
+    }
+
+    fn take_spare(state: &Arc<State>, c: &Config) -> Result<(), String> {
+        let Some(spare) = &c.devices.spare else {
+            return Err("Choose your devices in Settings first.".into());
+        };
+        let was_muted = devices::endpoint_muted(&spare.id).map_err(|_| format!("{} isn't connected.", spare.name))?;
+        // Written down first, so that a crash can always be undone.
+        state.edit(|c| {
+            c.undo = Some(Undo { spare_id: spare.id.clone(), spare_was_muted: was_muted });
+        });
+        state.save(true);
+        devices::set_endpoint_mute(&spare.id, true).map_err(|e| format!("Couldn't mute {}: {e}", spare.name))
     }
 
     /// Connects our own devices to the audio loop.
@@ -335,30 +426,30 @@ impl Live {
     }
 
     fn sync_devices(&mut self, state: &Arc<State>, c: &Config) {
-        let want = |d: &Option<DeviceRef>| d.as_ref().map(|d| d.id.clone());
-        let id = want(&c.devices.mic);
-        if self.mic.as_ref().map(|m| &m.0) != id.as_ref() {
-            self.mic = id.map(|id| {
+        let mic = c.devices.mic.clone();
+        if self.mic.as_ref().map(|m| &m.0) != mic.as_ref().map(|m| &m.id) {
+            note!("Mic: {}", mic.as_ref().map_or("none", |m| &m.name));
+            self.mic = mic.map(|m| {
                 let (w, r) = ring::pair(BUFFER);
                 let _ = self.patches.send(Patch::Mic(Some(r)));
-                (id.clone(), mic_worker(state.clone(), id, w))
+                (m.id.clone(), mic_worker(state.clone(), m, w))
             });
             if self.mic.is_none() {
                 let _ = self.patches.send(Patch::Mic(None));
             }
         }
         let outs: [(_, _, fn(Option<Writer>) -> Patch); 2] = [
-            (&mut self.mic_out, want(&c.devices.mic_out), Patch::MicOut),
-            (&mut self.stream_out, want(&c.devices.stream_out), Patch::StreamOut),
+            (&mut self.mic_out, c.devices.mic_out.clone(), Patch::MicOut),
+            (&mut self.stream_out, c.devices.stream_out.clone(), Patch::StreamOut),
         ];
-        for (slot, id, patch) in outs {
-            if slot.as_ref().map(|m| &m.0) == id.as_ref() {
+        for (slot, device, patch) in outs {
+            if slot.as_ref().map(|m| &m.0) == device.as_ref().map(|d| &d.id) {
                 continue;
             }
-            *slot = id.map(|id| {
+            *slot = device.map(|d| {
                 let (w, r) = ring::pair(BUFFER);
                 let _ = self.patches.send(patch(Some(w)));
-                (id.clone(), render_worker(id, r))
+                (d.id.clone(), render_worker(d, r))
             });
             if slot.is_none() {
                 let _ = self.patches.send(patch(None));
@@ -372,19 +463,61 @@ impl Live {
         }
     }
 
-    fn sync_apps(&mut self, state: &State, routing: &policy::AppRouting, c: &Config, seen: &[Seen]) {
+    /// Sends every app straight to the device of its channel. Returns those that
+    /// won't go, and the paths of those that have to stay as they are.
+    fn direct(&mut self, state: &State, routing: &policy::AppRouting, c: &Config, seen: &[Seen], homes: &HashMap<String, Option<ChannelId>>, field: &Field) -> (HashSet<u32>, HashSet<String>) {
         let now = Instant::now();
+        let (mut stuck, mut keep) = (HashSet::new(), HashSet::new());
         for s in seen {
-            if s.card.is_some() {
-                self.release(s.pid);
-                // Chosen in Windows since we moved it: that choice now stands.
-                let moved = c.moved.contains_key(&s.path);
-                if moved && routing.choice(s.pid).is_ok_and(|now| now[0].as_deref() != Some(&self.spare)) {
-                    state.edit(|c| c.moved.remove(&s.path));
+            let key = s.key();
+            let home = homes.get(&key).copied().flatten();
+            let target = match home {
+                Some(id) => field.cards.get(&id),
+                // Not in the mixer: straight to where you listen.
+                None => c.devices.output.as_ref().map(|o| &o.id),
+            };
+            let Some(target) = target else {
+                if self.moves.knows(s.pid) {
+                    keep.insert(s.path.clone());
                 }
                 continue;
+            };
+            let ruled = home.is_none() || c.rules.contains_key(&key);
+            let wrong = s.places.iter().any(|p| !field.fine(p, target, ruled, p != target && self.moves.sent_to(s.pid, p)));
+            // Already there because ours is the Windows default.
+            if home.is_some() && home == field.follow && !wrong && !self.moves.knows(s.pid) {
+                continue;
             }
-            let Some(channel) = c.channel_for(&s.exe) else {
+            keep.insert(s.path.clone());
+            if self.moves.due(s.pid, target, wrong, now) {
+                let ok = send(state, routing, s, target, |id| field.channel(id).is_some() || c.devices.spare.as_ref().is_some_and(|d| d.id == id));
+                self.moves.result(s.pid, ok);
+                detail!("Sent {} ({}) to {}: {}", s.exe, s.pid, home.map_or("your output".into(), |id| Target::Channel(id).name(&c.params)), if ok { "accepted" } else { "refused" });
+            }
+            if self.moves.stuck(s.pid, now) {
+                stuck.insert(s.pid);
+            }
+        }
+        self.moves.keep(|pid| seen.iter().any(|s| s.pid == pid));
+        (stuck, keep)
+    }
+
+    /// Writes down where apps belong whenever that changes.
+    fn tell(&mut self, c: &Config, homes: &HashMap<String, Option<ChannelId>>) {
+        for (exe, home) in homes {
+            if self.told.get(exe) != Some(home) {
+                note!("{exe} is in {}", home.map_or("no channel".into(), |id| Target::Channel(id).name(&c.params)));
+                self.told.insert(exe.clone(), *home);
+            }
+        }
+        self.told.retain(|exe, _| homes.contains_key(exe));
+    }
+
+    /// The way without our own devices: from the spare output.
+    fn sync_apps(&mut self, state: &State, routing: &policy::AppRouting, homes: &HashMap<String, Option<ChannelId>>, seen: &[Seen], spare: &str) {
+        let now = Instant::now();
+        for s in seen {
+            let Some(channel) = homes.get(&s.key()).copied().flatten() else {
                 self.release(s.pid);
                 continue;
             };
@@ -392,7 +525,7 @@ impl Live {
             if fresh {
                 self.release(s.pid);
                 let Some(process) = ProcessRef::open(s.pid) else { continue };
-                send_to_spare(state, routing, s, &self.spare);
+                send(state, routing, s, spare, |id| id == spare);
                 self.taken.insert(s.pid, Taken {
                     process,
                     exe: s.exe.clone(),
@@ -400,6 +533,7 @@ impl Live {
                     since: now,
                     last_seen: now,
                     last_try: now,
+                    tries: 0,
                     capture: None,
                     stuck: false,
                 });
@@ -409,14 +543,14 @@ impl Live {
             t.channel.store(channel, Relaxed);
             // Still heard on a normal output: Windows hasn't moved it, or the
             // app insists on its own choice. Capturing it would play it twice.
-            let elsewhere = s.places.iter().any(|p| *p != self.spare);
-            if elsewhere && now - t.last_try > Duration::from_secs(2) {
-                send_to_spare(state, routing, s, &self.spare);
-                t.last_try = now;
+            let elsewhere = s.places.iter().any(|p| p != spare);
+            if elsewhere && now - t.last_try > Duration::from_secs(2 << t.tries.min(5)) {
+                send(state, routing, s, spare, |id| id == spare);
+                (t.last_try, t.tries) = (now, t.tries + 1);
             }
             t.stuck = elsewhere && now - t.since > Duration::from_secs(3);
             if !elsewhere {
-                t.since = now;
+                (t.since, t.tries) = (now, 0);
             }
         }
         // Sessions vanish briefly while an app changes track, so wait a little.
@@ -427,7 +561,7 @@ impl Live {
             self.release(pid);
         }
 
-        let elsewhere: HashSet<u32> = seen.iter().filter(|s| s.places.iter().any(|p| *p != self.spare)).map(|s| s.pid).collect();
+        let elsewhere: HashSet<u32> = seen.iter().filter(|s| s.places.iter().any(|p| p != spare)).map(|s| s.pid).collect();
         let ready: HashMap<u32, u64> = self.taken.iter()
             .filter(|(pid, _)| !elsewhere.contains(pid))
             .map(|(pid, t)| (*pid, t.process.created())).collect();
@@ -438,7 +572,7 @@ impl Live {
                 let (w, r) = ring::pair(BUFFER);
                 let id = *pid;
                 let _ = self.patches.send(Patch::App(id, t.channel.clone(), r));
-                t.capture = Some(capture_worker(move || Capture::process(id), w));
+                t.capture = Some(capture_worker(t.exe.clone(), move || Capture::process(id), w));
             } else if !want && t.capture.take().is_some() {
                 let _ = self.patches.send(Patch::RemoveApp(*pid));
             }
@@ -450,29 +584,32 @@ impl Live {
         let mut running: Vec<(u32, String)> = self.taken.iter()
             .filter(|(_, t)| t.process.running())
             .filter_map(|(pid, t)| Some((*pid, t.process.path()?))).collect();
-        running.extend(look(&mut HashMap::new()).into_iter().filter(|s| !self.taken.contains_key(&s.pid)).map(|s| (s.pid, s.path)));
+        running.extend(look(&mut HashMap::new(), devices::sessions(false).unwrap_or_default()).into_iter().filter(|s| !self.taken.contains_key(&s.pid)).map(|s| (s.pid, s.path)));
         put_back(state, routing, &running, |_| false);
         unmute_spare(state);
         drop(self.mixer);
     }
 }
 
-/// Moves an app, after writing down what it used before.
-fn send_to_spare(state: &State, routing: &policy::AppRouting, s: &Seen, spare: &str) {
-    if !state.get().moved.contains_key(&s.path) {
+/// Moves an app, after writing down what it used before. `passing` recognises
+/// outputs that are only there while the mixer is, which are no place to go
+/// back to. False if Windows refuses.
+fn send(state: &State, routing: &policy::AppRouting, s: &Seen, device: &str, passing: impl Fn(&str) -> bool) -> bool {
+    if !state.peek(|c| c.moved.contains_key(&s.path)) {
         // Without knowing the old choice there would be no way back.
-        let Ok(before) = routing.choice(s.pid) else { return };
+        let Ok(before) = routing.choice(s.pid) else { return false };
+        let before = before.map(|d| d.filter(|d| !passing(d)));
         state.edit(|c| c.moved.insert(s.path.clone(), before));
         state.save(true);
     }
-    let _ = routing.set(s.pid, Some(spare));
+    routing.set(s.pid, Some(device)).is_ok()
 }
 
 /// Gives running apps their old output again, except those to `keep`. The rest
 /// stay on the list, because Windows refuses to change apps that are closed.
 fn put_back(state: &State, routing: &policy::AppRouting, running: &[(u32, String)], keep: impl Fn(&str) -> bool) {
     for (path, before) in state.get().moved {
-        if keep(&exe_of(&path)) {
+        if keep(&path) {
             continue;
         }
         let mut done = false;
@@ -480,6 +617,7 @@ fn put_back(state: &State, routing: &policy::AppRouting, running: &[(u32, String
             done |= routing.restore(*pid, &before);
         }
         if done {
+            detail!("{} has its old output back", exe_of(&path));
             state.edit(|c| c.moved.remove(&path));
             state.save(true);
         }
@@ -509,13 +647,15 @@ fn unmute_spare(state: &State) {
     state.save(true);
 }
 
-/// Keeps Windows' default devices as they were. Windows likes to switch to a
-/// device that has just been plugged in, and ours are plugged in at every start.
+/// Applies what `DefaultKeeper` decides.
 struct Defaults {
-    /// When one of ours last came or went.
+    keeper: DefaultKeeper,
+    /// When a device last came or went.
     changed: Instant,
-    on: usize,
+    there: (usize, Vec<String>),
 }
+
+const ROLES: [&str; 4] = ["sound", "calls", "recording", "recording calls"];
 
 impl Defaults {
     fn watch(state: &State) -> Self {
@@ -524,55 +664,106 @@ impl Defaults {
             c.cards.defaults.get_or_insert_with(devices::defaults);
         });
         state.save(true);
-        Self { changed: Instant::now(), on: 0 }
+        Self { keeper: DefaultKeeper::default(), changed: Instant::now(), there: Default::default() }
     }
 
     /// Call often. `on` is how many of ours are plugged in.
-    fn check(&mut self, state: &State, ours: &mut Ours, on: usize) {
-        if on != self.on {
-            (self.on, self.changed) = (on, Instant::now());
+    fn check(&mut self, state: &State, c: &Config, ours: &mut Ours, on: usize, real: &[String], want: &DefaultDevices) {
+        if on != self.there.0 || real != self.there.1 {
+            (self.there, self.changed) = ((on, real.to_vec()), Instant::now());
         }
-        // Later than this it was the user, in Windows' own settings.
-        let settling = self.changed.elapsed() < Duration::from_secs(15);
-        let Some(before) = state.peek(|c| c.cards.defaults.clone()) else { return };
+        if state.retake.swap(false, Relaxed) {
+            self.keeper.retake();
+        }
+        let before = c.cards.defaults.clone().unwrap_or_default();
         let now = devices::defaults();
-        let is_ours = now.each_ref().map(|d| d.as_ref().is_some_and(|id| ours.key(id).is_some()));
-        let chosen = state.peek(|c| c.cards.chosen.clone());
-        let (keep, back) = judge(&before, now, is_ours, settling, &chosen);
-        for i in back {
-            let _ = policy::restore_default(before[i].as_ref().unwrap(), i % 2 == 1);
-        }
-        if keep != before {
+        let look = steady::Devices {
+            now: &now,
+            ours: now.each_ref().map(|d| d.as_ref().is_some_and(|id| ours.key(id).is_some())),
+            // Later than this it was the user, in Windows' own settings.
+            settling: self.changed.elapsed() < Duration::from_secs(15),
+            chosen: &c.cards.chosen,
+            spare: c.devices.spare.as_ref().map(|d| d.id.as_str()),
+            output: c.devices.output.as_ref().map(|d| d.id.as_str()),
+        };
+        let mut keep = before.clone();
+        let set = self.keeper.step(&mut keep, want, &look, Instant::now());
+        if keep != before || c.cards.defaults.is_none() {
             state.edit(|c| c.cards.defaults = Some(keep));
+            // On disk before anything changes.
+            state.save(true);
+        }
+        for (i, id) in set {
+            let result = policy::restore_default(&id, i % 2 == 1);
+            note!("Windows default for {} set to {}: {}", ROLES[i], devices::name(&id), result.map_or_else(|e| e.message(), |_| "done".into()));
         }
     }
 }
 
-/// The defaults to remember, and which of them to put back now.
-fn judge(before: &DefaultDevices, now: DefaultDevices, ours: [bool; 4], settling: bool, chosen: &BTreeSet<String>) -> (DefaultDevices, Vec<usize>) {
-    let (mut keep, mut back) = (before.clone(), Vec::new());
-    for (i, now) in now.into_iter().enumerate() {
-        if !ours[i] {
-            keep[i] = now;
-        } else if settling && before[i].is_some() && now.is_some_and(|id| !chosen.contains(&id)) {
-            back.push(i);
-        }
-    }
-    (keep, back)
-}
-
-/// Before ours go: whatever they are the default for goes back to what it was.
+/// Before ours go: whatever they are the default for goes back to what it was,
+/// or to something else that can be heard.
 fn give_back_defaults(state: &State, ours: &mut Ours) {
-    let Some(before) = state.peek(|c| c.cards.defaults.clone()) else { return };
-    for (i, now) in devices::defaults().into_iter().enumerate() {
-        if let (Some(b), true) = (&before[i], now.is_some_and(|id| ours.key(&id).is_some())) {
-            let _ = policy::restore_default(b, i % 2 == 1);
+    let c = state.get();
+    let before = c.cards.defaults.clone().unwrap_or_default();
+    for attempt in 0..3 {
+        let now = devices::defaults();
+        let mine = now.each_ref().map(|d| d.as_ref().is_some_and(|id| ours.key(id).is_some()));
+        if mine == [false; 4] {
+            break;
+        }
+        let mut real = |capture| -> Vec<String> {
+            let list = list_devices(capture).unwrap_or_default();
+            ours.leave_out(list, &c.wanted_cards()).into_iter().map(|d| d.id).collect()
+        };
+        let (outputs, inputs) = (real(false), real(true));
+        let id = |d: &Option<DeviceRef>| d.as_ref().map(|d| d.id.clone());
+        let (output, mic) = (id(&c.devices.output), id(&c.devices.mic));
+        let back = give_back(&before, &now, mine, output.as_deref(), mic.as_deref(), &outputs, &inputs);
+        if back.is_empty() {
+            break;
+        }
+        if attempt > 0 {
+            sleep(Duration::from_millis(200));
+        }
+        for (i, id) in back {
+            let result = policy::restore_default(&id, i % 2 == 1);
+            note!("Windows default for {} put back to {}: {}", ROLES[i], devices::name(&id), result.map_or_else(|e| e.message(), |_| "done".into()));
         }
     }
     state.edit(|c| {
         c.cards.defaults = None;
         c.cards.chosen.clear();
     });
+    state.save(true);
+}
+
+/// Makes "SiR Game" the main name of our devices. New ones say so themselves;
+/// this is for when Windows shows something else, such as "Speakers".
+#[derive(Default)]
+struct Names(HashMap<String, u32>);
+
+impl Names {
+    fn check(&mut self, ours: &Ours, wanted: &[(Key, String)]) {
+        for (id, key) in ours.known.iter().filter_map(|(id, key)| Some((id, (*key)?))) {
+            let Some((_, name)) = wanted.iter().find(|w| w.0 == key) else { continue };
+            let tries = self.0.entry(format!("{id}{name}")).or_default();
+            if *tries >= 3 {
+                continue;
+            }
+            match devices::main_name(id) {
+                Ok(now) if now == *name => {
+                    note!("Windows shows {name} by its own name");
+                    *tries = 3;
+                }
+                Ok(now) => {
+                    *tries += 1;
+                    let result = policy::set_name(id, name);
+                    note!("Windows calls {name} \"{now}\"; renaming it: {}", result.map_or_else(|e| e.message(), |_| "done".into()));
+                }
+                Err(_) => *tries += 1,
+            }
+        }
+    }
 }
 
 /// Unplugs what a crash left behind.
@@ -608,7 +799,7 @@ pub fn restore(state: &State) -> Vec<String> {
     clean_cards(state);
     if !state.get().moved.is_empty() {
         if let Ok(routing) = policy::AppRouting::new() {
-            let running: Vec<_> = look(&mut HashMap::new()).into_iter().map(|s| (s.pid, s.path)).collect();
+            let running: Vec<_> = look(&mut HashMap::new(), devices::sessions(false).unwrap_or_default()).into_iter().map(|s| (s.pid, s.path)).collect();
             put_back(state, &routing, &running, |_| false);
         }
     }
@@ -646,63 +837,139 @@ pub fn shut_down(state: &State) {
     state.save(true);
 }
 
+/// Everything the user has to change before the mixer is worth trying again.
+fn setup(c: &Config, own: bool) -> (bool, Option<DeviceRef>, Option<DeviceRef>, bool) {
+    (c.running, c.devices.output.clone(), c.devices.spare.clone().filter(|_| !own), own)
+}
+
 fn control(state: &Arc<State>, stop: &AtomicBool) {
+    note!("SiR Audio {} started", env!("CARGO_PKG_VERSION"));
     // Left over from a crash or a power cut.
     unmute_spare(state);
     clean_cards(state);
     let routing = policy::AppRouting::new()
         .map_err(|e| format!("This version of Windows won't let apps be moved between outputs ({:#010x}).", e.0));
+    if let Err(e) = &routing {
+        note!("{e}");
+    }
     let mut live: Option<Live> = None;
-    let mut started_with = Devices::default();
-    let mut names = HashMap::new();
-    let mut error = None;
-    let mut retry = Instant::now();
+    let (lines, mut ours) = (Lines::default(), Ours::default());
+    let (mut driver, mut driver_file) = (usbip::state(), usbip::stamp());
+    note!("Driver for our sound devices: {driver:?}");
+    let mut started = setup(&Config::default(), false);
+    let (mut backoff, mut here, mut spare_here) = (Backoff::default(), Presence::default(), Presence::default());
+    let mut error: Option<String> = None;
+    let (mut names, mut listeners) = (HashMap::new(), HashMap::new());
+    let (mut recording, mut mic_apps) = (Vec::new(), Vec::new());
     let mut slow = Instant::now() - Duration::from_secs(60);
     let mut other_mixer = false;
-    let mut spare_lost = false;
     let mut icons: HashMap<String, Option<Arc<AppIcon>>> = HashMap::new();
-    let mut speakers = (None, false);
-    let (lines, mut ours) = (Lines::default(), Ours::default());
     let mut keeper: Option<(Keeper, Defaults)> = None;
-    let (mut driver, mut driver_file) = (usbip::state(), usbip::stamp());
-    let mut default = devices::default_id(false);
+    let (mut homes, mut titles) = (Homes::default(), Names::default());
+    let (mut outputs, mut inputs): (Vec<DeviceRef>, Vec<DeviceRef>) = Default::default();
+    let mut listed: (Vec<String>, Vec<String>) = Default::default();
     // What is wanted, and since when. A name being typed isn't final yet.
     let mut asked = (Vec::new(), Instant::now());
     let mut cards = Vec::new();
+    let (mut told_states, mut told_apps) = (BTreeMap::new(), String::new());
     while !stop.load(Relaxed) {
         let c = state.get();
-        // A different output or spare means starting over.
-        let moved = c.devices.output != started_with.output || c.devices.spare != started_with.spare;
-        let wanted = c.running && c.device_problem().is_none();
-        // Without the spare output the apps would play past the mixer.
-        if live.is_some() && (!wanted || moved || std::mem::take(&mut spare_lost)) {
-            if let (Some(l), Ok(r)) = (live.take(), &routing) {
-                l.stop(state, r);
+        crate::log::set_level(c.logging);
+        let own = c.own_devices(&driver);
+        if slow.elapsed() > Duration::from_secs(1) {
+            slow = Instant::now();
+            drop_missing(state);
+            other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
+            // Installed, updated or removed while the mixer was open.
+            if usbip::stamp() != driver_file {
+                (driver, driver_file) = (usbip::state(), usbip::stamp());
+                note!("Driver for our sound devices: {driver:?}");
+            }
+            // Only asks Windows who is recording; the mic itself stays closed.
+            recording = look(&mut listeners, devices::sessions(true).unwrap_or_default());
+            mic_apps = mic_users(&recording, &c, |id| ours.key(id));
+            if let (Ok(o), Ok(i)) = (list_devices(false), list_devices(true)) {
+                let mine = c.wanted_cards();
+                (outputs, inputs) = (ours.leave_out(o, &mine), ours.leave_out(i, &mine));
+                let mut d = c.devices.clone();
+                if d.relink(&outputs, &inputs) {
+                    note!("Found a device again that Windows gave a new id");
+                    // Unless the user has just chosen something else.
+                    state.edit(|now| if now.devices == c.devices { now.devices = d });
+                }
+                let now = (outputs.iter().map(|d| d.name.clone()).collect::<Vec<_>>(), inputs.iter().map(|d| d.name.clone()).collect::<Vec<_>>());
+                if now != listed {
+                    note!("Outputs: {}. Inputs: {}", now.0.join(", "), now.1.join(", "));
+                    listed = now;
+                }
             }
         }
-        if !c.running || moved {
+        let time = Instant::now();
+        let there = |d: &Option<DeviceRef>| d.as_ref().is_some_and(|d| outputs.iter().any(|o| o.id == d.id));
+        let id = |d: &Option<DeviceRef>| d.as_ref().map(|d| d.id.clone());
+        let output_here = here.update(id(&c.devices.output).as_deref(), there(&c.devices.output), time);
+        let spare_there = spare_here.update(id(&c.devices.spare).as_deref(), there(&c.devices.spare), time);
+        let wanted = c.running && c.device_problem(own).is_none();
+        let missing = match () {
+            _ if !wanted => None,
+            _ if !output_here => c.devices.output.as_ref(),
+            _ if !own && !spare_there => c.devices.spare.as_ref(),
+            _ => None,
+        };
+        // Other devices, or another way of working, mean starting over.
+        let now_set = setup(&c, own);
+        let changed = now_set != started;
+        if changed {
+            started = now_set;
             error = None;
-            retry = Instant::now();
+            backoff.reset();
         }
-        if wanted && live.is_none() && Instant::now() >= retry {
-            started_with = c.devices.clone();
-            match routing.as_ref().map_err(Clone::clone).and_then(|_| Live::start(state, &c, lines.clone())) {
+        if live.is_some() && (!wanted || changed || missing.is_some()) {
+            if let (Some(l), Ok(r)) = (live.take(), &routing) {
+                note!("Mixer stops: {}", match missing {
+                    Some(d) => format!("{} is gone", d.name),
+                    None if !c.running => "switched off".into(),
+                    None => "the devices were changed".into(),
+                });
+                l.stop(state, r);
+            }
+            if missing.is_some() {
+                backoff.failed(time);
+            }
+            // Nobody would hear them now. They are taken again with the start.
+            if keeper.is_some() && !changed {
+                give_back_defaults(state, &mut ours);
+            }
+        }
+        if let Some(d) = missing {
+            error = Some(format!("{} isn't connected or is turned off in Windows. The mixer goes on by itself when it's back.", d.name));
+        } else if wanted && live.is_none() && backoff.may_start(time) {
+            match routing.as_ref().map_err(Clone::clone).and_then(|_| Live::start(state, &c, lines.clone(), own)) {
                 Ok(l) => {
+                    let name = |d: &Option<DeviceRef>| d.as_ref().map_or("none".into(), |d| d.name.clone());
+                    note!("Mixer starts. You listen on {}; apps play into {}", name(&c.devices.output), if own { "our own devices".into() } else { format!("the spare output, {}", name(&c.devices.spare)) });
                     live = Some(l);
                     error = None;
+                    backoff.started(time);
+                    if let Some((_, d)) = &mut keeper {
+                        d.keeper.retake();
+                    }
                 }
                 Err(e) => {
                     unmute_spare(state);
+                    let wait = backoff.failed(time);
+                    note!("The mixer couldn't start: {e} Next try in {} s", wait.as_secs());
                     error = Some(e);
-                    retry = Instant::now() + Duration::from_secs(3);
                 }
             }
+        } else if !wanted {
+            error = None;
         }
         // Our own devices are there while the mixer is on. They stay through a
         // change of headphones, which starts `live` over.
-        let want = if wanted && driver == DriverState::Ready { c.wanted_cards() } else { Vec::new() };
+        let want = if wanted && own { c.wanted_cards() } else { Vec::new() };
         if want != asked.0 {
-            asked = (want, Instant::now());
+            asked = (want, time);
         }
         if keeper.is_none() || asked.0.is_empty() || asked.1.elapsed() > Duration::from_millis(1500) {
             cards = asked.0.clone();
@@ -715,83 +982,120 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             let defaults = Defaults::watch(state);
             keeper = start_keeper(state, &lines).map(|k| (k, defaults));
         }
-        let mut card_states = BTreeMap::new();
+        let mut field = Field::default();
+        let (mut card_states, mut given_up) = (BTreeMap::new(), false);
         if let Some((k, d)) = &mut keeper {
             k.want(cards.clone());
             card_states = k.states();
-            d.check(state, &mut ours, card_states.values().filter(|s| **s == CardState::On).count());
-        }
-        let mut seen = look(&mut names);
-        if let Ok(r) = &routing {
-            if keeper.is_some() {
-                seen.iter_mut().for_each(|s| s.find_card(&mut ours, r, &c, default.as_deref()));
+            if card_states != told_states {
+                detail!("Our devices: {card_states:?}");
+                told_states = card_states.clone();
             }
+            let on = |key: &Key| card_states.get(key) == Some(&CardState::On);
+            // Makes sure that new ones are recognised.
+            let active: HashSet<String> = devices::active_ids().into_iter().collect();
+            for id in &active {
+                ours.key(id);
+            }
+            let ids: BTreeMap<Key, String> = ours.known.iter().filter_map(|(id, key)| Some(((*key)?, id.clone()))).filter(|(key, id)| on(key) && active.contains(id)).collect();
+            field.cards = ids.iter().filter_map(|(key, id)| if let Key::Channel(ch) = key { Some((*ch, id.clone())) } else { None }).collect();
+            let playing = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
+            let mut want = DefaultDevices::default();
+            // Without a channel for new apps, Windows' output stays as it is.
+            let main = c.catch_all.filter(|id| field.cards.contains_key(id));
+            if let (true, true, Some(main)) = (c.cards.take_defaults, playing, main) {
+                want[0] = field.cards.get(&main).cloned();
+                want[1] = field.cards.get(&crate::params::CHAT).cloned().or(want[0].clone());
+            }
+            if c.cards.take_defaults && playing && c.devices.mic.is_some() {
+                want[2] = ids.get(&Key::Mic).cloned();
+                want[3] = want[2].clone();
+            }
+            let real: Vec<String> = outputs.iter().chain(&inputs).map(|d| d.id.clone()).collect();
+            if live.is_some() {
+                d.check(state, &c, &mut ours, field.cards.len(), &real, &want);
+                given_up = want[0].is_some() && d.keeper.given_up();
+            }
+            titles.check(&ours, &cards);
+            let now = devices::defaults();
+            (field.default, field.calls) = (now[0].clone(), now[1].clone());
+            field.follow = field.default.as_ref().and_then(|d| field.channel(d));
+        }
+
+        let seen = look(&mut names, devices::sessions(false).unwrap_or_default());
+        // One place for all processes of an app.
+        let mut places: BTreeMap<String, (BTreeSet<String>, Vec<u32>)> = BTreeMap::new();
+        for s in &seen {
+            let app = places.entry(s.key()).or_default();
+            app.0.extend(s.places.iter().cloned());
+            app.1.push(s.pid);
+        }
+        let mut at = HashMap::new();
+        for (exe, (places, pids)) in places {
+            let heard = live.as_ref().and_then(|l| {
+                let own = || routing.as_ref().is_ok_and(|r| pids.iter().any(|p| r.choice(*p).is_ok_and(|c| c[0].is_some())));
+                field.heard(&places, |id| pids.iter().any(|p| l.moves.sent_to(*p, id)), own)
+            });
+            let home = homes.settle(&c, &exe, heard, time);
+            at.insert(exe, home);
+        }
+        homes.tidy(time);
+        let mut stuck = HashSet::new();
+        if let Ok(r) = &routing {
+            let mut keep = HashSet::new();
             if let Some(l) = &mut live {
                 l.sync_cards(if keeper.is_some() { &cards } else { &[] });
                 l.sync_devices(state, &c);
-                l.sync_apps(state, r, &c, &seen);
+                l.tell(&c, &at);
+                if let Some(spare) = l.spare.clone() {
+                    l.sync_apps(state, r, &at, &seen, &spare);
+                    stuck.extend(l.taken.iter().filter(|t| t.1.stuck).map(|t| *t.0));
+                    keep.extend(seen.iter().filter(|s| at.get(&s.key()).copied().flatten().is_some()).map(|s| s.path.clone()));
+                } else {
+                    (stuck, keep) = l.direct(state, r, &c, &seen, &at, &field);
+                }
             }
-            if !c.moved.is_empty() {
+            if state.peek(|c| !c.moved.is_empty()) {
                 let running: Vec<_> = seen.iter().map(|s| (s.pid, s.path.clone())).collect();
-                put_back(state, r, &running, |exe| live.is_some() && c.channel_for(exe).is_some());
+                put_back(state, r, &running, |path| keep.contains(path));
             }
         }
 
         let known = icons.len();
-        for s in &seen {
-            icons.entry(s.exe.to_lowercase()).or_insert_with(|| super::icons::of(&s.path).map(Arc::new));
+        for s in seen.iter().chain(&recording) {
+            icons.entry(s.key()).or_insert_with(|| super::icons::of(&s.path).map(Arc::new));
         }
         let fresh_icons = (icons.len() != known).then(|| Arc::new(icons.clone()));
-        let output = c.devices.output.as_ref().map(|o| o.id.clone());
-        if speakers.0 != output {
-            speakers = (output.clone(), output.is_some_and(|id| devices::is_speakers(&id)));
-        }
         let mut apps: Vec<AppInfo> = Vec::new();
         for s in &seen {
-            let stuck = live.as_ref().and_then(|l| l.taken.get(&s.pid)).is_some_and(|t| t.stuck && t.exe == s.exe);
+            let stuck = stuck.contains(&s.pid);
             match apps.iter_mut().find(|a| a.exe.eq_ignore_ascii_case(&s.exe)) {
                 Some(a) => {
                     a.playing |= s.playing;
                     a.stuck |= stuck;
                 }
-                None => apps.push(AppInfo { exe: s.exe.clone(), channel: s.card.or_else(|| c.channel_for(&s.exe)), playing: s.playing, stuck }),
+                None => apps.push(AppInfo { exe: s.exe.clone(), channel: at.get(&s.key()).copied().flatten(), playing: s.playing, stuck }),
             }
         }
         apps.sort_by_key(|a| a.exe.to_lowercase());
-        if slow.elapsed() > Duration::from_secs(2) {
-            slow = Instant::now();
-            drop_missing(state);
-            other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
-            let (outs, ins) = (list_devices(false), list_devices(true));
-            default = devices::default_id(false);
-            // Installed, updated or removed while the mixer was open.
-            if usbip::stamp() != driver_file {
-                (driver, driver_file) = (usbip::state(), usbip::stamp());
-            }
-            let names = c.wanted_cards();
-            let mut st = state.status.lock().unwrap();
-            if let (Ok(o), Ok(i)) = (outs, ins) {
-                st.outputs = ours.leave_out(o, &names);
-                st.inputs = ours.leave_out(i, &names);
-                let mut d = c.devices.clone();
-                if d.relink(&st.outputs, &st.inputs) {
-                    // Unless the user has just chosen something else.
-                    state.edit(|now| if now.devices == c.devices { now.devices = d });
-                }
-                let here = |d: &Option<DeviceRef>| d.as_ref().is_none_or(|d| st.outputs.iter().any(|o| o.id == d.id));
-                spare_lost = !here(&started_with.spare);
-            }
-            st.default_output = default.clone();
-            st.default_input = devices::default_id(true);
-            st.card_ids = ours.known.iter().filter_map(|(id, key)| Some(((*key)?, id.clone()))).collect();
+        let look = apps.iter().map(|a| format!("{}{}{} {}", a.exe, if a.playing { " plays" } else { "" }, if a.stuck { " elsewhere" } else { "" }, a.channel.map_or("-".into(), |c| c.to_string()))).collect::<Vec<_>>().join(", ");
+        if look != told_apps {
+            detail!("Apps and channels: {look}");
+            told_apps = look;
         }
         {
             let mut st = state.status.lock().unwrap();
+            st.outputs = outputs.clone();
+            st.inputs = inputs.clone();
+            st.default_output = if keeper.is_some() { field.default.clone() } else { devices::default_id(false) };
+            st.default_input = devices::default_id(true);
+            st.card_ids = ours.known.iter().filter_map(|(id, key)| Some(((*key)?, id.clone()))).collect();
+            st.defaults_left = given_up;
             st.apps = apps;
+            st.mic_apps = mic_apps.clone();
             st.live = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
             st.error = error.clone();
             st.other_mixer = other_mixer;
-            st.speakers = speakers.1;
             st.driver = driver.clone();
             // Nothing about a card that is only just being asked for.
             st.cards = card_states;
@@ -809,6 +1113,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         give_back_defaults(state, &mut ours);
         drop(keeper);
     }
+    note!("SiR Audio closed");
 }
 
 #[cfg(test)]
@@ -816,26 +1121,55 @@ mod tests {
     use super::*;
     use crate::params::GAME;
 
-    fn ids(d: [&str; 4]) -> DefaultDevices {
-        d.map(|d| Some(d.to_string()))
+    #[test]
+    fn apps_using_the_mic_are_listed_once() {
+        let mut c = Config::default();
+        c.devices.mic = Some(DeviceRef { id: "real".into(), name: "Mic".into() });
+        let app = |pid, exe: &str, open: &[&str], active: &[&str]| Seen {
+            pid,
+            exe: exe.into(),
+            path: exe.into(),
+            playing: !active.is_empty(),
+            places: active.iter().map(|s| s.to_string()).collect(),
+            open: open.iter().map(|s| s.to_string()).collect(),
+        };
+        let seen = [
+            app(1, "obs64.exe", &["real"], &["real"]),
+            app(2, "Discord.exe", &["ours", "real"], &["ours"]),
+            app(3, "discord.exe", &["real"], &[]),
+            app(4, "other.exe", &["webcam"], &["webcam"]),
+            app(5, "idle.exe", &["ours"], &[]),
+        ];
+        let list = |s: &[Seen]| mic_users(s, &c, |id| (id == "ours").then_some(Key::Mic));
+        let found = list(&seen);
+        let short: Vec<_> = found.iter().map(|a| (a.exe.as_str(), a.active, a.direct)).collect();
+        assert_eq!(short, [("Discord.exe", true, false), ("idle.exe", false, false), ("obs64.exe", true, true)]);
+        let mut turned = seen;
+        turned.reverse();
+        assert_eq!(list(&turned).iter().map(|a| (a.active, a.direct)).collect::<Vec<_>>(), [(true, false), (false, false), (true, true)]);
     }
 
+    /// The Steam case from start to end: silent sessions on all of our devices,
+    /// listed in any order, and Game as the Windows default.
     #[test]
-    fn windows_switching_to_a_new_card_by_itself_is_undone() {
-        let before = ids(["phones", "phones", "mic", "mic"]);
-        let none = BTreeSet::new();
-        // Windows took "SiR Game" for sound and "SiR Mic" for calls.
-        let now = ids(["game", "phones", "mic", "sir mic"]);
-        let ours = [true, false, false, true];
-        assert_eq!(judge(&before, now.clone(), ours, true, &none), (before.clone(), vec![0, 3]));
-        // Much later it can only have been the user, and stays.
-        assert_eq!(judge(&before, now.clone(), ours, false, &none), (before.clone(), vec![]));
-        // So does what they chose with our button.
-        let chosen = BTreeSet::from(["game".to_string()]);
-        assert_eq!(judge(&before, now, ours, true, &chosen).1, [3]);
-        // Another ordinary device is the new one to go back to.
-        let (keep, back) = judge(&before, ids(["speakers", "phones", "mic", "mic"]), [false; 4], true, &none);
-        assert_eq!((keep, back), (ids(["speakers", "phones", "mic", "mic"]), vec![]));
+    fn an_app_with_a_session_on_every_device_keeps_its_channel() {
+        let card = |id: ChannelId| (id, format!("card {id}"));
+        let field = Field { cards: (0..4).map(card).collect(), default: Some("card 0".into()), calls: Some("card 1".into()), follow: Some(GAME) };
+        let (c, mut homes, t) = (Config::default(), Homes::default(), Instant::now());
+        for i in 0..2000u64 {
+            // Playing somewhere for a moment now and then.
+            let places: BTreeSet<String> = if i % 40 == 7 { [format!("card {}", i / 40 % 4)].into() } else { BTreeSet::new() };
+            let heard = field.heard(&places, |_| false, || false);
+            assert_eq!(homes.settle(&c, "steam.exe", heard, t + Duration::from_millis(200 * i)), Some(GAME));
+        }
+        // A game whose voice chat plays on the device for calls is no chat app.
+        assert_eq!(field.heard(&["card 1".to_string()].into(), |_| false, || false), None);
+        assert!(field.fine("card 1", "card 0", false, false));
+        // Discord on the default device belongs somewhere else.
+        assert!(!field.fine("card 0", "card 1", false, false));
+        assert!(!field.fine("phones", "card 1", false, false));
+        // A saved choice holds for every part of the app.
+        assert!(!field.fine("card 1", "card 0", true, false));
     }
 
     #[test]

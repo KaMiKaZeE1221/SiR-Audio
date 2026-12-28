@@ -1,11 +1,15 @@
+#[macro_use]
+pub mod log;
 pub mod cards;
 pub mod config;
 pub mod demo;
 pub mod dsp;
 pub mod engine;
+pub mod looks;
 pub mod params;
 pub mod presets;
 pub mod routing;
+pub mod steady;
 pub mod ui;
 #[cfg(windows)]
 pub mod win;

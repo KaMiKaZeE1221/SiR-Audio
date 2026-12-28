@@ -82,7 +82,7 @@ mod win {
 
     fn run(log: &mut String) {
         let default = devices::default_id(false);
-        let sessions = devices::sessions().unwrap_or_default();
+        let sessions = devices::sessions(false).unwrap_or_default();
         let outputs = list_devices(false).unwrap_or_default();
         for d in &outputs {
             let _ = writeln!(
@@ -117,7 +117,7 @@ mod win {
         let _ = devices::set_endpoint_mute(&park.id, true);
         let name_of = |id: &str| outputs.iter().find(|d| d.id == id).map_or("?".into(), |d| d.name.clone());
         let place = |pid: u32| {
-            let all = devices::sessions().unwrap_or_default();
+            let all = devices::sessions(false).unwrap_or_default();
             let v: Vec<_> = all.iter().filter(|s| s.pid == pid)
                 .map(|s| format!("{} (active={}, vol={:.2})", name_of(&s.device), s.active, s.volume())).collect();
             v.join(" | ")

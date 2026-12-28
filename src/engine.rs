@@ -1,5 +1,5 @@
 //! The mixer itself. No devices in here: audio goes in, mixes come out.
-use crate::dsp::{db, dynamics::*, eq::EqChain, feedback::HowlGuard, from_db, noise::*, spatial::Virtualizer};
+use crate::dsp::{db, dynamics::*, eq::EqChain, from_db, noise::*, spatial::Virtualizer};
 use crate::params::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -31,21 +31,17 @@ pub struct Shared {
     /// Which channel (or `MIC`) the spectrum display is looking at.
     pub tap_source: AtomicU32,
     tap: Mutex<Vec<f32>>,
+    /// For the thread that reads the mic, where the AI runs. A hiccup there
+    /// can't disturb what you hear.
+    denoise: Mutex<Denoise>,
     pub gate_open: AtomicBool,
     pub gate_level: AtomicU32,
-    pub dewhine: AtomicBool,
-    /// Loudness of the whine being removed from the mic.
-    pub whine: AtomicU32,
-    /// How far "Hear yourself" is turned down to stop a howl; 1 is not at all.
-    pub howl_ceiling: AtomicU32,
 }
 
 impl Shared {
     pub fn new(p: Params) -> Arc<Self> {
         Arc::new(Self {
-            dewhine: AtomicBool::new(p.mic.dewhine),
-            whine: AtomicU32::new(0),
-            howl_ceiling: AtomicU32::new(1f32.to_bits()),
+            denoise: Mutex::new(p.mic.denoise),
             mail: Mutex::new(Mailbox {
                 known: p.channels.iter().map(|c| c.id).collect(),
                 params: Arc::new(p),
@@ -63,7 +59,7 @@ impl Shared {
     }
 
     pub fn set_params(&self, p: &Params) {
-        self.dewhine.store(p.mic.dewhine, Relaxed);
+        *self.denoise.lock().unwrap() = p.mic.denoise;
         let has = |id: ChannelId| p.channels.iter().any(|c| c.id == id);
         // Built before taking the lock, freed after giving it back.
         let new = Arc::new(p.clone());
@@ -86,6 +82,10 @@ impl Shared {
             (nodes, old, unused, last)
         };
         drop(rubbish);
+    }
+
+    pub fn denoise(&self) -> Denoise {
+        *self.denoise.lock().unwrap()
     }
 
     /// Highest peak since the last call.
@@ -165,14 +165,10 @@ impl Node {
 #[derive(Default)]
 struct MicFx {
     eq: EqChain,
-    denoise: AiDenoise,
     reduction: NoiseReduction,
     gate: NoiseGate,
     comp: Compressor,
     smart: SmartVolume,
-    guard: HowlGuard,
-    side_was: f32,
-    side: Vec<f32>,
     gain: Glide,
     to_monitor: Glide,
     to_stream: Glide,
@@ -235,7 +231,7 @@ impl Engine {
             shared,
             version: 0,
             nodes,
-            fx: MicFx { side: buffer(), ..Default::default() },
+            fx: MicFx::default(),
             master: Glide::default(),
             stream_master: Glide::default(),
             limiters: Default::default(),
@@ -300,7 +296,7 @@ impl Engine {
         let shared = &*self.shared;
         for (i, (c, n)) in p.channels.iter().zip(&mut self.nodes).enumerate() {
             let (s, buf) = (&c.strip, &mut n.buf);
-            n.denoise.process(s.denoise, false, buf);
+            n.denoise.process(s.denoise, buf);
             n.gate.process(s.gate, buf);
             n.comp.process(s.compressor, buf);
             n.eq.process(buf);
@@ -317,10 +313,9 @@ impl Engine {
 
         let (m, fx, mic) = (&p.mic, &mut self.fx, &mut self.mic);
         fx.gain.scale(from_db(m.gain_db), mic);
-        // Before the gate, so the meter shows what the threshold is compared with.
-        let raw = mic.iter().fold(0.0f32, |a, s| a.max(s.abs()));
-        fx.denoise.process(m.denoise, true, mic);
         fx.reduction.process(m.background, m.impact, mic);
+        // Right before the gate: this is what the threshold is compared with.
+        let raw = mic.iter().fold(0.0f32, |a, s| a.max(s.abs()));
         fx.gate.process(m.gate, mic);
         shared.gate_open.store(fx.gate.open, Relaxed);
         shared.gate_level.store(db(raw).to_bits(), Relaxed);
@@ -331,17 +326,7 @@ impl Engine {
         shared.meter(MIC_METER, mic, m.out.gain());
         fx.to_out.add(m.out.gain(), mic, &mut self.mic_out);
         let side = if m.sidetone.on { m.sidetone.amount * m.sidetone.amount } else { 0.0 };
-        if side < fx.side_was {
-            fx.guard.reset();
-        }
-        fx.side_was = side;
-        fx.side.clear();
-        fx.side.extend_from_slice(mic);
-        if side > 0.0 {
-            fx.guard.process(&mut fx.side);
-        }
-        fx.to_monitor.add(side, &fx.side, &mut self.monitor);
-        shared.howl_ceiling.store(fx.guard.ceiling().to_bits(), Relaxed);
+        fx.to_monitor.add(side, mic, &mut self.monitor);
         let stream = if p.streamer_mode { m.stream.gain() } else { 0.0 };
         fx.to_stream.add(stream, mic, &mut self.stream);
 
@@ -379,9 +364,7 @@ mod tests {
     }
 
     fn quiet_mic() -> Params {
-        let mut p = Params::default();
-        p.mic.denoise.on = false;
-        p
+        Params::default()
     }
 
     fn near(a: f32, b: f32) -> bool {
@@ -426,6 +409,27 @@ mod tests {
         p.channel_mut(GAME).unwrap().strip.monitor.mute = true;
         let (mon, _, mic) = run(p, &[0.4], 0.1);
         assert!(near(mic, 0.0) && near(mon, 0.1), "{mon} {mic}");
+    }
+
+    /// Loud, pure and endless, as a howl would be. "Hear yourself" used to turn
+    /// that down by itself; now only the user's own settings may.
+    #[test]
+    fn nothing_turns_the_mic_down_by_itself() {
+        let mut p = quiet_mic();
+        p.mic.sidetone = Toggle { on: true, amount: 1.0 };
+        let mut e = Engine::new(Shared::new(p));
+        let (mut n, mut levels) = (0u32, Vec::new());
+        for _ in 0..1000 {
+            e.begin(480);
+            for f in e.mic.chunks_exact_mut(2) {
+                n += 1;
+                f.fill((n as f32 * 0.35).sin() * 0.7);
+            }
+            e.process();
+            let peak = |b: &[f32]| b.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            levels.push((peak(&e.mic_out), peak(&e.monitor)));
+        }
+        assert!(levels[10..].iter().all(|(out, side)| (out - 0.7).abs() < 0.01 && (side - 0.7).abs() < 0.01), "{:?}", levels.last());
     }
 
     #[test]

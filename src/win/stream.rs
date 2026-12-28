@@ -26,6 +26,10 @@ pub fn list_devices(capture: bool) -> Res<Vec<DeviceInfo>> {
     Ok(out)
 }
 
+pub fn name_of(id: &str) -> Option<String> {
+    DeviceEnumerator::new().ok()?.get_device(id).ok()?.get_friendlyname().ok()
+}
+
 fn device(id: Option<&str>, dir: Direction) -> Res<Device> {
     let en = DeviceEnumerator::new()?;
     Ok(match id {

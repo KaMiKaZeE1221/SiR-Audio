@@ -121,9 +121,16 @@ fn desktop(state: Arc<State>, ctx: eframe::egui::Context, window: isize) {
     }
     let mut osd = super::osd::Osd::new();
     let mut keys = Shortcuts::default();
+    let mut ears = super::keys::Ears::new();
+    state.status.lock().unwrap().hears_keys = ears.is_some();
     let mut was_muted = false;
     loop {
         keys.update(&state);
+        if let Some(e) = &mut ears {
+            for action in e.update(&state) {
+                act(action, &state, &ctx, &mut osd);
+            }
+        }
         let muted = state.peek(|c| c.params.mic.out.mute);
         if muted != was_muted {
             was_muted = muted;
@@ -143,18 +150,23 @@ fn desktop(state: Arc<State>, ctx: eframe::egui::Context, window: isize) {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 } else if let Some((action, _)) = keys.want.get((msg.wParam.0 as usize).wrapping_sub(1)) {
-                    let reading = state.edit(|c| {
-                        action.apply(&mut c.params);
-                        c.show_volume.then(|| reading(*action, &mut c.params))
-                    });
-                    if let (Some(o), Some(r)) = (&mut osd, reading) {
-                        o.show(r);
-                    }
-                    ctx.request_repaint();
+                    act(*action, &state, &ctx, &mut osd);
                 }
             }
         }
     }
+}
+
+fn act(action: Action, state: &State, ctx: &eframe::egui::Context, osd: &mut Option<super::osd::Osd>) {
+    let reading = state.edit(|c| {
+        action.apply(&mut c.params);
+        crate::ui::theme::set(&c.looks);
+        c.show_volume.then(|| reading(action, &mut c.params))
+    });
+    if let (Some(o), Some(r)) = (osd, reading) {
+        o.show(r);
+    }
+    ctx.request_repaint();
 }
 
 /// What the volume display says after a shortcut.
@@ -172,8 +184,9 @@ fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
             value,
             level: (mix + 1.0) / 2.0,
             centred: true,
-            color: theme::MASTER.to_array()[..3].try_into().unwrap(),
+            color: theme::pal().master.to_array()[..3].try_into().unwrap(),
             dimmed: false,
+            shades: theme::shades(),
         };
     };
     let (_, color) = theme::look(target, p);
@@ -191,6 +204,7 @@ fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
         centred: false,
         color: color.to_array()[..3].try_into().unwrap(),
         dimmed: f.mute,
+        shades: theme::shades(),
     }
 }
 
@@ -241,7 +255,8 @@ fn add_tray(ctx: eframe::egui::Context, state: Arc<State>) -> Option<tray_icon::
     Some(tray)
 }
 
-/// Keeps what Windows has registered in step with the settings.
+/// Keeps what Windows has registered in step with the settings. Only for keys
+/// with Ctrl or Alt: registering takes them away from every other program.
 #[derive(Default)]
 struct Shortcuts {
     want: Vec<(Action, Hotkey)>,
@@ -250,11 +265,22 @@ struct Shortcuts {
     retry: Option<Instant>,
 }
 
+impl Drop for Shortcuts {
+    fn drop(&mut self) {
+        for (i, _) in self.held.iter().enumerate().filter(|h| *h.1) {
+            unsafe {
+                let _ = UnregisterHotKey(None, i as i32 + 1);
+            }
+        }
+    }
+}
+
 impl Shortcuts {
     /// Has to be called on the thread that receives the key presses.
     fn update(&mut self, state: &State) {
         let paused = state.choosing_keys.load(Relaxed);
-        let same = state.peek(|c| if paused { self.want.is_empty() } else { c.hotkeys == self.want });
+        let wanted: Vec<_> = if paused { Vec::new() } else { state.peek(|c| c.hotkeys.iter().filter(|h| !h.1.shared()).copied().collect()) };
+        let same = wanted == self.want;
         // Another program may have let go of a combination in the meantime.
         let again = self.retry.is_some_and(|t| t <= Instant::now());
         if same && !again {
@@ -268,12 +294,16 @@ impl Shortcuts {
                     }
                 }
             }
-            self.want = if paused { Vec::new() } else { state.peek(|c| c.hotkeys.clone()) };
+            self.want = wanted;
             self.held = vec![false; self.want.len()];
         }
         for (i, ((action, keys), held)) in self.want.iter().zip(&mut self.held).enumerate() {
             if !*held {
                 *held = register(i as i32 + 1, *keys, action.repeats());
+                if !again || *held {
+                    let what = format!("{} = {}", state.peek(|c| action.label(&c.params)), crate::ui::keys_name(keys));
+                    note!("Shortcut {what}: {}", if *held { "ready" } else { "another program has these keys" });
+                }
             }
         }
         let refused: Vec<_> = self.want.iter().zip(&self.held).filter(|(_, held)| !**held).map(|(w, _)| w.0).collect();
@@ -312,6 +342,12 @@ pub fn set_autostart(on: bool) {
         let bytes = (text.len() as u32 + 1) * 2;
         let _ = RegSetKeyValueW(HKEY_CURRENT_USER, RUN, NAME, REG_SZ.0, Some(text.as_ptr() as *const _), bytes);
     }
+}
+
+/// Makes the folder if need be, so that there is something to show.
+pub fn open_folder(path: &std::path::Path) -> bool {
+    let _ = std::fs::create_dir_all(path);
+    std::process::Command::new("explorer.exe").arg(path).spawn().is_ok()
 }
 
 pub fn set_default_output(id: &str) -> bool {

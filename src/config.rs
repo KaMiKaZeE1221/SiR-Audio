@@ -1,6 +1,8 @@
 //! Saved settings, and the live copy every part of the app shares.
 use crate::cards::{CardState, Key, Plugged};
 use crate::engine::Shared;
+use crate::log::Level;
+use crate::looks::Looks;
 use crate::params::*;
 use crate::presets::Preset;
 use serde::{Deserialize, Serialize};
@@ -160,6 +162,21 @@ pub struct Hotkey {
     pub key: u32,
 }
 
+impl Hotkey {
+    /// Without Ctrl or Alt. Windows would keep such a key from every other
+    /// program, so the mixer only listens along instead of claiming it.
+    pub fn shared(self) -> bool {
+        !self.ctrl && !self.alt
+    }
+
+    /// Letters, digits and editing keys need Ctrl or Alt: pressing them all day
+    /// would change the volume all day. Function, number pad and media keys can
+    /// stand alone.
+    pub fn allowed(self) -> bool {
+        !self.shared() || matches!(self.key, 0x60..=0x6F | 0x70..=0x87 | 0xAD..=0xB7)
+    }
+}
+
 /// How to undo what the mixer changed in Windows. On disk before the change is
 /// made, so a crash can be cleaned up on the next start.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -178,8 +195,6 @@ pub type AppChoice = [Option<String>; 3];
 #[serde(default)]
 pub struct CardSettings {
     pub on: bool,
-    /// Channels that shouldn't have one.
-    pub without: BTreeSet<ChannelId>,
     pub mic: bool,
     pub stream: bool,
     /// Those in Windows right now, to clean up after a crash.
@@ -187,13 +202,16 @@ pub struct CardSettings {
     /// Windows' default devices from before ours were there, for as long as
     /// they are.
     pub defaults: Option<DefaultDevices>,
+    /// Make them the Windows defaults while the mixer is on, so that every
+    /// app plays into a channel by itself.
+    pub take_defaults: bool,
     /// Ours that the user made the Windows default with a button in here.
     pub chosen: BTreeSet<String>,
 }
 
 impl Default for CardSettings {
     fn default() -> Self {
-        Self { on: true, without: BTreeSet::new(), mic: true, stream: true, plugged: Vec::new(), defaults: None, chosen: BTreeSet::new() }
+        Self { on: true, mic: true, stream: true, plugged: Vec::new(), defaults: None, take_defaults: true, chosen: BTreeSet::new() }
     }
 }
 
@@ -234,7 +252,11 @@ pub struct Config {
     pub close_to_tray: bool,
     pub undo: Option<Undo>,
     pub cards: CardSettings,
-    /// Apps sent to the spare output, by exe path, with what they used before.
+    pub logging: Level,
+    /// Shortcuts that a new version had to take off their keys.
+    pub lost_keys: Vec<Action>,
+    pub looks: Looks,
+    /// Apps sent to one of our devices or the spare output, by exe path, with what they used before.
     /// Windows only lets an app be put back while it runs, so closed ones wait
     /// here until they are next opened.
     pub moved: BTreeMap<String, AppChoice>,
@@ -256,6 +278,9 @@ impl Default for Config {
             close_to_tray: true,
             undo: None,
             cards: CardSettings::default(),
+            logging: Level::default(),
+            lost_keys: Vec::new(),
+            looks: Looks::default(),
             moved: BTreeMap::new(),
         }
     }
@@ -298,7 +323,6 @@ impl Config {
             self.catch_all = self.params.channels.first().map(|c| c.id);
         }
         self.rules.retain(|_, r| *r != Some(id));
-        self.cards.without.remove(&id);
         self.hotkeys.retain(|(a, _)| a.target() != Some(Target::Channel(id)));
     }
 
@@ -309,24 +333,24 @@ impl Config {
             return Vec::new();
         }
         let extra = [(s.mic, Key::Mic, "SiR Mic"), (s.stream, Key::Stream, "SiR Stream")];
-        let channels = self.params.channels.iter().filter(|c| !s.without.contains(&c.id)).map(|c| (Key::Channel(c.id), format!("SiR {}", c.name.trim().chars().take(60).collect::<String>())));
+        let channels = self.params.channels.iter().map(|c| (Key::Channel(c.id), format!("SiR {}", c.name.trim().chars().take(60).collect::<String>())));
         channels.chain(extra.into_iter().filter(|e| e.0).map(|e| (e.1, e.2.to_string()))).collect()
     }
 
-    /// Switches one sound device on or off.
+    /// Switches the device for the mic or the stream mix on or off. Channels
+    /// always have one: it is how sound gets into them.
     pub fn want_card(&mut self, key: Key, on: bool) {
         match key {
             Key::Mic => self.cards.mic = on,
             Key::Stream => self.cards.stream = on,
-            Key::Channel(id) if on => drop(self.cards.without.remove(&id)),
-            Key::Channel(id) => drop(self.cards.without.insert(id)),
+            Key::Channel(_) => {}
         }
     }
 
-    /// The channel an app belongs to that plays into one of our own devices by
-    /// its own choice. A channel the user picked here comes first.
-    pub fn stays_on_card(&self, exe: &str, card: ChannelId) -> bool {
-        self.rules.get(&exe.to_lowercase()).is_none_or(|r| *r == Some(card))
+    /// Apps play into our own devices. Without them the mixer falls back to
+    /// picking their sound up from a muted spare output.
+    pub fn own_devices(&self, driver: &DriverState) -> bool {
+        self.cards.on && *driver == DriverState::Ready
     }
 
     /// Takes over what the window changed since `before`, except where another
@@ -358,6 +382,7 @@ impl Config {
     pub fn bind(&mut self, action: Action, keys: Option<Hotkey>) {
         self.hotkeys.retain(|(a, h)| *a != action && Some(*h) != keys);
         self.hotkeys.extend(keys.map(|k| (action, k)));
+        self.lost_keys.retain(|a| *a != action);
     }
 
     /// Reads a settings file of any version. True if it had to be converted.
@@ -367,26 +392,33 @@ impl Config {
         if old {
             from_0_1(&mut v);
         }
-        Ok((serde_json::from_value(v)?, old))
+        let mut c: Self = serde_json::from_value(v)?;
+        // A typing key on its own would be useless for typing.
+        let (good, bad): (Vec<_>, Vec<_>) = c.hotkeys.into_iter().partition(|h| h.1.allowed());
+        c.hotkeys = good;
+        c.lost_keys.extend(bad.into_iter().map(|h| h.0));
+        Ok((c, old))
     }
 
-    /// Why the mixer can't start with these devices, if it can't.
-    pub fn device_problem(&self) -> Option<&'static str> {
+    /// Why the mixer can't start with these devices, if it can't. `own` says
+    /// whether apps play into our own devices, which makes a spare output
+    /// unnecessary.
+    pub fn device_problem(&self, own: bool) -> Option<&'static str> {
         let d = &self.devices;
         let id = |r: &Option<DeviceRef>| r.as_ref().map(|r| r.id.clone());
-        let (out, spare) = (id(&d.output), id(&d.spare));
+        let (out, spare) = (id(&d.output), if own { None } else { id(&d.spare) });
         if out.is_none() {
             return Some("Choose the headphones or speakers you listen on.");
         }
-        if spare.is_none() {
+        if spare.is_none() && !own {
             return Some("Choose a spare output. Any output you don't listen on will do.");
         }
         if out == spare {
             return Some("The spare output has to be different from the one you listen on.");
         }
         for (other, msg) in [
-            (id(&d.mic_out), "The mic output can't also be your headphones or the spare output."),
-            (id(&d.stream_out), "The stream output can't also be your headphones or the spare output."),
+            (id(&d.mic_out), "The mic can't be sent to your headphones or the spare output."),
+            (id(&d.stream_out), "The stream mix can't be sent to your headphones or the spare output."),
         ] {
             if other.is_some() && (other == out || other == spare) {
                 return Some(msg);
@@ -482,18 +514,27 @@ pub struct AppInfo {
     pub stuck: bool,
 }
 
+/// An app that has a microphone open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MicApp {
+    pub exe: String,
+    /// Recording right now.
+    pub active: bool,
+    /// Straight from the mic, so without any of our processing.
+    pub direct: bool,
+}
+
 /// What the audio side reports back to the window.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
     pub outputs: Vec<DeviceRef>,
     pub inputs: Vec<DeviceRef>,
     pub apps: Vec<AppInfo>,
+    pub mic_apps: Vec<MicApp>,
     pub live: bool,
     pub error: Option<String>,
     pub other_mixer: bool,
     pub default_output: Option<String>,
-    /// The chosen output is a set of speakers, which a mic can hear.
-    pub speakers: bool,
     /// By exe name. `None` once it is known that there is no icon.
     pub icons: Arc<HashMap<String, Option<Arc<AppIcon>>>>,
     /// Shortcuts Windows refused, because another program has them.
@@ -503,6 +544,12 @@ pub struct Status {
     /// The Windows device ids of those that are there.
     pub card_ids: BTreeMap<Key, String>,
     pub default_input: Option<String>,
+    /// The user has made something else the default in Windows meanwhile.
+    pub defaults_left: bool,
+    /// Keys pressed while a shortcut is being chosen, if Windows tells us
+    /// directly. That way the number pad can be told from the other digits.
+    pub pressed: Option<Hotkey>,
+    pub hears_keys: bool,
 }
 
 struct Inner {
@@ -517,6 +564,8 @@ pub struct State {
     /// Set while the window waits for new shortcut keys, so that pressing an
     /// existing shortcut doesn't trigger it.
     pub choosing_keys: AtomicBool,
+    /// Asks for the Windows defaults to be taken again.
+    pub retake: AtomicBool,
     path: Option<PathBuf>,
     /// Held while writing the file.
     writing: Mutex<()>,
@@ -529,6 +578,7 @@ impl State {
             inner: Mutex::new(Inner { config, dirty: None }),
             status: Mutex::default(),
             choosing_keys: AtomicBool::new(false),
+            retake: AtomicBool::new(false),
             path,
             writing: Mutex::new(()),
         })
@@ -537,6 +587,10 @@ impl State {
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME"))?;
         Some(PathBuf::from(base).join("SiR Audio").join("config.json"))
+    }
+
+    pub fn log_folder(&self) -> Option<PathBuf> {
+        Some(self.path.as_ref()?.parent()?.join("logs"))
     }
 
     pub fn load() -> Arc<Self> {
@@ -552,7 +606,8 @@ impl State {
                 }
                 c
             }
-            Some(Err(_)) => {
+            Some(Err(e)) => {
+                eprintln!("Settings couldn't be read: {e}");
                 // Keep a damaged file instead of overwriting it.
                 if let Some(p) = &path {
                     let _ = std::fs::rename(p, p.with_extension("broken.json"));
@@ -624,7 +679,7 @@ mod tests {
         assert_eq!(d.output.as_ref(), Some(&outs[1]));
         assert_eq!(d.spare.as_ref(), Some(&outs[2]));
         assert_eq!(d.mic.as_ref(), Some(&ins[1]));
-        assert!(Config { devices: d, ..Default::default() }.device_problem().is_none());
+        assert!(Config { devices: d, ..Default::default() }.device_problem(false).is_none());
     }
 
     #[test]
@@ -645,37 +700,47 @@ mod tests {
         suggest(&mut d, &[dev("Speakers")], &[], Some("Speakers"));
         assert!(d.spare.is_none());
         let mut c = Config { devices: d, ..Default::default() };
-        assert!(c.device_problem().is_some());
+        assert!(c.device_problem(false).is_some());
+        assert!(c.device_problem(true).is_none(), "no spare output is needed with our own devices");
         c.devices.spare = c.devices.output.clone();
-        assert!(c.device_problem().is_some());
+        assert!(c.device_problem(false).is_some());
+        assert!(c.device_problem(true).is_none());
     }
 
     #[test]
-    fn every_channel_gets_a_sound_device_unless_told_otherwise() {
+    fn every_channel_gets_a_sound_device() {
         let mut c = Config::default();
         let names = |c: &Config| c.wanted_cards().into_iter().map(|w| w.1).collect::<Vec<_>>();
         assert_eq!(names(&c), ["SiR Game", "SiR Chat", "SiR Media", "SiR Aux", "SiR Mic", "SiR Stream"]);
-        c.cards.without.insert(MEDIA);
-        c.cards.stream = false;
+        c.want_card(Key::Stream, false);
         c.params.channel_mut(CHAT).unwrap().name = "Friends ".into();
         let id = c.params.add_channel().unwrap();
         c.params.channel_mut(id).unwrap().name = "Radio".into();
-        assert_eq!(names(&c), ["SiR Game", "SiR Friends", "SiR Aux", "SiR Radio", "SiR Mic"]);
-        c.remove_channel(MEDIA);
-        assert!(c.cards.without.is_empty());
+        assert_eq!(names(&c), ["SiR Game", "SiR Friends", "SiR Media", "SiR Aux", "SiR Radio", "SiR Mic"]);
         c.cards.on = false;
         assert!(c.wanted_cards().is_empty());
     }
 
     #[test]
-    fn an_app_stays_on_a_card_it_chose_unless_you_moved_it() {
+    fn single_typing_keys_are_let_go_on_upgrade_and_the_rest_stays() {
+        let key = |key| Hotkey { ctrl: false, alt: false, shift: false, key };
         let mut c = Config::default();
-        assert!(c.stays_on_card("Discord.exe", MEDIA));
-        c.rules.insert("discord.exe".into(), Some(CHAT));
-        assert!(!c.stays_on_card("Discord.exe", MEDIA));
-        assert!(c.stays_on_card("Discord.exe", CHAT));
-        c.rules.insert("discord.exe".into(), None);
-        assert!(!c.stays_on_card("Discord.exe", MEDIA));
+        let all = [
+            (Action::Mute(Target::Mic), key(0x4D)),
+            (Action::MixLeft, Hotkey { shift: true, ..key(0x25) }),
+            (Action::Up(Target::Master), key(0x6B)),
+            (Action::Down(Target::Master), key(0x77)),
+            (Action::MixRight, Hotkey { ctrl: true, ..key(0x27) }),
+        ];
+        c.hotkeys = all.to_vec();
+        let (mut back, _) = Config::read(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.hotkeys, all[2..]);
+        assert_eq!(back.lost_keys, [Action::Mute(Target::Mic), Action::MixLeft]);
+        // Only the last one is claimed from Windows; the others are shared.
+        assert_eq!(back.hotkeys.iter().map(|h| h.1.shared()).collect::<Vec<_>>(), [true, true, false]);
+        back.bind(Action::MixLeft, Some(KEYS));
+        assert_eq!(back.lost_keys, [Action::Mute(Target::Mic)]);
+        assert!(Config::default().hotkeys.is_empty(), "no shortcut is set by default");
     }
 
     #[test]
@@ -755,6 +820,14 @@ mod tests {
         }
     }
 
+    /// Everything from the old file is there; newer settings may be too.
+    fn keeps(new: &Value, old: &Value) -> bool {
+        match (new, old) {
+            (Value::Object(new), Value::Object(old)) => old.iter().all(|(k, v)| new.get(k).is_some_and(|n| keeps(n, v))),
+            _ => same(new, old),
+        }
+    }
+
     /// A file as 0.1.0 wrote it, with something changed in every part.
     #[test]
     fn settings_from_0_1_0_lose_nothing() {
@@ -764,22 +837,25 @@ mod tests {
         assert!(converted);
         let new = serde_json::to_value(&c).unwrap();
         for (i, strip) in old["params"]["strips"].as_array().unwrap().iter().enumerate() {
-            assert!(same(&new["params"]["channels"][i]["strip"], strip), "channel {i}");
+            assert!(keeps(&new["params"]["channels"][i]["strip"], strip), "channel {i}");
             assert_eq!(new["params"]["channels"][i]["id"], i);
         }
         for key in ["master", "stream_master", "streamer_mode", "chatmix"] {
             assert!(same(&new["params"][key], &old["params"][key]), "{key}");
         }
         for (key, value) in old["params"]["mic"].as_object().unwrap() {
-            assert!(same(&new["params"]["mic"][key], value), "mic {key}");
+            assert!(keeps(&new["params"]["mic"][key], value), "mic {key}");
         }
         for key in ["devices", "running", "rules", "catch_all", "presets", "close_to_tray", "undo", "moved"] {
             assert!(same(&new[key], &old[key]), "{key}");
         }
+        // The setting for the whine filter, now gone, is no problem either.
+        let mut later = new.clone();
+        later["params"]["mic"]["dewhine"] = true.into();
+        assert!(Config::read(&later.to_string()).unwrap().0 == c);
         assert_eq!(c.hotkeys.len(), 7);
         assert_eq!(c.hotkey(Action::Mute(Target::Mic)), Some(KEYS));
         assert_eq!(c.hotkey(Action::MixRight).unwrap().key, 0x27);
-        assert!(c.params.mic.dewhine);
         assert_eq!(c.channel_for("spotify.exe"), Some(AUX));
     }
 

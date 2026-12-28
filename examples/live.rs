@@ -12,7 +12,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("look") => {
-            for s in devices::sessions().unwrap() {
+            for s in [false, true].into_iter().flat_map(|mics| devices::sessions(mics).unwrap()) {
                 let name = sir_audio::win::process::ProcessRef::open(s.pid).and_then(|p| p.path()).unwrap_or_default();
                 println!("active={} vol={:.2} {} on {}", s.active, s.volume(), name.rsplit('\\').next().unwrap(), s.device);
             }
@@ -106,6 +106,8 @@ mod live {
         // As if the spare had been in another USB port the last time.
         let named = devices_named(spare);
         c.devices = Devices { output: dev(output), spare: Some(DeviceRef { id: "{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}".into(), name: named.replacen('(', "(9- ", 1) }), ..Default::default() };
+        // This checks the way without our own devices.
+        c.cards.on = false;
         c.close_to_tray = false;
         c.guessed = true;
         c.bind(Action::Mute(Target::Channel(GAME)), Some(Hotkey { ctrl: true, alt: true, shift: true, key: 0x87 }));
@@ -129,7 +131,7 @@ mod live {
         let routing = AppRouting::new().unwrap();
         let choice = |pid: u32| routing.choice(pid).unwrap()[0].clone();
         let tone = Kill(Command::new(probe).args(["--tone", "classic", "60"]).spawn().unwrap());
-        let on = |pid: u32| devices::sessions().unwrap().into_iter().filter(|s| s.pid == pid && s.active).map(|s| s.device).collect::<Vec<_>>();
+        let on = |pid: u32| devices::sessions(false).unwrap().into_iter().filter(|s| s.pid == pid && s.active).map(|s| s.device).collect::<Vec<_>>();
         sleep(Duration::from_secs(1));
         let home = on(tone.0.id());
 

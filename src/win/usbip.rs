@@ -208,7 +208,9 @@ mod tests {
         for capture in [false, true] {
             for (id, device) in crate::win::devices::hardware_ids(capture) {
                 assert!(device.contains('\\'), "{id}: no device id, got {device:?}");
-                assert_eq!(card_of(&device), None, "{device}");
+                // Ours are there while SiR Audio runs on this PC.
+                let marked = device.to_uppercase().contains("VID_1209&PID_000A");
+                assert_eq!(card_of(&device).is_some(), marked, "{device}");
             }
         }
     }

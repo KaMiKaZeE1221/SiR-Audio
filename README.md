@@ -9,19 +9,26 @@ A Sonar-style audio mixer for Windows, written in Rust with a native Rust window
 - ChatMix slider, and a streamer mode with a second set of faders for what your stream hears.
 - 10-band parametric equalizer per channel with live spectrum, bass/voice/treble sliders, presets you can save and share as text.
 - Spatial audio, smart volume and volume boost.
-- Mic (and Chat): AI noise cancellation, noise gate, compressor. The mic also has background and impact noise reduction and lets you hear yourself, with a whine filter and protection against howling.
-- Global keyboard shortcuts, tray icon, start with Windows.
+- Mic: AI noise cancellation with two engines and presets, noise gate, compressor, background and impact noise reduction, and hearing yourself. The mixer lists the apps that are using the mic. Channels have a lighter noise cancellation, a gate and a compressor.
+- Global keyboard shortcuts, tray icon, start with Windows. Single keys on the number pad, function and media keys work as shortcuts without being taken from other programs.
+- Eight themes, an accent colour, four styles, five icon sets, five level bars and five equalizer graphs.
+- A log with two levels, in `%APPDATA%\SiR Audio\logs`, never larger than 5 MB.
 
 ## How it works
 
-The mixer itself needs no driver.
-Windows can send each app to a chosen output. SiR Audio sends your apps to a *spare* output (one you don't listen on), keeps it muted, records each app from there, processes it, and plays the mix on your headphones. When the mixer stops, each app gets back the output it had before.
+With its own sound devices, every channel is an output in Windows. While the mixer runs, the channel for new apps is the default output, Chat the default for calls and SiR Mic the default microphone, and other apps are sent straight to the device of their channel. The mixer plays the result on your headphones. When it stops, closes or is started after a crash, the earlier defaults and the outputs of all apps come back.
+
+Without the driver there is another way. Windows can send each app to a chosen output, so SiR Audio sends your apps to a *spare* output (one you don't listen on), keeps it muted, records each app from there, processes it, and plays the mix on your headphones. When the mixer stops, each app gets back the output it had before.
 
 Windows only lets an app be put back while it is open. Apps you closed while the mixer was on are put back the next time you open them with SiR Audio running (the mixer can be off). The window lists the ones still waiting.
 
+### Noise cancellation
+
+The strong engine is [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet), followed by RNNoise for what is left of steady noise; the light one is RNNoise alone. Everything runs on this PC. On made-up speech with key clicks, the pauses got 8 dB quieter with RNNoise and over 80 dB quieter with the strong engine, which takes 5 to 11% of one processor core and adds 20 to 30 ms. Neither can tell your voice from others in the room.
+
 ### Its own sound devices
 
-Each is a USB sound card that exists only in software (`src/cards.rs`, on top of [usbip-audio](https://github.com/network-audio/usbip-audio)), served on 127.0.0.1 and plugged into Windows by the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, version 0.9.8.1 or later. The installer carries that driver's own unmodified installer. The devices exist while the mixer is on. Windows' default devices stay as they were unless you press the button for it, and come back when the mixer stops.
+Each is a USB sound card that exists only in software (`src/cards.rs`, on top of [usbip-audio](https://github.com/network-audio/usbip-audio)), served on 127.0.0.1 and plugged into Windows by the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, version 0.9.8.1 or later. The installer carries that driver's own unmodified installer. The devices exist while the mixer is on. A switch in Settings keeps them from becoming the Windows defaults.
 
 Without the driver, sending the processed mic or the stream mix to *other apps* needs a virtual cable, such as VB-CABLE.
 

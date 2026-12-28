@@ -124,20 +124,52 @@ pub fn restore_default(id: &str, calls: bool) -> windows::core::Result<()> {
     set_default(id, if calls { &[COMMUNICATIONS] } else { &[CONSOLE, MULTIMEDIA] })
 }
 
-fn set_default(id: &str, roles: &[i32]) -> windows::core::Result<()> {
+/// The interface behind Windows' own Sound window, and its list of methods.
+unsafe fn policy_config() -> windows::core::Result<(windows::core::IUnknown, *const usize)> {
     use windows::core::{IUnknown, Interface};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     const CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
     const POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
-    const SET_DEFAULT_SLOT: usize = 13;
     super::devices::init_com();
+    let unknown: IUnknown = CoCreateInstance(&CLIENT, None, CLSCTX_ALL)?;
+    let mut raw = std::ptr::null_mut();
+    unknown.query(&POLICY_CONFIG, &mut raw).ok()?;
+    let config = IUnknown::from_raw(raw);
+    let slots = *(config.as_raw() as *const *const usize);
+    Ok((config, slots))
+}
+
+/// A text value the way Windows' property functions take it.
+#[repr(C)]
+struct TextValue {
+    kind: u16,
+    unused: [u16; 3],
+    text: *const u16,
+    more: usize,
+}
+
+/// Renames a device, as its Properties page in the Sound window does. Only for
+/// our own devices.
+pub fn set_name(id: &str, name: &str) -> windows::core::Result<()> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    const SET_PROPERTY_SLOT: usize = 12;
+    const LPWSTR: u16 = 31;
+    let (id, name) = (HSTRING::from(id), HSTRING::from(name));
+    unsafe {
+        let (config, slots) = policy_config()?;
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *const PROPERTYKEY, *const TextValue) -> HRESULT = std::mem::transmute(*slots.add(SET_PROPERTY_SLOT));
+        let value = TextValue { kind: LPWSTR, unused: [0; 3], text: name.as_ptr(), more: 0 };
+        set(config.as_raw(), PCWSTR(id.as_ptr()), 0, &super::devices::MAIN_NAME, &value).ok()
+    }
+}
+
+fn set_default(id: &str, roles: &[i32]) -> windows::core::Result<()> {
+    use windows::core::Interface;
+    const SET_DEFAULT_SLOT: usize = 13;
     let id = HSTRING::from(id);
     unsafe {
-        let unknown: IUnknown = CoCreateInstance(&CLIENT, None, CLSCTX_ALL)?;
-        let mut raw = std::ptr::null_mut();
-        unknown.query(&POLICY_CONFIG, &mut raw).ok()?;
-        let config = IUnknown::from_raw(raw);
-        let slots = *(config.as_raw() as *const *const usize);
+        let (config, slots) = policy_config()?;
         let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT = std::mem::transmute(*slots.add(SET_DEFAULT_SLOT));
         for role in roles {
             set(config.as_raw(), PCWSTR(id.as_ptr()), *role).ok()?;

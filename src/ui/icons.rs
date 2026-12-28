@@ -22,7 +22,12 @@ pub const GATE: &str = p::DOOR_OPEN;
 pub const COMPRESS: &str = p::WAVEFORM;
 pub const SMART: &str = p::GAUGE;
 pub const BOOST: &str = p::LIGHTNING;
-pub const WHINE: &str = p::SHIELD_CHECK;
+pub const LOOKS: &str = p::PALETTE;
+pub const LOG: &str = p::FILE_TEXT;
+pub const FOLDER: &str = p::FOLDER_OPEN;
+pub const STYLE: &str = p::SHAPES;
+pub const ICONS: &str = p::SMILEY;
+pub const BARS: &str = p::CHART_BAR;
 pub const CHAT_APPS: &str = p::CHATS_CIRCLE;
 pub const EAR: &str = p::EAR;
 pub const KEYS: &str = p::KEYBOARD;
@@ -85,4 +90,63 @@ pub const CHOICES: [(&str, &str, &str); 30] = [
 
 pub fn channel(key: &str) -> &'static str {
     CHOICES.iter().find(|c| c.0 == key).map_or(p::WAVES, |c| c.2)
+}
+
+#[cfg(test)]
+pub fn all() -> impl Iterator<Item = &'static str> {
+    [
+        MIXER,
+        MIC,
+        MIC_MUTED,
+        SETTINGS,
+        SOUND,
+        MUTED,
+        OUTPUT,
+        SPARE,
+        STREAM,
+        CARD,
+        SEND,
+        EFFECTS,
+        EQUALIZER,
+        CHATMIX,
+        SPATIAL,
+        DENOISE,
+        REDUCE,
+        GATE,
+        COMPRESS,
+        SMART,
+        BOOST,
+        LOOKS,
+        LOG,
+        FOLDER,
+        STYLE,
+        ICONS,
+        BARS,
+        CHAT_APPS,
+        EAR,
+        KEYS,
+        PRESET,
+        SHARE,
+        COPY,
+        REMOVE,
+        EDIT,
+        MORE,
+        ADD,
+        CLOSE,
+        CHECK,
+        DOWN,
+        LEFT,
+        RIGHT,
+        POWER,
+        WARN,
+        INFO,
+        UNDO,
+        APP,
+        DROP,
+        LEFT_OUT,
+        SAVE,
+        PASTE,
+    ]
+    .into_iter()
+    .chain(CHOICES.map(|c| c.2))
 }

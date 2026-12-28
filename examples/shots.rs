@@ -7,13 +7,13 @@ use sir_audio::ui::{App, Page, Tab};
 use std::sync::{Arc, Mutex};
 
 struct Shot {
-    name: &'static str,
+    name: String,
     page: Page,
     size: (f32, f32),
     zoom: f32,
     channels: usize,
     long: bool,
-    set: fn(&State),
+    set: Box<dyn Fn(&State)>,
     /// Where to click before the picture, and where to leave the pointer.
     clicks: &'static [(f32, f32)],
 }
@@ -23,7 +23,7 @@ const SMALL: (f32, f32) = (980.0, 660.0);
 const WIDE: (f32, f32) = (1880.0, 980.0);
 
 fn shots() -> Vec<Shot> {
-    let shot = |name, page, size, zoom, channels, long| Shot { name, page, size, zoom, channels, long, set: |_| {}, clicks: &[] };
+    let shot = |name: &str, page, size, zoom, channels, long| Shot { name: name.into(), page, size, zoom, channels, long, set: Box::new(|_| {}), clicks: &[] };
     use Page::*;
     let mut all = vec![
         shot("mixer", Mixer, DEFAULT, 1.0, 4, false),
@@ -52,21 +52,48 @@ fn shots() -> Vec<Shot> {
         shot("settings-shortcuts-small", Settings(Tab::Shortcuts), SMALL, 1.0, 6, false),
         shot("settings-general", Settings(Tab::General), DEFAULT, 1.0, 4, false),
     ];
-    let stream: fn(&State) = |s| s.edit(|c| c.params.streamer_mode = true);
-    all.push(Shot { set: stream, ..shot("mixer-stream", Mixer, DEFAULT, 1.0, 4, false) });
-    all.push(Shot { set: stream, ..shot("mixer-stream-small-12", Mixer, SMALL, 1.0, 12, false) });
-    all.push(Shot { set: |s| s.edit(|c| c.running = false), ..shot("mixer-off", Mixer, DEFAULT, 1.0, 4, false) });
+    let stream = |s: &State| s.edit(|c| c.params.streamer_mode = true);
+    all.push(Shot { set: Box::new(stream), ..shot("mixer-stream", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(stream), ..shot("mixer-stream-small-12", Mixer, SMALL, 1.0, 12, false) });
+    all.push(Shot { set: Box::new(|s| s.edit(|c| c.running = false)), ..shot("mixer-off", Mixer, DEFAULT, 1.0, 4, false) });
     all.push(Shot { clicks: &[(348.0, 99.0)], ..shot("open-channel-menu", Mixer, DEFAULT, 1.0, 4, false) });
     all.push(Shot { clicks: &[(760.0, 42.0)], ..shot("open-output-list", Mixer, DEFAULT, 1.0, 4, false) });
     all.push(Shot { clicks: &[(251.0, 44.0)], ..shot("open-icon-and-colour", Channel(GAME), DEFAULT, 1.0, 4, false) });
     all.push(Shot { clicks: &[(1000.0, 44.0)], ..shot("open-presets", Channel(GAME), DEFAULT, 1.0, 4, false) });
     all.push(Shot { clicks: &[(300.0, 752.0)], ..shot("open-chatmix-sides", Mixer, DEFAULT, 1.0, 6, false) });
     all.push(Shot {
-        set: |s| s.status.lock().unwrap().refused = vec![Action::Mute(Target::Mic)],
+        set: Box::new(|s| {
+            s.status.lock().unwrap().refused = vec![Action::Mute(Target::Mic)];
+            s.edit(|c| c.lost_keys = vec![Action::Up(Target::Master)]);
+        }),
         ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
     });
     all.push(shot("settings-devices-tall", Settings(Tab::Devices), (1240.0, 1300.0), 1.0, 6, false));
-    all.push(Shot { set: |s| s.status.lock().unwrap().driver = DriverState::Missing, ..shot("settings-devices-no-driver", Settings(Tab::Devices), (1240.0, 1000.0), 1.0, 4, false) });
+    all.push(Shot { set: Box::new(|s| s.status.lock().unwrap().driver = DriverState::Missing), ..shot("settings-devices-no-driver", Settings(Tab::Devices), (1240.0, 1000.0), 1.0, 4, false) });
+    all.push(shot("settings-appearance", Settings(Tab::Appearance), (1240.0, 1250.0), 1.0, 4, false));
+    all.push(shot("settings-appearance-small", Settings(Tab::Appearance), SMALL, 1.0, 4, false));
+    use sir_audio::looks::*;
+    let mut look = |name: String, page, looks: Looks| all.push(Shot { set: Box::new(move |s| s.edit(|c| c.looks = looks)), ..shot(&name, page, DEFAULT, 1.0, 5, false) });
+    for theme in Theme::ALL {
+        let l = Looks { theme: *theme, ..Default::default() };
+        look(format!("look-theme-{theme:?}-mixer"), Mixer, l);
+        look(format!("look-theme-{theme:?}-channel"), Channel(GAME), l);
+        look(format!("look-theme-{theme:?}-mic"), Channel(MIC), l);
+    }
+    for style in Style::ALL {
+        look(format!("look-style-{style:?}-mixer"), Mixer, Looks { style: *style, ..Default::default() });
+        look(format!("look-style-{style:?}-light"), Settings(Tab::General), Looks { style: *style, theme: Theme::Light, ..Default::default() });
+    }
+    for icons in IconSet::ALL {
+        look(format!("look-icons-{icons:?}-mixer"), Mixer, Looks { icons: *icons, ..Default::default() });
+        look(format!("look-icons-{icons:?}-devices"), Settings(Tab::Devices), Looks { icons: *icons, ..Default::default() });
+    }
+    for bars in Bars::ALL {
+        look(format!("look-bars-{bars:?}"), Mixer, Looks { bars: *bars, ..Default::default() });
+    }
+    for eq in EqLook::ALL {
+        look(format!("look-eq-{eq:?}"), Channel(GAME), Looks { eq: *eq, ..Default::default() });
+    }
     all
 }
 

@@ -60,7 +60,7 @@ impl NoiseGate {
             return;
         }
         let (attack, release) = (coef(1.0), coef(60.0));
-        let (fade_in, fade_out) = (coef(2.0), coef(50.0));
+        let (fade_in, fade_out) = (coef(p.attack_ms.max(0.1)), coef(p.release_ms.max(1.0)));
         // The learned room noise falls quickly and creeps up slowly.
         let (floor_down, floor_up) = (coef(200.0), 3.0 / super::RATE);
         for f in buf.chunks_exact_mut(2) {
@@ -77,7 +77,7 @@ impl NoiseGate {
             let threshold = self.threshold_db(p);
             if level > threshold {
                 self.open = true;
-                self.hold = 9600;
+                self.hold = (p.hold_ms.max(0.0) * 48.0) as u32 + 1;
             } else if level < threshold - 4.0 {
                 self.hold = self.hold.saturating_sub(1);
                 if self.hold == 0 {
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn gate_closes_on_noise_and_opens_on_voice() {
-        let p = Gate { on: true, auto: false, threshold_db: -40.0 };
+        let p = Gate { on: true, auto: false, threshold_db: -40.0, ..Default::default() };
         let mut g = NoiseGate::default();
         let mut quiet = tone(-55.0, 1.0);
         g.process(p, &mut quiet);
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn auto_gate_learns_the_room() {
-        let p = Gate { on: true, auto: true, threshold_db: 0.0 };
+        let p = Gate { on: true, auto: true, threshold_db: 0.0, ..Default::default() };
         let mut g = NoiseGate::default();
         let mut room = tone(-58.0, 6.0);
         g.process(p, &mut room);

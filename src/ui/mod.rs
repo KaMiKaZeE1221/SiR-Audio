@@ -2,6 +2,8 @@ mod channel;
 mod eq_view;
 pub mod icons;
 mod keys;
+pub use keys::keys_name;
+mod looks;
 mod mixer;
 mod settings;
 pub mod theme;
@@ -30,6 +32,7 @@ pub enum Page {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Devices,
+    Appearance,
     Shortcuts,
     General,
 }
@@ -74,7 +77,8 @@ pub fn target_of(id: ChannelId) -> Target {
 
 impl App {
     pub fn new(ctx: &Context, state: Arc<State>) -> Self {
-        theme::apply(ctx);
+        theme::fonts(ctx);
+        theme::wear(ctx, &state.peek(|c| c.looks));
         let art = app_mark();
         let size = [art.width as usize, art.height as usize];
         let mark = ctx.load_texture("mark", ColorImage::from_rgba_unmultiplied(size, &art.rgba), SMOOTH);
@@ -169,19 +173,23 @@ impl App {
         r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name));
         let p = ui.painter();
         let t = ui.ctx().animate_bool_responsive(r.id.with("on"), on);
-        p.rect_filled(rect, 8.0, surface(ui, &r, RAIL).lerp_to_gamma(RAISED, t));
+        p.rect_filled(rect, rd(8.0), surface(ui, &r, pal().rail).lerp_to_gamma(pal().raised, t));
         if t > 0.0 {
             let bar = Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 18.0 * t));
             p.rect_filled(bar, 1.5, color);
         }
-        let ink = if on || r.hovered() { TEXT } else { DIM };
+        let ink = if on || r.hovered() { pal().text } else { pal().dim };
         let at = pos2(rect.left() + 22.0, rect.center().y);
-        p.text(at, Align2::CENTER_CENTER, glyph, if on { symbol_filled(20.0) } else { symbol(20.0) }, if on { color } else { color.lerp_to_gamma(DIM, 0.35) });
+        if on {
+            mark(p, at, glyph, 20.0, color);
+        } else {
+            icon(p, at, glyph, 20.0, color.lerp_to_gamma(pal().dim, 0.35));
+        }
         let room = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top()), pos2(rect.right() - if muted { 32.0 } else { 10.0 }, rect.bottom()));
         let cut = line(p, room, Align::Min, name, if on { strong(15.0) } else { plain(15.0) }, ink);
         if muted {
             let glyph = if page == Page::Channel(MIC) { icons::MIC_MUTED } else { icons::MUTED };
-            icon(p, pos2(rect.right() - 18.0, rect.center().y), glyph, 15.0, MUTE.lerp_to_gamma(TEXT, 0.2));
+            icon(p, pos2(rect.right() - 18.0, rect.center().y), glyph, 15.0, pal().mute.lerp_to_gamma(pal().text, 0.2));
         }
         ring(ui, &r, 8.0);
         if r.clicked() {
@@ -199,11 +207,11 @@ impl App {
             ui.label(RichText::new("SiR Audio").font(strong(19.0)));
         });
         ui.add_space(16.0);
-        self.rail_item(ui, Page::Mixer, icons::MIXER, "Mixer", ACCENT, false);
+        self.rail_item(ui, Page::Mixer, icons::MIXER, "Mixer", pal().accent, false);
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new("Channels").font(strong(12.5)).color(FAINT));
+            ui.label(RichText::new("Channels").font(strong(12.5)).color(pal().faint));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, icons::ADD, "Add a channel", 28.0).clicked() {
                     self.new_channel(ui, c);
@@ -224,11 +232,11 @@ impl App {
         ui.add_space(8.0);
         hairline(ui);
         ui.add_space(8.0);
-        self.rail_item(ui, Page::Channel(MIC), icons::MIC, "Mic", MIC_COLOR, c.params.mic.out.mute);
-        self.rail_item(ui, Page::Settings(Tab::Devices), icons::SETTINGS, "Settings", ACCENT, false);
+        self.rail_item(ui, Page::Channel(MIC), icons::MIC, "Mic", pal().mic, c.params.mic.out.mute);
+        self.rail_item(ui, Page::Settings(Tab::Devices), icons::SETTINGS, "Settings", pal().accent, false);
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(16.0);
-            let problem = c.device_problem();
+            let problem = c.device_problem(c.own_devices(&status.driver));
             let (label, look) = if c.running { ("Stop mixer", Look::Plain) } else { ("Start mixer", Look::Main) };
             let r = ui.add_enabled_ui(c.running || problem.is_none(), |ui| wide_button(ui, icons::POWER, label, look, 40.0)).inner;
             if let Some(p) = problem.filter(|_| !c.running) {
@@ -238,15 +246,15 @@ impl App {
             }
             ui.add_space(8.0);
             let (color, text) = match (c.running, status.live) {
-                (false, _) => (FAINT, "Mixer is off"),
-                (true, true) => (LIVE, "Mixer is on"),
-                (true, false) => (theme::WARN, "Starting"),
+                (false, _) => (pal().faint, "Mixer is off"),
+                (true, true) => (pal().live, "Mixer is on"),
+                (true, false) => (pal().warn, "Starting"),
             };
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 ui.painter().circle_filled(r.center(), 7.0, color.gamma_multiply(0.22));
                 ui.painter().circle_filled(r.center(), 3.5, color);
-                ui.label(RichText::new(text).size(13.0).color(DIM));
+                ui.label(RichText::new(text).size(13.0).color(pal().dim));
             });
         });
     }
@@ -266,7 +274,7 @@ impl App {
             Some(t) => {
                 ui.painter().image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
             }
-            None => icon(ui.painter(), rect.center(), icons::APP, rect.height(), DIM),
+            None => icon(ui.painter(), rect.center(), icons::APP, rect.height(), pal().dim),
         }
     }
 
@@ -285,10 +293,10 @@ impl App {
         let Some(n) = &self.notice else { return };
         let mut undo = false;
         Area::new(Id::unique("notice")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(104.0, -20.0)).show(ui.ctx(), |ui| {
-            let frame = Frame::new().fill(Color32::from_rgb(47, 53, 65)).stroke(Stroke::new(1.0, EDGE)).corner_radius(10.0);
+            let frame = Frame::new().fill(pal().window).stroke(Stroke::new(1.0, pal().edge)).corner_radius(rd(10.0));
             frame.shadow(ui.visuals().popup_shadow).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(n.glyph).font(symbol(18.0)).color(ACCENT));
+                    glyph(ui, n.glyph, 18.0, pal().accent);
                     ui.add(Label::new(&n.text).extend());
                     if n.undo.is_some() {
                         undo = button(ui, icons::UNDO, "Undo", Look::Plain).clicked();
@@ -325,6 +333,7 @@ impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let before = self.state.get();
         let mut c = before.clone();
+        theme::wear(ui.ctx(), &c.looks);
         #[cfg(windows)]
         if c.close_to_tray && ui.input(|i| i.viewport().close_requested()) && crate::win::system::hide_window() {
             ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
@@ -350,9 +359,9 @@ impl App {
             .exact_size(208.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(Frame::new().fill(RAIL).inner_margin(Margin::symmetric(12, 0)))
+            .frame(Frame::new().fill(pal().rail).inner_margin(Margin::symmetric(12, 0)))
             .show(ui, |ui| self.rail(ui, &mut c, &status));
-        CentralPanel::default().frame(Frame::new().fill(BACK).inner_margin(Margin::same(20))).show(ui, |ui| match self.page {
+        CentralPanel::default().frame(Frame::new().fill(pal().back).inner_margin(Margin::same(20))).show(ui, |ui| match self.page {
             Page::Mixer => self.mixer(ui, &mut c, &status),
             Page::Channel(id) => self.channel(ui, &mut c, &status, id),
             Page::Settings(tab) => self.settings(ui, &mut c, &status, tab),
@@ -375,7 +384,7 @@ pub fn app_mark() -> IconData {
 
 fn card_wanted(c: &Config, key: CardKey) -> bool {
     c.cards.on && match key {
-        CardKey::Channel(id) => !c.cards.without.contains(&id),
+        CardKey::Channel(_) => true,
         CardKey::Mic => c.cards.mic,
         CardKey::Stream => c.cards.stream,
     }
@@ -383,10 +392,10 @@ fn card_wanted(c: &Config, key: CardKey) -> bool {
 
 /// Why there are no sound devices at all, if there aren't.
 fn driver_problem(status: &Status) -> Option<String> {
-    let again = "Run the SiR Audio installer again and leave \u{201c}Sound devices\u{201d} ticked.";
+    let again = "Until then the mixer needs a spare output. Run the SiR Audio installer again and leave \u{201c}Sound devices\u{201d} ticked.";
     match &status.driver {
         DriverState::Ready => None,
-        DriverState::Missing => Some(format!("Not installed. Everything else works without it. {again}")),
+        DriverState::Missing => Some(format!("Not installed. {again}")),
         DriverState::Old(v) => Some(format!("The sound device driver on this PC ({v}) is too old. {again}")),
     }
 }
@@ -395,20 +404,20 @@ fn driver_problem(status: &Status) -> Option<String> {
 fn card_line(ui: &mut Ui, c: &Config, status: &Status, key: CardKey) {
     let name = c.wanted_cards().into_iter().find(|w| w.0 == key).map(|w| w.1).unwrap_or_default();
     let (glyph, color, text) = if !c.cards.on {
-        (icons::INFO, DIM, "Sound devices are turned off in Settings.".into())
+        (icons::INFO, pal().dim, "Sound devices are turned off in Settings.".into())
     } else if let Some(p) = driver_problem(status) {
-        (icons::INFO, DIM, p)
+        (icons::INFO, pal().dim, p)
     } else if !c.running {
-        (icons::INFO, DIM, format!("{name} is in Windows while the mixer is on."))
+        (icons::INFO, pal().dim, format!("{name} is in Windows while the mixer is on."))
     } else {
         match status.cards.get(&key) {
-            Some(CardState::On) => (icons::CHECK, LIVE, format!("In Windows as {name}")),
-            Some(CardState::Failed(why)) => (icons::WARN, theme::WARN, format!("Windows didn't take {name}. The mixer works without it. {why}")),
-            _ => (icons::INFO, DIM, format!("Adding {name} to Windows\u{2026}")),
+            Some(CardState::On) => (icons::CHECK, pal().live, format!("In Windows as {name}")),
+            Some(CardState::Failed(why)) => (icons::WARN, pal().warn, format!("Windows didn't take {name}. The mixer works without it. {why}")),
+            _ => (icons::INFO, pal().dim, format!("Adding {name} to Windows\u{2026}")),
         }
     };
-    ui.label(RichText::new(glyph).font(symbol(15.0)).color(color));
-    ui.add(Label::new(RichText::new(text).size(13.5).color(if color == LIVE { TEXT } else { color })).truncate());
+    widgets::glyph(ui, glyph, 15.0, color);
+    ui.add(Label::new(RichText::new(text).size(13.5).color(if color == pal().live { pal().text } else { color })).truncate());
 }
 
 #[cfg(test)]
@@ -477,7 +486,7 @@ mod tests {
                 let mut w = Window::new(channels, size);
                 for stream in [false, true] {
                     w.state.edit(|c| c.params.streamer_mode = stream);
-                    let tabs = [Tab::Devices, Tab::Shortcuts, Tab::General].map(Page::Settings);
+                    let tabs = [Tab::Devices, Tab::Appearance, Tab::Shortcuts, Tab::General].map(Page::Settings);
                     for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME)].into_iter().chain(tabs) {
                         w.app.page = page;
                         (0..3).for_each(|_| w.frame(vec![]));
@@ -488,10 +497,44 @@ mod tests {
     }
 
     #[test]
+    fn every_page_draws_in_every_look() {
+        use crate::looks::*;
+        let mut w = Window::new(6, vec2(1000.0, 700.0));
+        for (i, theme) in Theme::ALL.iter().enumerate() {
+            for (n, style) in Style::ALL.iter().enumerate() {
+                let looks = Looks { theme: *theme, style: *style, icons: IconSet::ALL[(i + n) % 5], bars: Bars::ALL[(i + n) % 5], eq: EqLook::ALL[(i + n) % 5], accent: None };
+                w.state.edit(|c| c.looks = looks);
+                for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME), Page::Settings(Tab::Appearance), Page::Settings(Tab::General)] {
+                    w.app.page = page;
+                    (0..2).for_each(|_| w.frame(vec![]));
+                }
+                assert_eq!(w.state.get().looks, looks);
+            }
+        }
+    }
+
+    #[test]
+    fn single_keys_are_only_accepted_where_they_do_no_harm() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        let up = Action::Up(Target::Master);
+        let key = |key| Hotkey { ctrl: false, alt: false, shift: false, key };
+        // As Windows reports them, which is how the number pad is recognised.
+        w.state.status.lock().unwrap().hears_keys = true;
+        for (code, fine) in [(0x41, false), (0x20, false), (0x35, false), (0xBB, false), (0x6B, true), (0x65, true), (0x7C, true), (0xAF, true)] {
+            w.state.edit(|c| c.bind(up, None));
+            w.app.capturing = Some(up);
+            w.state.status.lock().unwrap().pressed = Some(key(code));
+            w.frame(vec![]);
+            assert_eq!(w.state.get().hotkey(up), fine.then_some(key(code)), "{code:#x}");
+            assert_eq!(w.app.capturing.is_none(), fine);
+        }
+    }
+
+    #[test]
     fn drawing_changes_no_settings() {
         let mut w = Window::new(6, vec2(1240.0, 800.0));
         let before = w.state.get();
-        for page in [Page::Mixer, Page::Channel(CHAT), Page::Channel(MIC), Page::Settings(Tab::General), Page::Settings(Tab::Devices)] {
+        for page in [Page::Mixer, Page::Channel(CHAT), Page::Channel(MIC), Page::Settings(Tab::General), Page::Settings(Tab::Devices), Page::Settings(Tab::Appearance), Page::Settings(Tab::Shortcuts)] {
             w.app.page = page;
             (0..4).for_each(|_| w.frame(vec![]));
         }

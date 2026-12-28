@@ -123,12 +123,69 @@ pub struct Gate {
     pub on: bool,
     pub auto: bool,
     pub threshold_db: f32,
+    /// How fast it opens and closes, and how long it waits in between.
+    pub attack_ms: f32,
+    pub hold_ms: f32,
+    pub release_ms: f32,
 }
 
 impl Default for Gate {
     fn default() -> Self {
-        Self { on: false, auto: true, threshold_db: -45.0 }
+        Self { on: false, auto: true, threshold_db: -45.0, attack_ms: 2.0, hold_ms: 200.0, release_ms: 50.0 }
     }
+}
+
+/// The networks that clean up your voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum Engine {
+    /// DeepFilterNet: removes key clicks too.
+    #[default]
+    Strong,
+    /// RNNoise: quicker and lighter.
+    Light,
+}
+
+impl<'de> Deserialize<'de> for Engine {
+    /// Anything unknown is the default, not a reason to refuse the whole file.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(if v.as_str() == Some("Light") { Self::Light } else { Self::Strong })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Denoise {
+    pub on: bool,
+    /// At 1 nothing of the original sound is left in.
+    pub amount: f32,
+    pub engine: Engine,
+    /// A second pass for what the first one leaves of steady noise.
+    pub cleanup: bool,
+    /// How sure it has to be that someone speaks; 0 leaves the mic open.
+    pub voice: f32,
+    /// How long the mic stays open after the last word.
+    pub hold_ms: f32,
+}
+
+impl Default for Denoise {
+    fn default() -> Self {
+        Self { on: true, amount: 1.0, engine: Engine::Strong, cleanup: true, voice: 0.25, hold_ms: 400.0 }
+    }
+}
+
+impl Denoise {
+    pub const PRESETS: [(&'static str, Self); 4] = {
+        const fn p(engine: Engine, cleanup: bool, voice: f32, hold_ms: f32) -> Denoise {
+            Denoise { on: true, amount: 1.0, engine, cleanup, voice, hold_ms }
+        }
+        [
+            ("Light", p(Engine::Light, false, 0.0, 400.0)),
+            ("Natural", p(Engine::Strong, false, 0.0, 400.0)),
+            ("Balanced", p(Engine::Strong, true, 0.25, 400.0)),
+            ("Aggressive", p(Engine::Strong, true, 0.5, 200.0)),
+        ]
+    };
 }
 
 /// Position of one source in one mix.
@@ -193,11 +250,9 @@ pub struct Mic {
     /// Hearing yourself.
     pub sidetone: Toggle,
     pub gain_db: f32,
-    /// Remove the whine that USB microphones pick up.
-    pub dewhine: bool,
     pub eq: Eq,
     pub gate: Gate,
-    pub denoise: Toggle,
+    pub denoise: Denoise,
     /// Steady noise such as fans.
     pub background: Toggle,
     /// Short noise such as key presses.
@@ -213,10 +268,9 @@ impl Default for Mic {
             stream: Fader::default(),
             sidetone: Toggle { on: false, amount: 0.5 },
             gain_db: 0.0,
-            dewhine: true,
             eq: Eq::default(),
             gate: Gate::default(),
-            denoise: Toggle { on: true, amount: 0.8 },
+            denoise: Denoise::default(),
             background: Toggle { on: false, amount: 0.4 },
             impact: Toggle { on: false, amount: 0.4 },
             compressor: Toggle { on: false, amount: 0.4 },

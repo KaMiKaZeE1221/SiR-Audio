@@ -27,6 +27,23 @@ pub struct Reading {
     pub centred: bool,
     pub color: [u8; 3],
     pub dimmed: bool,
+    pub shades: Shades,
+}
+
+/// From the chosen theme.
+#[derive(Clone, Copy)]
+pub struct Shades {
+    pub back: [u8; 3],
+    pub text: [u8; 3],
+    pub faint: [u8; 3],
+    pub track: [u8; 3],
+    pub font: &'static str,
+}
+
+impl Default for Shades {
+    fn default() -> Self {
+        Self { back: [21, 24, 30], text: [233, 236, 241], faint: [110, 119, 134], track: [48, 54, 66], font: "Phosphor-Fill" }
+    }
 }
 
 thread_local! {
@@ -46,6 +63,8 @@ impl Osd {
                 &include_bytes!("../../assets/Barlow-Medium.ttf")[..],
                 &include_bytes!("../../assets/Barlow-SemiBold.ttf")[..],
                 egui_phosphor::Variant::Fill.font_bytes(),
+                egui_phosphor::Variant::Bold.font_bytes(),
+                egui_phosphor::Variant::Light.font_bytes(),
             ] {
                 let mut added = 0;
                 AddFontMemResourceEx(font.as_ptr() as *const _, font.len() as u32, None, &mut added);
@@ -174,17 +193,17 @@ unsafe fn write(dc: HDC, mut r: RECT, text: &str, font: PCWSTR, size: f32, color
 
 unsafe fn paint(dc: HDC, r: RECT, now: &Reading, zoom: f32) {
     let s = |v: f32| (v * zoom).round() as i32;
-    let color = if now.dimmed { [110, 119, 134] } else { now.color };
+    let color = if now.dimmed { now.shades.faint } else { now.color };
     SetBkMode(dc, TRANSPARENT);
-    fill(dc, r, [21, 24, 30]);
-    let ink = [233, 236, 241];
+    fill(dc, r, now.shades.back);
+    let ink = now.shades.text;
     let icon = RECT { left: s(14.0), top: 0, right: s(48.0), bottom: r.bottom };
-    write(dc, icon, now.icon, w!("Phosphor-Fill"), 26.0 * zoom, color, DT_CENTER);
+    write(dc, icon, now.icon, PCWSTR(HSTRING::from(now.shades.font).as_ptr()), 26.0 * zoom, color, DT_CENTER);
     let top = RECT { left: s(60.0), top: s(10.0), right: r.right - s(18.0), bottom: s(36.0) };
     write(dc, RECT { left: top.right - s(76.0), ..top }, &now.value, w!("Barlow SemiBold"), 17.0 * zoom, ink, DT_RIGHT);
     write(dc, RECT { right: top.right - s(80.0), ..top }, &now.name, w!("Barlow SemiBold"), 17.0 * zoom, ink, DT_LEFT);
     let track = RECT { left: top.left, top: s(43.0), right: top.right, bottom: s(48.0) };
-    fill(dc, track, [48, 54, 66]);
+    fill(dc, track, now.shades.track);
     let at = track.left + ((track.right - track.left) as f32 * now.level.clamp(0.0, 1.0)) as i32;
     let from = if now.centred { (track.left + track.right) / 2 } else { track.left };
     fill(dc, RECT { left: at.min(from), right: at.max(from).max(at.min(from) + s(2.0)), ..track }, color);

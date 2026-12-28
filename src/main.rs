@@ -20,6 +20,9 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let state = if demo_mode { demo::state() } else { State::load() };
+    if let Some(folder) = state.log_folder() {
+        sir_audio::log::start(&folder, state.peek(|c| c.logging));
+    }
     #[cfg(windows)]
     let runtime = (!demo_mode).then(|| sir_audio::win::runtime::Runtime::start(state.clone()));
     #[cfg(windows)]

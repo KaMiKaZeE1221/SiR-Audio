@@ -1,5 +1,6 @@
 use crate::config::DefaultDevices;
 use windows::core::{Interface, Result, HSTRING, PWSTR};
+use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
@@ -25,6 +26,22 @@ pub fn default_id(capture: bool) -> Option<String> {
     unsafe { Some(take(enumerator().ok()?.GetDefaultAudioEndpoint(flow, eConsole).ok()?.GetId().ok()?)) }
 }
 
+/// Every connected output and input.
+pub fn active_ids() -> Vec<String> {
+    let list = |flow| -> Result<Vec<String>> {
+        unsafe {
+            let all = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+            Ok((0..all.GetCount()?).filter_map(|i| Some(take(all.Item(i).ok()?.GetId().ok()?))).collect())
+        }
+    };
+    [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect()
+}
+
+/// For the log: a device's full name.
+pub fn name(id: &str) -> String {
+    super::stream::name_of(id).unwrap_or_else(|| "an unknown device".into())
+}
+
 /// Windows' default devices.
 pub fn defaults() -> DefaultDevices {
     let read = |flow, role| unsafe { Some(take(enumerator().ok()?.GetDefaultAudioEndpoint(flow, role).ok()?.GetId().ok()?)) };
@@ -47,29 +64,23 @@ pub fn endpoint_level(id: &str) -> Result<f32> {
     unsafe { endpoint_volume(id)?.GetMasterVolumeLevelScalar() }
 }
 
-/// Loudspeakers, as opposed to headphones or a headset. Windows only knows what
-/// the socket is meant for, so this can be wrong.
-pub fn is_speakers(id: &str) -> bool {
-    use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt32};
-    const FORM_FACTOR: PROPERTYKEY =
-        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
-    let read = || -> Result<u32> {
-        unsafe {
-            let store = enumerator()?.GetDevice(&HSTRING::from(id))?.OpenPropertyStore(STGM_READ)?;
-            let mut value = store.GetValue(&FORM_FACTOR)?;
-            let kind = PropVariantToUInt32(&value);
-            let _ = PropVariantClear(&mut value);
-            kind
-        }
-    };
-    read().is_ok_and(|kind| kind == Speakers.0 as u32)
+/// The first part of a device's name: "Speakers" in "Speakers (USB Audio)".
+pub const MAIN_NAME: PROPERTYKEY =
+    PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
+
+pub fn main_name(id: &str) -> Result<String> {
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    unsafe {
+        let mut value = enumerator()?.GetDevice(&HSTRING::from(id))?.OpenPropertyStore(STGM_READ)?.GetValue(&MAIN_NAME)?;
+        let text = PropVariantToStringAlloc(&value).map(|p| take(p));
+        let _ = PropVariantClear(&mut value);
+        text
+    }
 }
 
 /// Every active output or input, with the Windows id of the device behind it.
 /// Reads properties only; nothing is opened.
 pub fn hardware_ids(capture: bool) -> Vec<(String, String)> {
-    use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
     /// "{1}." followed by the device id.
     const DEVICE: PROPERTYKEY =
@@ -118,11 +129,12 @@ impl Session {
     }
 }
 
-/// Every app audio session on every active output.
-pub fn sessions() -> Result<Vec<Session>> {
+/// Every app audio session on every active output, or on every active mic.
+/// Listing them opens nothing.
+pub fn sessions(capture: bool) -> Result<Vec<Session>> {
     let mut out = Vec::new();
     unsafe {
-        let devices = enumerator()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let devices = enumerator()?.EnumAudioEndpoints(if capture { eCapture } else { eRender }, DEVICE_STATE_ACTIVE)?;
         for i in 0..devices.GetCount()? {
             let _ = (|| -> Result<()> {
                 let dev = devices.Item(i)?;

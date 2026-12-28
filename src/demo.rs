@@ -88,6 +88,8 @@ pub fn fill_status(state: &State) {
     ]
     .map(app)
     .to_vec();
+    let user = |exe: &str, active, direct| MicApp { exe: exe.into(), active, direct };
+    s.mic_apps = vec![user("Discord.exe", true, false), user("obs64.exe", true, true)];
     s.live = config.running;
     let cards = if config.running && s.driver == DriverState::Ready { config.wanted_cards() } else { Vec::new() };
     s.card_ids = cards.iter().map(|w| (w.0, w.1.clone())).collect();

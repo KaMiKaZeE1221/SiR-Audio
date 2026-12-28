@@ -42,8 +42,11 @@ impl Key {
     /// Windows keeps a device's settings, and its name, by serial number. The
     /// same channel under the same name is always the same device; a new name
     /// makes a new one, so Windows can't go on showing the old name.
+    ///
+    /// The leading "2" belongs to the names: up to 0.3.1 the main name was
+    /// "Speakers", and Windows would have kept it under the old serial numbers.
     fn serial(self, name: &str) -> String {
-        let hash = name.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        let hash = std::iter::once(b'2').chain(name.bytes()).fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
         match self {
             Self::Channel(id) => format!("SIRC{id:08X}{hash:08X}"),
             Self::Mic => format!("SIRM{:08X}{hash:08X}", 0),
@@ -212,8 +215,9 @@ impl Cards {
             sample_rate: 48_000,
             playback_channels: channels(!key.records()),
             capture_channels: channels(key.records()),
-            playback_name: None,
-            capture_name: None,
+            // What Windows shows as the main name.
+            playback_name: (!key.records()).then(|| name.into()),
+            capture_name: key.records().then(|| name.into()),
             capture_connector: false,
             playback_volume: false,
         };
@@ -222,11 +226,13 @@ impl Cards {
         self.server.add(&bus, Arc::new(Uac2Device::new(config, self.lines.get(key))?));
         match self.driver.attach(self.server.port(), &bus) {
             Ok(port) => {
+                note!("Sound device added: {name}");
                 self.plugged.insert(key, Card { name: name.into(), bus, port });
                 self.tell();
                 Ok(())
             }
             Err(why) => {
+                note!("Sound device {name} couldn't be added: {why}");
                 self.server.remove(&bus);
                 Err(why)
             }
@@ -235,7 +241,10 @@ impl Cards {
 
     fn unplug(&mut self, key: Key) {
         let Some(card) = self.plugged.remove(&key) else { return };
-        let _ = self.driver.detach(card.port);
+        if let Err(why) = self.driver.detach(card.port) {
+            note!("Sound device {} didn't come off cleanly: {why}", card.name);
+        }
+        note!("Sound device removed: {}", card.name);
         // Closes the connection too, which unplugs it if the driver didn't.
         self.server.remove(&card.bus);
         self.tell();
@@ -530,7 +539,6 @@ mod tests {
     fn quiet() -> Params {
         let mut p = Params::default();
         p.mic.denoise.on = false;
-        p.mic.dewhine = false;
         p
     }
 
