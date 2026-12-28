@@ -1,0 +1,485 @@
+//! Connects the mixer engine to Windows: finds apps, moves them to the spare
+//! output, captures them, and plays the result.
+//!
+//! Threads: one control loop, one audio loop, and one small loop per captured
+//! app and per extra device. Audio crosses between them only through `ring`.
+use super::process::{parents, ProcessRef};
+use super::{devices, policy, stream::*};
+use crate::config::*;
+use crate::dsp::ring::{self, Reader, Writer};
+use crate::engine::{Block, Engine};
+use crate::params::CHANNELS;
+use crate::routing::capture_roots;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::{sleep, spawn, JoinHandle};
+use std::time::{Duration, Instant};
+
+/// Frames kept between a capture thread and the mixer (15 ms).
+const BUFFER: usize = 720;
+
+/// A thread that ends when this is dropped.
+struct Worker(Arc<AtomicBool>);
+
+impl Worker {
+    /// Runs `body` until told to stop, restarting it if a device goes away.
+    fn new(mut body: impl FnMut(&AtomicBool) -> Res<()> + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        spawn(move || {
+            devices::init_com();
+            boost_priority();
+            while !flag.load(Relaxed) {
+                if body(&flag).is_err() {
+                    sleep(Duration::from_millis(400));
+                }
+            }
+        });
+        Self(stop)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.store(true, Relaxed);
+    }
+}
+
+fn boost_priority() {
+    use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+    let mut task = 0;
+    unsafe {
+        let _ = AvSetMmThreadCharacteristicsW(windows::core::w!("Pro Audio"), &mut task);
+    }
+}
+
+fn capture_worker(mut open: impl FnMut() -> Res<Capture> + Send + 'static, mut to: Writer) -> Worker {
+    Worker::new(move |stop| {
+        let mut cap = open()?;
+        let mut buf = Vec::new();
+        while !stop.load(Relaxed) {
+            buf.clear();
+            cap.read(&mut buf, 100)?;
+            to.push(&buf);
+        }
+        Ok(())
+    })
+}
+
+fn render_worker(id: String, mut from: Reader) -> Worker {
+    Worker::new(move |stop| {
+        let mut out = Render::new(Some(&id))?;
+        let mut buf = Vec::new();
+        while !stop.load(Relaxed) {
+            let frames = out.wait()?;
+            buf.clear();
+            buf.resize(frames * 2, 0.0);
+            from.add_to(&mut buf);
+            out.write(&buf)?;
+        }
+        Ok(())
+    })
+}
+
+/// Messages to the audio loop.
+enum Patch {
+    App(u32, Arc<AtomicUsize>, Reader),
+    RemoveApp(u32),
+    Mic(Option<Reader>),
+    MicOut(Option<Writer>),
+    StreamOut(Option<Writer>),
+}
+
+/// The audio loop: the listening device sets the pace for everything.
+fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, live: Arc<AtomicBool>) -> Worker {
+    let mut engine = Engine::new(state.shared.clone());
+    let mut block = Block::default();
+    let mut apps: Vec<(u32, Arc<AtomicUsize>, Reader)> = Vec::new();
+    let (mut mic, mut mic_out, mut stream_out) = (None::<Reader>, None::<Writer>, None::<Writer>);
+    Worker::new(move |stop| {
+        live.store(false, Relaxed);
+        let mut out = Render::new(Some(&id))?;
+        while !stop.load(Relaxed) {
+            let frames = out.wait().inspect_err(|_| live.store(false, Relaxed))?;
+            while let Ok(p) = patches.try_recv() {
+                match p {
+                    Patch::App(pid, ch, r) => apps.push((pid, ch, r)),
+                    Patch::RemoveApp(pid) => apps.retain(|a| a.0 != pid),
+                    Patch::Mic(r) => mic = r,
+                    Patch::MicOut(w) => mic_out = w,
+                    Patch::StreamOut(w) => stream_out = w,
+                }
+            }
+            if frames == 0 {
+                continue;
+            }
+            block.reset(frames);
+            for (_, ch, r) in &mut apps {
+                r.add_to(&mut block.channels[ch.load(Relaxed).min(CHANNELS - 1)]);
+            }
+            if let Some(m) = &mut mic {
+                m.add_to(&mut block.mic);
+            }
+            engine.process(&mut block);
+            if let Some(w) = &mut mic_out {
+                w.push(&block.mic_out);
+            }
+            if let Some(w) = &mut stream_out {
+                w.push(&block.stream);
+            }
+            out.write(&block.monitor).inspect_err(|_| live.store(false, Relaxed))?;
+            live.store(true, Relaxed);
+        }
+        Ok(())
+    })
+}
+
+/// An app process the mixer has taken over.
+struct Taken {
+    process: ProcessRef,
+    exe: String,
+    channel: Arc<AtomicUsize>,
+    since: Instant,
+    last_seen: Instant,
+    last_try: Instant,
+    capture: Option<Worker>,
+    stuck: bool,
+}
+
+struct Live {
+    spare: String,
+    mixer: Worker,
+    patches: mpsc::Sender<Patch>,
+    running: Arc<AtomicBool>,
+    taken: HashMap<u32, Taken>,
+    routing: policy::AppRouting,
+    mic: Option<(String, Worker)>,
+    mic_out: Option<(String, Worker)>,
+    stream_out: Option<(String, Worker)>,
+}
+
+struct Seen {
+    pid: u32,
+    exe: String,
+    path: String,
+    playing: bool,
+    /// Outputs with sound playing right now.
+    places: HashSet<String>,
+}
+
+fn exe_of(path: &str) -> String {
+    path.rsplit('\\').next().unwrap_or(path).to_string()
+}
+
+/// Processes that hold audio sessions, with names looked up once.
+fn look(names: &mut HashMap<u32, (u64, String)>) -> Vec<Seen> {
+    let mut by_pid: HashMap<u32, Seen> = HashMap::new();
+    let me = std::process::id();
+    for s in devices::sessions().unwrap_or_default() {
+        if s.pid == me {
+            continue;
+        }
+        if !by_pid.contains_key(&s.pid) {
+            let Some(p) = ProcessRef::open(s.pid) else { continue };
+            let born = p.created();
+            if names.get(&s.pid).is_none_or(|n| n.0 != born) {
+                let Some(path) = p.path() else { continue };
+                names.insert(s.pid, (born, path));
+            }
+            let path = names[&s.pid].1.clone();
+            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: HashSet::new() });
+        }
+        let seen = by_pid.get_mut(&s.pid).unwrap();
+        if s.active {
+            seen.playing = true;
+            seen.places.insert(s.device);
+        }
+    }
+    names.retain(|pid, _| by_pid.contains_key(pid));
+    by_pid.into_values().collect()
+}
+
+impl Live {
+    fn start(state: &Arc<State>, c: &Config) -> Result<Self, String> {
+        let (Some(output), Some(spare)) = (&c.devices.output, &c.devices.spare) else {
+            return Err("Choose your devices in Settings first.".into());
+        };
+        let routing = policy::AppRouting::new()
+            .map_err(|e| format!("This version of Windows won't let apps be moved between outputs ({:#010x}).", e.0))?;
+        let was_muted = devices::endpoint_muted(&spare.id).map_err(|_| format!("{} isn't connected.", spare.name))?;
+        // Written down first, so that a crash can always be undone.
+        state.edit(|c| {
+            c.undo = Some(Undo { spare_id: spare.id.clone(), spare_was_muted: was_muted, exe_paths: Vec::new() });
+        });
+        state.save(true);
+        devices::set_endpoint_mute(&spare.id, true).map_err(|e| format!("Couldn't mute {}: {e}", spare.name))?;
+        let (patches, rx) = mpsc::channel();
+        let running = Arc::new(AtomicBool::new(false));
+        Ok(Self {
+            spare: spare.id.clone(),
+            mixer: mixer_worker(state.clone(), output.id.clone(), rx, running.clone()),
+            patches,
+            running,
+            taken: HashMap::new(),
+            routing,
+            mic: None,
+            mic_out: None,
+            stream_out: None,
+        })
+    }
+
+    fn sync_devices(&mut self, c: &Config) {
+        let want = |d: &Option<DeviceRef>| d.as_ref().map(|d| d.id.clone());
+        let id = want(&c.devices.mic);
+        if self.mic.as_ref().map(|m| &m.0) != id.as_ref() {
+            self.mic = id.map(|id| {
+                let (w, r) = ring::pair(BUFFER);
+                let _ = self.patches.send(Patch::Mic(Some(r)));
+                let device = id.clone();
+                (id, capture_worker(move || Capture::input(Some(&device)), w))
+            });
+            if self.mic.is_none() {
+                let _ = self.patches.send(Patch::Mic(None));
+            }
+        }
+        let outs: [(_, _, fn(Option<Writer>) -> Patch); 2] = [
+            (&mut self.mic_out, want(&c.devices.mic_out), Patch::MicOut),
+            (&mut self.stream_out, want(&c.devices.stream_out), Patch::StreamOut),
+        ];
+        for (slot, id, patch) in outs {
+            if slot.as_ref().map(|m| &m.0) == id.as_ref() {
+                continue;
+            }
+            *slot = id.map(|id| {
+                let (w, r) = ring::pair(BUFFER);
+                let _ = self.patches.send(patch(Some(w)));
+                (id.clone(), render_worker(id, r))
+            });
+            if slot.is_none() {
+                let _ = self.patches.send(patch(None));
+            }
+        }
+    }
+
+    fn release(&mut self, pid: u32) {
+        if let Some(t) = self.taken.remove(&pid) {
+            let _ = self.patches.send(Patch::RemoveApp(pid));
+            if t.process.running() {
+                let _ = self.routing.set(pid, None);
+            }
+        }
+    }
+
+    fn sync_apps(&mut self, state: &State, c: &Config, seen: &[Seen]) {
+        let now = Instant::now();
+        for s in seen {
+            let Some(channel) = c.channel_for(&s.exe) else {
+                if let Some(t) = self.taken.get(&s.pid) {
+                    let path = t.process.path();
+                    self.release(s.pid);
+                    if let Some(p) = path {
+                        policy::forget(&[p], &self.spare);
+                    }
+                }
+                continue;
+            };
+            let fresh = self.taken.get(&s.pid).is_none_or(|t| !t.process.running());
+            if fresh {
+                self.release(s.pid);
+                let Some(process) = ProcessRef::open(s.pid) else { continue };
+                let known = state.get().undo.is_some_and(|u| u.exe_paths.contains(&s.path));
+                if !known {
+                    state.edit(|c| {
+                        if let Some(u) = &mut c.undo {
+                            u.exe_paths.push(s.path.clone());
+                        }
+                    });
+                    state.save(true);
+                }
+                let _ = self.routing.set(s.pid, Some(&self.spare));
+                self.taken.insert(s.pid, Taken {
+                    process,
+                    exe: s.exe.clone(),
+                    channel: Arc::new(AtomicUsize::new(channel)),
+                    since: now,
+                    last_seen: now,
+                    last_try: now,
+                    capture: None,
+                    stuck: false,
+                });
+            }
+            let t = self.taken.get_mut(&s.pid).unwrap();
+            t.last_seen = now;
+            t.channel.store(channel, Relaxed);
+            // Still heard on a normal output: Windows hasn't moved it, or the
+            // app insists on its own choice. Capturing it would play it twice.
+            let elsewhere = s.places.iter().any(|p| *p != self.spare);
+            if elsewhere && now - t.last_try > Duration::from_secs(2) {
+                let _ = self.routing.set(s.pid, Some(&self.spare));
+                t.last_try = now;
+            }
+            t.stuck = elsewhere && now - t.since > Duration::from_secs(3);
+            if !elsewhere {
+                t.since = now;
+            }
+        }
+        // Sessions vanish briefly while an app changes track, so wait a little.
+        let gone: Vec<u32> = self.taken.iter()
+            .filter(|(_, t)| !t.process.running() || now - t.last_seen > Duration::from_secs(20))
+            .map(|(p, _)| *p).collect();
+        for pid in gone {
+            self.release(pid);
+        }
+
+        let elsewhere: HashSet<u32> = seen.iter().filter(|s| s.places.iter().any(|p| *p != self.spare)).map(|s| s.pid).collect();
+        let ready: HashMap<u32, u64> = self.taken.iter()
+            .filter(|(pid, _)| !elsewhere.contains(pid))
+            .map(|(pid, t)| (*pid, t.process.created())).collect();
+        let roots = capture_roots(&ready, &parents());
+        for (pid, t) in &mut self.taken {
+            let want = roots.contains(pid);
+            if want && t.capture.is_none() {
+                let (w, r) = ring::pair(BUFFER);
+                let id = *pid;
+                let _ = self.patches.send(Patch::App(id, t.channel.clone(), r));
+                t.capture = Some(capture_worker(move || Capture::process(id), w));
+            } else if !want && t.capture.take().is_some() {
+                let _ = self.patches.send(Patch::RemoveApp(*pid));
+            }
+        }
+    }
+
+    fn stop(mut self, state: &State) {
+        for pid in self.taken.keys().copied().collect::<Vec<_>>() {
+            self.release(pid);
+        }
+        undo(state);
+        drop(self.mixer);
+    }
+}
+
+/// Puts Windows back the way it was. Safe to call at any time.
+fn undo(state: &State) {
+    let Some(u) = state.get().undo else { return };
+    policy::forget(&u.exe_paths, &u.spare_id);
+    if !u.spare_was_muted {
+        let _ = devices::set_endpoint_mute(&u.spare_id, false);
+    }
+    state.edit(|c| c.undo = None);
+    state.save(true);
+}
+
+fn to_refs(list: Vec<DeviceInfo>) -> Vec<DeviceRef> {
+    list.into_iter().map(|d| DeviceRef { id: d.id, name: d.name }).collect()
+}
+
+static STOP: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>> = Mutex::new(None);
+
+pub struct Runtime(Arc<State>);
+
+impl Runtime {
+    pub fn start(state: Arc<State>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, s) = (stop.clone(), state.clone());
+        let thread = spawn(move || {
+            devices::init_com();
+            control(&s, &flag);
+        });
+        *STOP.lock().unwrap() = Some((stop, thread));
+        Self(state)
+    }
+
+    pub fn stop(self) {
+        shut_down(&self.0);
+    }
+}
+
+/// Stops the mixer, undoes its changes to Windows and saves. Waits for all of it.
+pub fn shut_down(state: &State) {
+    if let Some((stop, thread)) = STOP.lock().unwrap().take() {
+        stop.store(true, Relaxed);
+        let _ = thread.join();
+    }
+    state.save(true);
+}
+
+fn control(state: &Arc<State>, stop: &AtomicBool) {
+    // Left over from a crash or a power cut.
+    undo(state);
+    let mut live: Option<Live> = None;
+    let mut started_with = Devices::default();
+    let mut names = HashMap::new();
+    let mut error = None;
+    let mut retry = Instant::now();
+    let mut slow = Instant::now() - Duration::from_secs(60);
+    let mut other_mixer = false;
+    while !stop.load(Relaxed) {
+        let c = state.get();
+        // A different output or spare means starting over.
+        let moved = c.devices.output != started_with.output || c.devices.spare != started_with.spare;
+        let wanted = c.running && c.device_problem().is_none();
+        if live.is_some() && (!wanted || moved) {
+            live.take().unwrap().stop(state);
+        }
+        if !c.running || moved {
+            error = None;
+            retry = Instant::now();
+        }
+        if wanted && live.is_none() && Instant::now() >= retry {
+            started_with = c.devices.clone();
+            match Live::start(state, &c) {
+                Ok(l) => {
+                    live = Some(l);
+                    error = None;
+                }
+                Err(e) => {
+                    undo(state);
+                    error = Some(e);
+                    retry = Instant::now() + Duration::from_secs(3);
+                }
+            }
+        }
+        let seen = look(&mut names);
+        if let Some(l) = &mut live {
+            l.sync_devices(&c);
+            l.sync_apps(state, &c, &seen);
+        }
+
+        let mut apps: Vec<AppInfo> = Vec::new();
+        for s in &seen {
+            let stuck = live.as_ref().and_then(|l| l.taken.get(&s.pid)).is_some_and(|t| t.stuck && t.exe == s.exe);
+            match apps.iter_mut().find(|a| a.exe.eq_ignore_ascii_case(&s.exe)) {
+                Some(a) => {
+                    a.playing |= s.playing;
+                    a.stuck |= stuck;
+                }
+                None => apps.push(AppInfo { exe: s.exe.clone(), channel: c.channel_for(&s.exe), playing: s.playing, stuck }),
+            }
+        }
+        apps.sort_by_key(|a| a.exe.to_lowercase());
+        if slow.elapsed() > Duration::from_secs(2) {
+            slow = Instant::now();
+            other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
+            let (outs, ins) = (list_devices(false), list_devices(true));
+            let mut st = state.status.lock().unwrap();
+            if let (Ok(o), Ok(i)) = (outs, ins) {
+                st.outputs = to_refs(o);
+                st.inputs = to_refs(i);
+            }
+            st.default_output = devices::default_id(false);
+        }
+        {
+            let mut st = state.status.lock().unwrap();
+            st.apps = apps;
+            st.live = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
+            st.error = error.clone();
+            st.other_mixer = other_mixer;
+        }
+        state.save(false);
+        sleep(Duration::from_millis(200));
+    }
+    if let Some(l) = live {
+        l.stop(state);
+    }
+}
