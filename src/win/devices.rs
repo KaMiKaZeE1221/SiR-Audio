@@ -40,6 +40,25 @@ pub fn endpoint_level(id: &str) -> Result<f32> {
     unsafe { endpoint_volume(id)?.GetMasterVolumeLevelScalar() }
 }
 
+/// Loudspeakers, as opposed to headphones or a headset. Windows only knows what
+/// the socket is meant for, so this can be wrong.
+pub fn is_speakers(id: &str) -> bool {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToUInt32};
+    const FORM_FACTOR: PROPERTYKEY =
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
+    let read = || -> Result<u32> {
+        unsafe {
+            let store = enumerator()?.GetDevice(&HSTRING::from(id))?.OpenPropertyStore(STGM_READ)?;
+            let mut value = store.GetValue(&FORM_FACTOR)?;
+            let kind = PropVariantToUInt32(&value);
+            let _ = PropVariantClear(&mut value);
+            kind
+        }
+    };
+    read().is_ok_and(|kind| kind == Speakers.0 as u32)
+}
+
 pub fn set_endpoint_level(id: &str, level: f32) -> Result<()> {
     unsafe { endpoint_volume(id)?.SetMasterVolumeLevelScalar(level, std::ptr::null()) }
 }

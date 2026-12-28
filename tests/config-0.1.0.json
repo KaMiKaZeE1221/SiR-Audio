@@ -1,0 +1,749 @@
+{
+ "params": {
+  "master": {
+   "level": 0.8,
+   "mute": false
+  },
+  "stream_master": {
+   "level": 1,
+   "mute": true
+  },
+  "streamer_mode": true,
+  "chatmix": -0.25,
+  "strips": [
+   {
+    "monitor": {
+     "level": 0.9,
+     "mute": false
+    },
+    "stream": {
+     "level": 1,
+     "mute": false
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "on": true,
+       "kind": "LowShelf",
+       "freq": 31,
+       "gain": 1,
+       "q": 0.7
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 62,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 125,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 250,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 500,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 1000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 2000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 4000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 8000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "HighShelf",
+       "freq": 16000,
+       "gain": 0,
+       "q": 0.7
+      }
+     ],
+     "bass": 0,
+     "voice": 0,
+     "treble": 0,
+     "preset": "Flat"
+    },
+    "spatial": {
+     "on": false,
+     "immersion": 0.5,
+     "distance": 0.4
+    },
+    "boost_db": 0,
+    "smart": {
+     "on": false,
+     "mode": 1
+    },
+    "denoise": {
+     "on": false,
+     "amount": 0.8
+    },
+    "gate": {
+     "on": false,
+     "auto": true,
+     "threshold_db": -45
+    },
+    "compressor": {
+     "on": false,
+     "amount": 0.4
+    }
+   },
+   {
+    "monitor": {
+     "level": 0.8,
+     "mute": false
+    },
+    "stream": {
+     "level": 1,
+     "mute": false
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "on": true,
+       "kind": "LowShelf",
+       "freq": 31,
+       "gain": 0,
+       "q": 0.7
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 62,
+       "gain": 2,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 125,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 250,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 500,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 1000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 2000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 4000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 8000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "HighShelf",
+       "freq": 16000,
+       "gain": 0,
+       "q": 0.7
+      }
+     ],
+     "bass": 0,
+     "voice": 0,
+     "treble": 0,
+     "preset": "Flat"
+    },
+    "spatial": {
+     "on": false,
+     "immersion": 0.5,
+     "distance": 0.4
+    },
+    "boost_db": 1,
+    "smart": {
+     "on": true,
+     "mode": 1
+    },
+    "denoise": {
+     "on": false,
+     "amount": 0.8
+    },
+    "gate": {
+     "on": false,
+     "auto": true,
+     "threshold_db": -45
+    },
+    "compressor": {
+     "on": false,
+     "amount": 0.4
+    }
+   },
+   {
+    "monitor": {
+     "level": 0.7,
+     "mute": false
+    },
+    "stream": {
+     "level": 1,
+     "mute": false
+    },
+    "eq": {
+     "on": false,
+     "bands": [
+      {
+       "on": true,
+       "kind": "LowShelf",
+       "freq": 31,
+       "gain": 0,
+       "q": 0.7
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 62,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 125,
+       "gain": 3,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 250,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 500,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 1000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 2000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 4000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 8000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "HighShelf",
+       "freq": 16000,
+       "gain": 0,
+       "q": 0.7
+      }
+     ],
+     "bass": 0,
+     "voice": 0,
+     "treble": 0,
+     "preset": "Flat"
+    },
+    "spatial": {
+     "on": false,
+     "immersion": 0.5,
+     "distance": 0.4
+    },
+    "boost_db": 2,
+    "smart": {
+     "on": false,
+     "mode": 1
+    },
+    "denoise": {
+     "on": false,
+     "amount": 0.8
+    },
+    "gate": {
+     "on": false,
+     "auto": true,
+     "threshold_db": -45
+    },
+    "compressor": {
+     "on": false,
+     "amount": 0.4
+    }
+   },
+   {
+    "monitor": {
+     "level": 0.6000000000000001,
+     "mute": false
+    },
+    "stream": {
+     "level": 1,
+     "mute": false
+    },
+    "eq": {
+     "on": true,
+     "bands": [
+      {
+       "on": true,
+       "kind": "LowShelf",
+       "freq": 31,
+       "gain": 0,
+       "q": 0.7
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 62,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 125,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 250,
+       "gain": 4,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 500,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 1000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 2000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 4000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "Peak",
+       "freq": 8000,
+       "gain": 0,
+       "q": 1
+      },
+      {
+       "on": true,
+       "kind": "HighShelf",
+       "freq": 16000,
+       "gain": 0,
+       "q": 0.7
+      }
+     ],
+     "bass": 0,
+     "voice": 0,
+     "treble": 0,
+     "preset": "Flat"
+    },
+    "spatial": {
+     "on": false,
+     "immersion": 0.5,
+     "distance": 0.4
+    },
+    "boost_db": 3,
+    "smart": {
+     "on": true,
+     "mode": 1
+    },
+    "denoise": {
+     "on": false,
+     "amount": 0.8
+    },
+    "gate": {
+     "on": false,
+     "auto": true,
+     "threshold_db": -45
+    },
+    "compressor": {
+     "on": false,
+     "amount": 0.4
+    }
+   }
+  ],
+  "mic": {
+   "out": {
+    "level": 1,
+    "mute": false
+   },
+   "stream": {
+    "level": 1,
+    "mute": false
+   },
+   "sidetone": {
+    "on": false,
+    "amount": 1
+   },
+   "gain_db": 0,
+   "eq": {
+    "on": true,
+    "bands": [
+     {
+      "on": true,
+      "kind": "LowShelf",
+      "freq": 26.5713,
+      "gain": 5.882351,
+      "q": 0.7
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 37.606293,
+      "gain": 17.411764,
+      "q": 1.6160743
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 125,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 250,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 500,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 1000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 2000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 4000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 9140.676,
+      "gain": 7.05881,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "HighShelf",
+      "freq": 12722.899,
+      "gain": 14.117656,
+      "q": 2.1399717
+     }
+    ],
+    "bass": 0,
+    "voice": 0,
+    "treble": 0,
+    "preset": "Custom"
+   },
+   "gate": {
+    "on": false,
+    "auto": true,
+    "threshold_db": -45
+   },
+   "denoise": {
+    "on": false,
+    "amount": 1
+   },
+   "background": {
+    "on": false,
+    "amount": 1
+   },
+   "impact": {
+    "on": false,
+    "amount": 1
+   },
+   "compressor": {
+    "on": false,
+    "amount": 1
+   },
+   "smart": {
+    "on": false,
+    "mode": 1
+   }
+  }
+ },
+ "devices": {
+  "output": {
+   "id": "{0.0.0.00000000}.{Headphones}",
+   "name": "Headphones"
+  },
+  "mic": {
+   "id": "{0.0.0.00000000}.{Microphone}",
+   "name": "Microphone"
+  },
+  "mic_out": {
+   "id": "{0.0.0.00000000}.{Cable A}",
+   "name": "Cable A"
+  },
+  "stream_out": null,
+  "spare": {
+   "id": "{0.0.0.00000000}.{Monitor}",
+   "name": "Monitor"
+  }
+ },
+ "running": false,
+ "rules": {
+  "spotify.exe": 3,
+  "steam.exe": null
+ },
+ "catch_all": 2,
+ "presets": [
+  {
+   "name": "Mine",
+   "kind": "Chat",
+   "eq": {
+    "on": false,
+    "bands": [
+     {
+      "on": true,
+      "kind": "LowShelf",
+      "freq": 31,
+      "gain": 0,
+      "q": 0.7
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 62,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 125,
+      "gain": 3,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 250,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 500,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 1000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 2000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 4000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "Peak",
+      "freq": 8000,
+      "gain": 0,
+      "q": 1
+     },
+     {
+      "on": true,
+      "kind": "HighShelf",
+      "freq": 16000,
+      "gain": 0,
+      "q": 0.7
+     }
+    ],
+    "bass": 0,
+    "voice": 0,
+    "treble": 0,
+    "preset": "Flat"
+   }
+  }
+ ],
+ "hotkeys": {
+  "MuteMic": {
+   "ctrl": true,
+   "alt": false,
+   "shift": true,
+   "key": 77
+  },
+  "MuteAll": {
+   "ctrl": true,
+   "alt": false,
+   "shift": false,
+   "key": 112
+  },
+  "MuteChat": {
+   "ctrl": true,
+   "alt": false,
+   "shift": false,
+   "key": 113
+  },
+  "VolumeUp": {
+   "ctrl": true,
+   "alt": false,
+   "shift": false,
+   "key": 38
+  },
+  "VolumeDown": {
+   "ctrl": true,
+   "alt": false,
+   "shift": false,
+   "key": 40
+  },
+  "MixToGame": {
+   "ctrl": true,
+   "alt": false,
+   "shift": false,
+   "key": 37
+  },
+  "MixToChat": {
+   "ctrl": true,
+   "alt": false,
+   "shift": false,
+   "key": 39
+  }
+ },
+ "close_to_tray": false,
+ "undo": {
+  "spare_id": "x",
+  "spare_was_muted": true
+ },
+ "moved": {
+  "C:\\Games\\a.exe": [
+   null,
+   "{0.0.0.00000000}.{y}",
+   null
+  ]
+ }
+}

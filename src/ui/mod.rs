@@ -1,116 +1,305 @@
+mod channel;
 mod eq_view;
+pub mod icons;
+mod keys;
 mod mixer;
 mod settings;
-mod strip;
 pub mod theme;
 mod widgets;
 
 use crate::config::*;
-use crate::engine::{MASTER_METER, MIC, STREAM_METER};
+use crate::engine::{MASTER_METER, MIC_METER, STREAM_METER};
 use crate::params::*;
 use eframe::egui::*;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::Duration;
 use theme::*;
-use widgets::Meter;
+use widgets::*;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Mixer,
-    /// 0..CHANNELS, or MIC
-    Source(usize),
-    Settings,
+    /// A channel, or `MIC`.
+    Channel(ChannelId),
+    Settings(Tab),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tab {
+    Devices,
+    Shortcuts,
+    General,
+}
+
+/// Everything needed to bring a removed channel back.
+struct Removed {
+    channel: Channel,
+    at: usize,
+    apps: Vec<String>,
+    keys: Vec<(Action, Hotkey)>,
+    catch_all: bool,
+}
+
+struct Notice {
+    text: String,
+    glyph: &'static str,
+    until: f64,
+    undo: Option<Removed>,
 }
 
 pub struct App {
     state: Arc<State>,
     pub page: Page,
     eq: eq_view::EqView,
-    meters: [Meter; CHANNELS + 3],
+    meters: Vec<Meter>,
+    icons: HashMap<String, TextureHandle>,
+    mark: TextureHandle,
     preset_name: String,
     preset_import: String,
-    notice: Option<(String, f64)>,
+    notice: Option<Notice>,
+    /// The shortcut waiting for keys.
     capturing: Option<Action>,
+    /// Keys chosen for the first action that already belong to the second.
+    conflict: Option<(Action, Hotkey, Action)>,
+    /// Put the cursor in the name field on the next frame.
+    naming: bool,
 }
 
-pub fn source_name(i: usize) -> &'static str {
-    if i == MIC { "Mic" } else { CHANNEL_NAMES[i] }
+pub fn target_of(id: ChannelId) -> Target {
+    if id == MIC { Target::Mic } else { Target::Channel(id) }
 }
 
 impl App {
     pub fn new(ctx: &Context, state: Arc<State>) -> Self {
         theme::apply(ctx);
+        let art = app_mark();
+        let size = [art.width as usize, art.height as usize];
+        let mark = ctx.load_texture("mark", ColorImage::from_rgba_unmultiplied(size, &art.rgba), SMOOTH);
         Self {
             state,
             page: Page::Mixer,
             eq: Default::default(),
-            meters: Default::default(),
+            meters: vec![Meter::default(); MAX_CHANNELS + 3],
+            icons: HashMap::new(),
+            mark,
             preset_name: String::new(),
             preset_import: String::new(),
             notice: None,
             capturing: None,
+            conflict: None,
+            naming: false,
         }
     }
 
-    fn say(&mut self, ui: &Ui, text: impl Into<String>) {
-        self.notice = Some((text.into(), ui.input(|i| i.time) + 4.0));
+    fn say(&mut self, ui: &Ui, glyph: &'static str, text: impl Into<String>) {
+        self.notice = Some(Notice { text: text.into(), glyph, until: ui.input(|i| i.time) + 4.0, undo: None });
     }
 
-    fn nav(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
-        ui.add_space(18.0);
-        ui.label(RichText::new("SiR Audio").font(strong(23.0)));
-        ui.add_space(18.0);
-        let pages = [(Page::Mixer, "Mixer", MASTER)]
-            .into_iter()
-            .chain((0..=MIC).map(|i| (Page::Source(i), source_name(i), HUES[i])))
-            .chain([(Page::Settings, "Settings", MASTER)]);
-        for (page, name, color) in pages {
-            if page == Page::Settings {
-                ui.add_space(12.0);
-            }
-            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-            r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-            let on = self.page == page;
-            let p = ui.painter();
-            if on || r.hovered() || r.has_focus() {
-                p.rect_filled(rect, 6.0, if on { RAISED } else { PANEL });
-            }
-            let dot = pos2(rect.left() + 16.0, rect.center().y);
-            p.circle_filled(dot, 4.5, if on { color } else { color.gamma_multiply(0.55) });
-            p.text(dot + vec2(16.0, 0.0), Align2::LEFT_CENTER, name, FontId::proportional(16.0), if on { TEXT } else { DIM });
-            if r.clicked() {
-                self.page = page;
+    fn add_channel(&mut self, ui: &Ui, c: &mut Config) -> Option<ChannelId> {
+        let id = c.params.add_channel();
+        if id.is_none() {
+            self.say(ui, icons::INFO, format!("{MAX_CHANNELS} channels is the most there can be."));
+        }
+        id
+    }
+
+    /// Adds a channel and opens it, ready to be named.
+    fn new_channel(&mut self, ui: &Ui, c: &mut Config) {
+        if let Some(id) = self.add_channel(ui, c) {
+            self.page = Page::Channel(id);
+            self.naming = true;
+        }
+    }
+
+    fn remove_channel(&mut self, ui: &Ui, c: &mut Config, id: ChannelId) {
+        let Some(at) = c.params.channels.iter().position(|ch| ch.id == id) else { return };
+        let removed = Removed {
+            channel: c.params.channels[at].clone(),
+            at,
+            apps: c.rules.iter().filter(|r| *r.1 == Some(id)).map(|r| r.0.clone()).collect(),
+            keys: c.hotkeys.iter().filter(|h| h.0.target() == Some(Target::Channel(id))).copied().collect(),
+            catch_all: c.catch_all == Some(id),
+        };
+        c.remove_channel(id);
+        if self.page == Page::Channel(id) {
+            self.page = Page::Mixer;
+        }
+        self.notice = Some(Notice {
+            text: format!("{} removed", removed.channel.name),
+            glyph: icons::REMOVE,
+            until: ui.input(|i| i.time) + 10.0,
+            undo: Some(removed),
+        });
+    }
+
+    fn put_back(c: &mut Config, r: Removed) {
+        let id = r.channel.id;
+        c.params.channels.insert(r.at.min(c.params.channels.len()), r.channel);
+        c.rules.extend(r.apps.into_iter().map(|a| (a, Some(id))));
+        for (action, keys) in r.keys {
+            if c.used_by(keys).is_none() {
+                c.bind(action, Some(keys));
             }
         }
+        if r.catch_all {
+            c.catch_all = Some(id);
+        }
+    }
+
+    // ---- the rail on the left ----
+
+    fn rail_item(&mut self, ui: &mut Ui, page: Page, glyph: &str, name: &str, color: Color32, muted: bool) -> Response {
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+        let on = match (self.page, page) {
+            (Page::Settings(_), Page::Settings(_)) => true,
+            (a, b) => a == b,
+        };
+        r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name));
+        let p = ui.painter();
+        let t = ui.ctx().animate_bool_responsive(r.id.with("on"), on);
+        p.rect_filled(rect, 8.0, surface(ui, &r, RAIL).lerp_to_gamma(RAISED, t));
+        if t > 0.0 {
+            let bar = Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(3.0, 18.0 * t));
+            p.rect_filled(bar, 1.5, color);
+        }
+        let ink = if on || r.hovered() { TEXT } else { DIM };
+        let at = pos2(rect.left() + 22.0, rect.center().y);
+        p.text(at, Align2::CENTER_CENTER, glyph, if on { symbol_filled(20.0) } else { symbol(20.0) }, if on { color } else { color.lerp_to_gamma(DIM, 0.35) });
+        let room = Rect::from_min_max(pos2(rect.left() + 42.0, rect.top()), pos2(rect.right() - if muted { 32.0 } else { 10.0 }, rect.bottom()));
+        let cut = line(p, room, Align::Min, name, if on { strong(15.0) } else { plain(15.0) }, ink);
+        if muted {
+            let glyph = if page == Page::Channel(MIC) { icons::MIC_MUTED } else { icons::MUTED };
+            icon(p, pos2(rect.right() - 18.0, rect.center().y), glyph, 15.0, MUTE.lerp_to_gamma(TEXT, 0.2));
+        }
+        ring(ui, &r, 8.0);
+        if r.clicked() {
+            self.page = page;
+        }
+        if cut { r.on_hover_text(name) } else { r }
+    }
+
+    fn rail(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.add_space(16.0);
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.add(Image::new((self.mark.id(), Vec2::splat(32.0))));
+            ui.label(RichText::new("SiR Audio").font(strong(19.0)));
+        });
+        ui.add_space(16.0);
+        self.rail_item(ui, Page::Mixer, icons::MIXER, "Mixer", ACCENT, false);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Channels").font(strong(12.5)).color(FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, icons::ADD, "Add a channel", 28.0).clicked() {
+                    self.new_channel(ui, c);
+                }
+            });
+        });
+        // What has to fit underneath: mic, settings and the start button.
+        let room = (ui.available_height() - 214.0).max(80.0);
+        ScrollArea::vertical().id_salt("channels").max_height(room).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for i in 0..c.params.channels.len() {
+                let ch = &c.params.channels[i];
+                let (id, name, muted) = (ch.id, ch.name.clone(), ch.strip.monitor.mute);
+                let (glyph, color) = look(Target::Channel(id), &c.params);
+                ui.push_id(id, |ui| self.rail_item(ui, Page::Channel(id), glyph, &name, color, muted));
+            }
+        });
+        ui.add_space(8.0);
+        hairline(ui);
+        ui.add_space(8.0);
+        self.rail_item(ui, Page::Channel(MIC), icons::MIC, "Mic", MIC_COLOR, c.params.mic.out.mute);
+        self.rail_item(ui, Page::Settings(Tab::Devices), icons::SETTINGS, "Settings", ACCENT, false);
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(14.0);
+            ui.add_space(16.0);
             let problem = c.device_problem();
-            let (label, fill, ink) = if c.running { ("Stop mixer", RAISED, TEXT) } else { ("Start mixer", HUES[3], BACK) };
-            let b = Button::new(RichText::new(label).font(strong(16.0)).color(ink)).fill(fill).min_size(vec2(ui.available_width(), 38.0));
-            let r = ui
-                .allocate_ui_with_layout(vec2(ui.available_width(), 38.0), Layout::centered_and_justified(Direction::TopDown), |ui| {
-                    ui.add_enabled(c.running || problem.is_none(), b)
-                })
-                .inner;
-            if let Some(p) = problem {
+            let (label, look) = if c.running { ("Stop mixer", Look::Plain) } else { ("Start mixer", Look::Main) };
+            let r = ui.add_enabled_ui(c.running || problem.is_none(), |ui| wide_button(ui, icons::POWER, label, look, 40.0)).inner;
+            if let Some(p) = problem.filter(|_| !c.running) {
                 r.on_disabled_hover_text(p);
             } else if r.clicked() {
                 c.running = !c.running;
             }
+            ui.add_space(8.0);
             let (color, text) = match (c.running, status.live) {
                 (false, _) => (FAINT, "Mixer is off"),
-                (true, true) => (HUES[3], "Mixer is on"),
-                (true, false) => (WARN, "Starting"),
+                (true, true) => (LIVE, "Mixer is on"),
+                (true, false) => (theme::WARN, "Starting"),
             };
             ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 4.0, color);
+                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 7.0, color.gamma_multiply(0.22));
+                ui.painter().circle_filled(r.center(), 3.5, color);
                 ui.label(RichText::new(text).size(13.0).color(DIM));
             });
         });
     }
+
+    // ---- shared bits ----
+
+    /// The real icon of an app, or a stand-in.
+    fn app_icon(&mut self, ui: &Ui, status: &Status, exe: &str, rect: Rect) {
+        let key = exe.to_lowercase();
+        if !self.icons.contains_key(&key) {
+            if let Some(Some(art)) = status.icons.get(&key) {
+                let image = ColorImage::from_rgba_premultiplied([art.size, art.size], &art.rgba);
+                self.icons.insert(key.clone(), ui.ctx().load_texture(&key, image, SMOOTH));
+            }
+        }
+        match self.icons.get(&key) {
+            Some(t) => {
+                ui.painter().image(t.id(), rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => icon(ui.painter(), rect.center(), icons::APP, rect.height(), DIM),
+        }
+    }
+
+    fn meter(&self, target: Target, p: &Params) -> Meter {
+        let i = match target {
+            Target::Master => MASTER_METER,
+            Target::Mic => MIC_METER,
+            Target::Channel(id) => p.channels.iter().position(|c| c.id == id).unwrap_or(STREAM_METER),
+        };
+        self.meters[i]
+    }
+
+    fn toast(&mut self, ui: &Ui, c: &mut Config) {
+        let now = ui.input(|i| i.time);
+        self.notice.take_if(|n| n.until < now);
+        let Some(n) = &self.notice else { return };
+        let mut undo = false;
+        Area::new(Id::unique("notice")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(104.0, -20.0)).show(ui.ctx(), |ui| {
+            let frame = Frame::new().fill(Color32::from_rgb(47, 53, 65)).stroke(Stroke::new(1.0, EDGE)).corner_radius(10.0);
+            frame.shadow(ui.visuals().popup_shadow).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(n.glyph).font(symbol(18.0)).color(ACCENT));
+                    ui.add(Label::new(&n.text).extend());
+                    if n.undo.is_some() {
+                        undo = button(ui, icons::UNDO, "Undo", Look::Plain).clicked();
+                    }
+                });
+            });
+        });
+        if undo {
+            if let Some(r) = self.notice.take().and_then(|n| n.undo) {
+                Self::put_back(c, r);
+            }
+        }
+    }
 }
+
+const SMOOTH: TextureOptions = TextureOptions {
+    magnification: TextureFilter::Linear,
+    minification: TextureFilter::Linear,
+    wrap_mode: TextureWrapMode::ClampToEdge,
+    mipmap_mode: Some(TextureFilter::Linear),
+};
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -135,36 +324,32 @@ impl App {
         for (i, m) in self.meters.iter_mut().enumerate() {
             m.feed(self.state.shared.take_meter(i), dt);
         }
-        if let Page::Source(i) = self.page {
-            self.state.shared.tap_source.store(i, Relaxed);
+        if let Page::Channel(id) = self.page {
+            if id != MIC && c.params.channel(id).is_none() {
+                self.page = Page::Mixer;
+            }
+            self.state.shared.tap_source.store(id, Relaxed);
         }
         if !status.outputs.is_empty() {
             suggest(&mut c.devices, &status.outputs, &status.inputs, status.default_output.as_deref());
         }
+        self.capture(ui, &mut c);
 
-        Panel::left("nav")
-            .exact_size(172.0)
+        Panel::left("rail")
+            .exact_size(208.0)
             .resizable(false)
             .show_separator_line(false)
-            .frame(Frame::new().fill(WELL).inner_margin(Margin::symmetric(12, 0)))
-            .show(ui, |ui| self.nav(ui, &mut c, &status));
+            .frame(Frame::new().fill(RAIL).inner_margin(Margin::symmetric(12, 0)))
+            .show(ui, |ui| self.rail(ui, &mut c, &status));
         CentralPanel::default().frame(Frame::new().fill(BACK).inner_margin(Margin::same(20))).show(ui, |ui| match self.page {
             Page::Mixer => self.mixer(ui, &mut c, &status),
-            Page::Source(i) => self.source(ui, &mut c, &status, i),
-            Page::Settings => self.settings(ui, &mut c, &status),
+            Page::Channel(id) => self.channel(ui, &mut c, &status, id),
+            Page::Settings(tab) => self.settings(ui, &mut c, &status, tab),
         });
+        self.toast(ui, &mut c);
 
-        let now = ui.input(|i| i.time);
-        self.notice.take_if(|n| n.1 < now);
-        if let Some((text, _)) = &self.notice {
-            Area::new(Id::unique("notice")).order(Order::Foreground).anchor(Align2::CENTER_BOTTOM, vec2(80.0, -22.0)).show(ui.ctx(), |ui| {
-                Frame::new().fill(TEXT).corner_radius(6.0).inner_margin(Margin::symmetric(14, 8)).show(ui, |ui| {
-                    ui.label(RichText::new(text).color(BACK));
-                });
-            });
-        }
         if c != before {
-            // A hotkey or the audio side may have written meanwhile; only the
+            // A shortcut or the audio side may have written meanwhile; only the
             // parts it owns are kept from there.
             self.state.edit(|live| {
                 c.undo = live.undo.clone();
@@ -177,29 +362,159 @@ impl App {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
-
-    fn master_meter(&self, stream: bool) -> Meter {
-        self.meters[if stream { STREAM_METER } else { MASTER_METER }]
-    }
 }
 
-/// Three fader caps at different heights.
-pub fn icon() -> IconData {
-    const N: usize = 64;
-    let mut rgba = vec![0u8; N * N * 4];
-    let mut put = |x0: usize, y0: usize, x1: usize, y1: usize, c: Color32| {
-        for y in y0..y1 {
-            for x in x0..x1 {
-                rgba[(y * N + x) * 4..][..4].copy_from_slice(&c.to_array());
+/// The app's mark, for the window and wherever Windows can't use the exe's own.
+pub fn app_mark() -> IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon-128.png")).expect("the app's own icon is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Window {
+        ctx: Context,
+        app: App,
+        state: Arc<State>,
+        size: Vec2,
+        time: f64,
+    }
+
+    impl Window {
+        fn new(channels: usize, size: Vec2) -> Self {
+            let state = State::new(crate::demo::config(channels, true), None);
+            crate::demo::fill_status(&state);
+            let ctx = Context::default();
+            let app = App::new(&ctx, state.clone());
+            Self { ctx, app, state, size, time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.05;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let _ = self.ctx.run_ui(input, |ui| app.draw(ui));
+        }
+
+        fn button(&mut self, at: Pos2, pressed: bool) {
+            self.frame(vec![Event::PointerMoved(at)]);
+            self.frame(vec![Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+
+        fn click(&mut self, at: Pos2) {
+            self.button(at, true);
+            self.button(at, false);
+            self.frame(vec![]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.button(from, true);
+            for i in 1..=5 {
+                self.frame(vec![Event::PointerMoved(from + (to - from) * (i as f32 / 5.0))]);
+            }
+            self.button(to, false);
+            self.frame(vec![]);
+        }
+
+        fn names(&self) -> Vec<ChannelId> {
+            self.state.peek(|c| c.params.channels.iter().map(|c| c.id).collect())
+        }
+    }
+
+    #[test]
+    fn every_page_draws_at_any_size_with_any_number_of_channels() {
+        for channels in [0, 1, 4, MAX_CHANNELS] {
+            for size in [vec2(980.0, 660.0), vec2(2400.0, 1300.0), vec2(500.0, 300.0)] {
+                let mut w = Window::new(channels, size);
+                for stream in [false, true] {
+                    w.state.edit(|c| c.params.streamer_mode = stream);
+                    let tabs = [Tab::Devices, Tab::Shortcuts, Tab::General].map(Page::Settings);
+                    for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME)].into_iter().chain(tabs) {
+                        w.app.page = page;
+                        (0..3).for_each(|_| w.frame(vec![]));
+                    }
+                }
             }
         }
-    };
-    put(4, 4, 60, 60, PANEL);
-    for (i, (y, c)) in [(36, HUES[0]), (16, HUES[1]), (28, HUES[2])].into_iter().enumerate() {
-        let x = 14 + i * 14;
-        put(x + 2, 12, x + 6, 52, LINE);
-        put(x + 2, y, x + 6, 52, c);
-        put(x - 1, y, x + 9, y + 8, c);
     }
-    IconData { rgba, width: N as u32, height: N as u32 }
+
+    #[test]
+    fn drawing_changes_no_settings() {
+        let mut w = Window::new(6, vec2(1240.0, 800.0));
+        let before = w.state.get();
+        for page in [Page::Mixer, Page::Channel(CHAT), Page::Channel(MIC), Page::Settings(Tab::General), Page::Settings(Tab::Devices)] {
+            w.app.page = page;
+            (0..4).for_each(|_| w.frame(vec![]));
+        }
+        assert!(w.state.get() == before);
+    }
+
+    #[test]
+    fn channels_are_reordered_by_dragging_and_removal_can_be_undone() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        (0..4).for_each(|_| w.frame(vec![]));
+        let width = 146.0;
+        let head = |i: usize| pos2(228.0 + width * (i as f32 + 0.4), 130.0);
+        // Past the middle of the third strip.
+        w.drag(head(0), head(2) + vec2(60.0, 0.0));
+        assert_eq!(w.names(), [CHAT, MEDIA, GAME, AUX], "{:?}", w.ctx.input(|i| i.pointer.interact_pos()));
+        let before = w.state.get();
+        let ctx = w.ctx.clone();
+        let mut c = before.clone();
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            if c.params.channels.len() == 4 {
+                w.app.remove_channel(ui, &mut c, CHAT);
+            }
+        });
+        assert_eq!(c.params.channels.len(), 3);
+        App::put_back(&mut c, w.app.notice.take().unwrap().undo.unwrap());
+        c.hotkeys.sort_by_key(|h| h.1.key);
+        let mut want = before;
+        want.hotkeys.sort_by_key(|h| h.1.key);
+        assert!(c == want);
+    }
+
+    #[test]
+    fn shortcuts_are_captured_and_conflicts_wait_for_an_answer() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        let press = |key, ctrl| {
+            let modifiers = Modifiers { ctrl, shift: ctrl, command: ctrl, ..Default::default() };
+            Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+        };
+        let up = Action::Up(Target::Channel(AUX));
+        w.app.capturing = Some(up);
+        w.frame(vec![press(Key::K, false)]);
+        assert_eq!((w.state.get().hotkey(up), w.app.capturing), (None, Some(up)), "a bare letter must be refused");
+        assert!(w.state.choosing_keys.load(Relaxed));
+        w.frame(vec![press(Key::K, true)]);
+        w.frame(vec![]);
+        assert_eq!(w.state.get().hotkey(up).unwrap().key, 0x4B);
+        assert!(!w.state.choosing_keys.load(Relaxed));
+        // Taken by "mute mic" in the demo settings.
+        w.app.capturing = Some(up);
+        w.frame(vec![press(Key::M, true)]);
+        assert_eq!(w.state.get().hotkey(up).unwrap().key, 0x4B);
+        assert_eq!(w.app.conflict.unwrap().2, Action::Mute(Target::Mic));
+        // The question needs a frame to appear before it can be dismissed.
+        w.frame(vec![]);
+        w.frame(vec![press(Key::Escape, false)]);
+        assert!(w.app.conflict.is_none());
+        assert!(w.state.get().hotkey(Action::Mute(Target::Mic)).is_some());
+    }
+
+    #[test]
+    fn clicking_add_makes_a_channel_and_opens_it() {
+        let mut w = Window::new(3, vec2(1240.0, 800.0));
+        (0..4).for_each(|_| w.frame(vec![]));
+        w.click(pos2(830.0, 330.0));
+        assert_eq!(w.names().len(), 4);
+        assert_eq!(w.app.page, Page::Channel(*w.names().last().unwrap()));
+    }
 }

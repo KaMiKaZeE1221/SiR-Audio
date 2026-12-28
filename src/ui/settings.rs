@@ -1,198 +1,192 @@
-use super::theme::*;
-use super::widgets::*;
 use super::*;
 
-pub fn device_pick(ui: &mut Ui, id: &str, chosen: &mut Option<DeviceRef>, list: &[DeviceRef], none: &str) {
-    let text = chosen.as_ref().map_or(none.to_string(), |d| {
-        if list.is_empty() || list.iter().any(|l| l.id == d.id) { d.name.clone() } else { format!("{} (unplugged)", d.name) }
-    });
-    ComboBox::from_id_salt(id).width(ui.available_width() - 4.0).truncate().selected_text(text).show_ui(ui, |ui| {
-        ui.selectable_value(chosen, None, none);
-        for d in list {
-            ui.selectable_value(chosen, Some(d.clone()), &d.name);
-        }
-    });
-}
-
-fn vk(key: Key) -> Option<u32> {
-    let name = key.name();
-    let b = name.as_bytes();
-    if b.len() == 1 && (b[0].is_ascii_uppercase() || b[0].is_ascii_digit()) {
-        return Some(b[0] as u32);
-    }
-    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
-        return Some(0x6F + n);
-    }
-    Some(match key {
-        Key::ArrowLeft => 0x25,
-        Key::ArrowUp => 0x26,
-        Key::ArrowRight => 0x27,
-        Key::ArrowDown => 0x28,
-        Key::PageUp => 0x21,
-        Key::PageDown => 0x22,
-        Key::End => 0x23,
-        Key::Home => 0x24,
-        Key::Insert => 0x2D,
-        Key::Delete => 0x2E,
-        Key::Space => 0x20,
-        _ => return None,
-    })
-}
-
-fn vk_name(vk: u32) -> String {
-    match vk {
-        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
-        0x70..=0x87 => format!("F{}", vk - 0x6F),
-        0x20 => "Space".into(),
-        0x21..=0x28 => ["Page Up", "Page Down", "End", "Home", "Left", "Up", "Right", "Down"][vk as usize - 0x21].into(),
-        0x2D => "Insert".into(),
-        0x2E => "Delete".into(),
-        _ => format!("Key {vk}"),
-    }
-}
-
-fn hotkey_name(h: &Hotkey) -> String {
-    let mut s = String::new();
-    for (on, name) in [(h.ctrl, "Ctrl + "), (h.alt, "Alt + "), (h.shift, "Shift + ")] {
-        if on {
-            s += name;
-        }
-    }
-    s + &vk_name(h.key)
-}
-
 impl App {
-    pub(super) fn settings(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
-        ui.label(RichText::new("Settings").font(strong(26.0)));
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            ui.columns(2, |cols| {
-                self.devices(&mut cols[0], c, status);
-                self.behaviour(&mut cols[1], c);
+    pub(super) fn settings(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, tab: Tab) {
+        let mut now = tab;
+        ui.horizontal(|ui| {
+            ui.set_height(44.0);
+            ui.label(RichText::new("Settings").font(strong(24.0)));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tabs = [
+                    (Tab::Devices, icons::OUTPUT, "Devices"),
+                    (Tab::Shortcuts, icons::KEYS, "Shortcuts"),
+                    (Tab::General, icons::SETTINGS, "General"),
+                ];
+                segments(ui, &mut now, &tabs, 390.0f32.min(ui.available_width()), ACCENT);
             });
+        });
+        if now != tab {
+            self.page = Page::Settings(now);
+        }
+        ui.add_space(4.0);
+        ScrollArea::vertical().auto_shrink(false).id_salt(tab as u8).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = GAP;
+            match tab {
+                Tab::Devices => self.devices(ui, c, status),
+                Tab::Shortcuts => self.shortcuts(ui, c, status),
+                Tab::General => self.general(ui, c),
+            }
         });
     }
 
     fn devices(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
-        let d = &mut c.devices;
-        let pick = |ui: &mut Ui, title: &str, hint: &str, chosen: &mut Option<DeviceRef>, list: &[DeviceRef], none: &str| {
-            card(ui, |ui| {
-                ui.label(RichText::new(title).font(strong(16.0)));
-                ui.add(Label::new(RichText::new(hint).size(13.0).color(DIM)).wrap().halign(Align::Min));
-                device_pick(ui, title, chosen, list, none);
+        if let Some(p) = c.device_problem() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icons::WARN).font(symbol(18.0)).color(theme::WARN));
+                ui.label(RichText::new(p).color(theme::WARN));
             });
+        }
+        let default = status.default_output.clone();
+        let d = &mut c.devices;
+        let mut make_default = None;
+        let pick = |glyph: &'static str, title: &'static str, hint: &'static str, chosen, list, none| -> Card {
+            Box::new(move |ui: &mut Ui| {
+                heading(ui, glyph, title, hint, ACCENT, |_| {});
+                ui.add_space(2.0);
+                let w = ui.available_width();
+                device_pick(ui, w, Pick { glyph, title: None, none }, chosen, list);
+            })
         };
         let (outs, ins) = (&status.outputs, &status.inputs);
-        pick(ui, "You listen on", "Your headphones or speakers.", &mut d.output, outs, "Choose an output");
-        pick(ui, "Spare output", "Any output you don't listen on, such as a monitor with no speakers. Your apps play into it, muted, and the mixer picks the sound up from there. No extra driver needed.", &mut d.spare, outs, "Choose an output");
-        pick(ui, "Microphone", "Your real mic.", &mut d.mic, ins, "None");
-        pick(ui, "Send mic to", "A virtual cable that Discord and games can use as their microphone.", &mut d.mic_out, outs, "Not sent");
-        pick(ui, "Send stream mix to", "A second virtual cable, or another output, that OBS captures. Used in streamer mode.", &mut d.stream_out, outs, "Not sent");
-        if let Some(p) = c.device_problem() {
-            ui.add(Label::new(RichText::new(p).color(WARN)).wrap().halign(Align::Min));
+        let (output, asked) = (&mut d.output, &mut make_default);
+        let cards = vec![
+            Box::new(move |ui: &mut Ui| {
+                heading(ui, icons::OUTPUT, "You listen on", "Your headphones or speakers.", ACCENT, |_| {});
+                ui.add_space(2.0);
+                let w = ui.available_width();
+                device_pick(ui, w, Pick { glyph: icons::OUTPUT, title: None, none: "Choose an output" }, output, outs);
+                if let Some(o) = output {
+                    if default.as_ref() == Some(&o.id) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icons::CHECK).font(symbol(15.0)).color(LIVE));
+                            ui.label(RichText::new("Windows plays here by default too.").size(13.0).color(DIM));
+                        });
+                    } else if cfg!(windows) && button(ui, icons::OUTPUT, "Make it the Windows default", Look::Plain).clicked() {
+                        *asked = Some(o.id.clone());
+                    }
+                }
+            }) as Card,
+            pick(icons::SPARE, "Spare output", "Any output you don't listen on, such as a monitor without speakers. Your apps play into it, muted, and the mixer picks the sound up from there.", &mut d.spare, outs, "Choose an output"),
+            pick(icons::MIC, "Your mic", "The microphone you speak into.", &mut d.mic, ins, "None"),
+            pick(icons::SEND, "Send mic to", "A virtual cable that Discord and games can use as their microphone.", &mut d.mic_out, outs, "Not sent"),
+            pick(icons::STREAM, "Send stream mix to", "A second virtual cable, or another output, that OBS records. Used when the stream mix is on.", &mut d.stream_out, outs, "Not sent"),
+        ];
+        grid(ui, "devices", 2, cards);
+        #[cfg(windows)]
+        if let Some(id) = make_default {
+            let ok = crate::win::system::set_default_output(&id);
+            let (glyph, text) = if ok { (icons::CHECK, "Done. Windows now plays there by default.") } else { (icons::WARN, "Windows refused that change.") };
+            self.say(ui, glyph, text);
         }
+        #[cfg(not(windows))]
+        let _ = make_default;
     }
 
-    fn behaviour(&mut self, ui: &mut Ui, c: &mut Config) {
+    fn shortcuts(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
         card(ui, |ui| {
-            ui.label(RichText::new("New apps go to").font(strong(16.0)));
-            ui.add(Label::new(RichText::new("Discord and similar start in Chat; browsers and music players start in Media.").size(13.0).color(DIM)).wrap().halign(Align::Min));
-            let name = c.catch_all.map_or("Left alone", |i| CHANNEL_NAMES[i]);
-            ComboBox::from_id_salt("catch all").width(180.0).selected_text(name).show_ui(ui, |ui| {
-                for (i, n) in CHANNEL_NAMES.iter().enumerate() {
-                    ui.selectable_value(&mut c.catch_all, Some(i), *n);
-                }
-                ui.selectable_value(&mut c.catch_all, None, "Left alone");
+            heading(ui, icons::KEYS, "Keyboard shortcuts", "Click a box and press the keys. They work everywhere, also while you're in a game. Hold the volume keys to keep going.", ACCENT, |_| {});
+            ui.add_space(4.0);
+            let name_w = (ui.available_width() * 0.28).clamp(130.0, 260.0);
+            let w = ((ui.available_width() - name_w - 3.0 * GAP) / 3.0).floor();
+            ui.spacing_mut().item_spacing = vec2(GAP, 6.0);
+            let head = |ui: &mut Ui, labels: [&str; 4]| {
+                ui.horizontal(|ui| {
+                    for (label, w) in labels.into_iter().zip([name_w, w, w, w]) {
+                        let (rect, _) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                        let align = if label == labels[0] { Align::Min } else { Align::Center };
+                        line(ui.painter(), rect, align, label, strong(12.5), FAINT);
+                    }
+                });
+            };
+            let name = |ui: &mut Ui, glyph: &str, color: Color32, text: &str| {
+                let (rect, _) = ui.allocate_exact_size(vec2(name_w, 32.0), Sense::hover());
+                icon(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), glyph, 19.0, color);
+                line(ui.painter(), Rect::from_min_max(rect.min + vec2(32.0, 0.0), rect.max), Align::Min, text, plain(14.5), TEXT);
+            };
+            head(ui, ["", "Mute", "Volume up", "Volume down"]);
+            let targets: Vec<_> = [Target::Master, Target::Mic].into_iter().chain(c.params.channels.iter().map(|ch| Target::Channel(ch.id))).collect();
+            for t in targets {
+                ui.horizontal(|ui| {
+                    let (glyph, color) = look(t, &c.params);
+                    name(ui, glyph, color, &t.name(&c.params));
+                    for action in [Action::Mute(t), Action::Up(t), Action::Down(t)] {
+                        self.key_button(ui, c, status, action, w);
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            hairline(ui);
+            head(ui, ["", "To the left", "To the right", ""]);
+            ui.horizontal(|ui| {
+                name(ui, icons::CHATMIX, DIM, "ChatMix");
+                self.key_button(ui, c, status, Action::MixLeft, w);
+                self.key_button(ui, c, status, Action::MixRight, w);
             });
-            if !c.rules.is_empty() && ui.button("Forget where I moved apps").clicked() {
-                c.rules.clear();
+            if c.hotkeys.iter().any(|h| status.refused.contains(&h.0)) {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icons::WARN).font(symbol(16.0)).color(theme::WARN));
+                    ui.label(RichText::new("The ones in yellow don't work, because another program already uses those keys.").size(13.0).color(theme::WARN));
+                });
             }
         });
         card(ui, |ui| {
-            ui.label(RichText::new("Keyboard shortcuts").font(strong(16.0)));
-            ui.add(Label::new(RichText::new("These work while you're in a game. Click one, then press the keys. Esc cancels.").size(13.0).color(DIM)).wrap().halign(Align::Min));
-            for a in Action::ALL {
-                ui.horizontal(|ui| {
-                    let bound = c.hotkeys.get(&a).copied();
-                    ui.label(a.label());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if bound.is_some() && ui.small_button("Clear").clicked() {
-                            c.hotkeys.remove(&a);
+            let shade = if c.show_volume { ACCENT } else { DIM };
+            heading(ui, icons::SOUND, "Show the volume on screen", "A small display appears for a moment when you use a shortcut. It never takes the focus away from your game, but some full-screen games hide it.", shade, |ui| {
+                switch(ui, &mut c.show_volume, ACCENT, "Show the volume on screen");
+            });
+        });
+    }
+
+    fn general(&mut self, ui: &mut Ui, c: &mut Config) {
+        let (catch_all, rules, channels) = (&mut c.catch_all, &mut c.rules, &c.params.channels);
+        let tray = &mut c.close_to_tray;
+        grid(ui, "general", 2, vec![
+            Box::new(move |ui| {
+                heading(ui, icons::DROP, "New apps go to", "Discord and similar start in Chat; browsers and music players start in Media.", ACCENT, |_| {});
+                let at = catch_all.and_then(|id| channels.iter().find(|ch| ch.id == id));
+                let (glyph, color, name) = at.map_or((icons::LEFT_OUT, DIM, "Not in the mixer"), |ch| (icons::channel(&ch.icon), rgb(ch.color), ch.name.as_str()));
+                let w = ui.available_width();
+                let r = field(ui, w, glyph, None, name, color);
+                Popup::menu(&r).show(|ui| {
+                    menu_fit(ui, w - 16.0, []);
+                    ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for ch in channels {
+                            if menu_row(ui, icons::channel(&ch.icon), &ch.name, *catch_all == Some(ch.id)).clicked() {
+                                *catch_all = Some(ch.id);
+                            }
                         }
-                        let text = if self.capturing == Some(a) {
-                            "Press keys".into()
-                        } else {
-                            bound.map_or("Not set".into(), |h| hotkey_name(&h))
-                        };
-                        let ink = if bound.is_some() { TEXT } else { DIM };
-                        if ui.add(Button::new(RichText::new(text).color(ink)).min_size(vec2(120.0, 26.0))).clicked() {
-                            self.capturing = Some(a);
+                        if menu_row(ui, icons::LEFT_OUT, "Not in the mixer", catch_all.is_none()).clicked() {
+                            *catch_all = None;
                         }
                     });
                 });
-            }
-        });
-        if let Some(a) = self.capturing {
-            let press = ui.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
-                    _ => None,
-                })
-            });
-            match press {
-                Some((Key::Escape, _)) => self.capturing = None,
-                Some((key, m)) => {
-                    if let Some(k) = vk(key) {
-                        let h = Hotkey { ctrl: m.ctrl, alt: m.alt, shift: m.shift, key: k };
-                        // A bare letter would swallow normal typing everywhere.
-                        if h.ctrl || h.alt || (0x70..=0x87).contains(&k) {
-                            c.hotkeys.retain(|_, v| *v != h);
-                            c.hotkeys.insert(a, h);
-                            self.capturing = None;
-                        } else {
-                            self.say(ui, "Include Ctrl or Alt, or use a function key.");
-                        }
-                    }
+                if !rules.is_empty() && button(ui, icons::UNDO, "Forget where I moved apps", Look::Plain).clicked() {
+                    rules.clear();
                 }
-                None => {}
-            }
-        }
-        card(ui, |ui| {
-            ui.label(RichText::new("Windows").font(strong(16.0)));
-            ui.horizontal(|ui| {
-                switch(ui, &mut c.close_to_tray, HUES[3], "Keep running in the tray when closed");
-                ui.label("Keep running in the tray when closed");
-            });
-            #[cfg(windows)]
-            {
-                use crate::win::system;
-                let mut auto = system::autostart();
-                ui.horizontal(|ui| {
-                    if switch(ui, &mut auto, HUES[3], "Start with Windows").changed() {
+            }),
+            Box::new(move |ui| {
+                heading(ui, icons::POWER, "Starting and closing", "", ACCENT, |_| {});
+                switch_row(ui, tray, ACCENT, "Keep running in the tray when closed");
+                #[cfg(windows)]
+                {
+                    use crate::win::system;
+                    let mut auto = system::autostart();
+                    if switch_row(ui, &mut auto, ACCENT, "Start with Windows") {
                         system::set_autostart(auto);
                     }
-                    ui.label("Start with Windows");
-                });
-                if let Some(o) = &c.devices.output {
-                    if ui.button("Make my output the Windows default").on_hover_text(&o.name).clicked() {
-                        let ok = system::set_default_output(&o.id);
-                        self.say(ui, if ok { "Done. Windows now plays there by default." } else { "Windows refused that change." });
-                    }
                 }
-            }
+            }),
+        ]);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(Image::new((self.mark.id(), Vec2::splat(44.0))));
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(format!("SiR Audio {}", env!("CARGO_PKG_VERSION"))).font(strong(15.5)));
+                    caption(ui, "Icons by Phosphor (MIT). Barlow typeface (SIL Open Font License). Noise cancellation by RNNoise (BSD).");
+                });
+            });
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_codes_and_names_agree() {
-        for (key, name) in [(Key::M, "M"), (Key::Num7, "7"), (Key::F10, "F10"), (Key::ArrowUp, "Up"), (Key::PageUp, "Page Up"), (Key::ArrowDown, "Down")] {
-            assert_eq!(vk_name(vk(key).unwrap()), name);
-        }
-        assert_eq!(vk(Key::F1), Some(0x70));
-        assert_eq!(vk(Key::Escape), None);
     }
 }

@@ -1,4 +1,5 @@
 //! The equalizer graph: live spectrum, response curve, draggable bands.
+use super::icons;
 use super::theme::*;
 use super::widgets::*;
 use crate::dsp::eq::response_db;
@@ -159,9 +160,13 @@ impl EqView {
             let b = &mut eq.bands[self.band];
             switch(ui, &mut b.on, color, "Band on");
             ui.label(RichText::new(format!("Band {}", self.band + 1)).font(strong(15.0)));
-            ComboBox::from_id_salt("band kind").width(110.0).selected_text(b.kind.label()).show_ui(ui, |ui| {
+            let kind = field(ui, 132.0, icons::EQUALIZER, None, b.kind.label(), DIM);
+            Popup::menu(&kind).show(|ui| {
+                menu_fit(ui, 140.0, []);
                 for k in BandKind::ALL {
-                    ui.selectable_value(&mut b.kind, k, k.label());
+                    if menu_row(ui, icons::EQUALIZER, k.label(), b.kind == k).clicked() {
+                        b.kind = k;
+                    }
                 }
             });
             ui.label(RichText::new("Frequency").color(DIM));
@@ -171,7 +176,7 @@ impl EqView {
                 ui.label(RichText::new("Gain").color(DIM));
                 ui.add(DragValue::new(&mut b.gain).range(-RANGE..=RANGE).update_while_editing(false).speed(0.1).fixed_decimals(1).suffix(" dB"));
             });
-            ui.label(RichText::new("Q").color(DIM));
+            ui.label(RichText::new("Width (Q)").color(DIM));
             ui.add(DragValue::new(&mut b.q).range(0.2..=12.0).update_while_editing(false).speed(0.02).fixed_decimals(2));
         });
         if eq.bands != before {

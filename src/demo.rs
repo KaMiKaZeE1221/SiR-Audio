@@ -1,63 +1,169 @@
 //! `--demo`: the real engine fed with made-up sound, touching no devices.
 use crate::config::*;
-use crate::engine::{Block, Engine};
+use crate::engine::Engine;
+use crate::params::*;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Made-up settings with this many channels, to see how the window copes.
+pub fn config(channels: usize, long_names: bool) -> Config {
+    const MORE: [(&str, &str); 10] = [
+        ("Browser", "globe"),
+        ("Music", "vinyl"),
+        ("Alerts", "bell"),
+        ("Film", "film"),
+        ("Stream chat", "broadcast"),
+        ("Racing", "car"),
+        ("Friends", "users"),
+        ("Radio", "radio"),
+        ("System", "desktop"),
+        ("Soundboard", "speaker"),
+    ];
+    const LONG: [&str; 4] =
+        ["Competitive shooters", "Discord with the whole squad", "Music while I work", "Everything else on this PC"];
+    let mut c = Config { running: true, ..Default::default() };
+    let p = &mut c.params;
+    p.channels.truncate(channels);
+    for (name, icon) in MORE.into_iter().cycle() {
+        if p.channels.len() >= channels {
+            break;
+        }
+        let Some(ch) = p.add_channel().and_then(|id| p.channel_mut(id)) else { break };
+        (ch.name, ch.icon) = (name.into(), icon.into());
+    }
+    let levels = [0.86, 0.72, 0.55, 0.8, 0.64, 0.92];
+    for (i, ch) in p.channels.iter_mut().enumerate() {
+        ch.strip.monitor.level = levels[i % levels.len()];
+        if long_names {
+            ch.name = LONG[i % LONG.len()].into();
+        }
+    }
+    if let Some(c) = p.channel_mut(GAME) {
+        c.strip.spatial.on = true;
+        c.strip.eq = crate::presets::built_in(crate::presets::Kind::Game).swap_remove(1).eq;
+    }
+    if let Some(c) = p.channel_mut(CHAT) {
+        c.strip.denoise.on = true;
+    }
+    if let Some(c) = p.channel_mut(AUX) {
+        c.strip.monitor.mute = true;
+    }
+    p.mic.eq = crate::presets::built_in(crate::presets::Kind::Mic).swap_remove(1).eq;
+    let keys = |key| Some(Hotkey { ctrl: true, alt: false, shift: true, key });
+    c.bind(Action::Mute(Target::Mic), keys(0x4D));
+    c.bind(Action::Up(Target::Channel(GAME)), keys(0x26));
+    c.bind(Action::Down(Target::Channel(GAME)), keys(0x28));
+    c.bind(Action::Mute(Target::Channel(CHAT)), keys(0x44));
+    let dev = |n: &str| Some(DeviceRef { id: n.into(), name: n.into() });
+    c.devices = Devices {
+        output: dev(OUTPUTS[0]),
+        mic: dev(INPUTS[0]),
+        mic_out: dev(OUTPUTS[2]),
+        stream_out: dev(OUTPUTS[3]),
+        spare: dev(OUTPUTS[1]),
+    };
+    c
+}
+
+const OUTPUTS: [&str; 4] =
+    ["Headphones (USB Audio Device)", "Monitor (High Definition Audio)", "CABLE Input (VB-Audio Virtual Cable)", "CABLE-A Input (VB-Audio Cable A)"];
+const INPUTS: [&str; 2] = ["Microphone (USB Microphone)", "Webcam (HD Camera)"];
+
 pub fn fill_status(state: &State) {
-    let dev = |n: &str| DeviceRef { id: n.into(), name: n.into() };
-    let app = |exe: &str| AppInfo { exe: exe.into(), channel: None, playing: true, stuck: false };
-    let mut s = state.status.lock().unwrap();
-    s.outputs = vec![dev("Headphones"), dev("Monitor"), dev("CABLE Input"), dev("CABLE-A Input")];
-    s.inputs = vec![dev("Microphone"), dev("Webcam mic")];
-    s.apps = ["eldenring.exe", "Discord.exe", "Spotify.exe", "chrome.exe", "obs64.exe"].map(app).to_vec();
-    s.live = true;
+    let dev = |n: &&str| DeviceRef { id: n.to_string(), name: n.to_string() };
     let config = state.get();
-    s.apps.iter_mut().for_each(|a| a.channel = config.channel_for(&a.exe));
+    let app = |(exe, playing): (&str, bool)| AppInfo { exe: exe.into(), channel: config.channel_for(exe), playing, stuck: false };
+    let mut s = state.status.lock().unwrap();
+    s.outputs = OUTPUTS.iter().map(dev).collect();
+    s.inputs = INPUTS.iter().map(dev).collect();
+    s.apps = [
+        ("eldenring.exe", true),
+        ("steam.exe", false),
+        ("Discord.exe", true),
+        ("Spotify.exe", true),
+        ("chrome.exe", true),
+        ("vlc.exe", false),
+        ("obs64.exe", false),
+    ]
+    .map(app)
+    .to_vec();
+    s.live = config.running;
+    #[cfg(windows)]
+    if s.icons.is_empty() {
+        s.icons = Arc::new(icons());
+    }
+}
+
+/// Icons of the well-known apps that happen to be installed.
+#[cfg(windows)]
+fn icons() -> std::collections::HashMap<String, Option<Arc<AppIcon>>> {
+    let var = |v: &str| std::env::var(v).unwrap_or_default();
+    let (files, files86, local, roaming) = (var("ProgramFiles"), var("ProgramFiles(x86)"), var("LOCALAPPDATA"), var("APPDATA"));
+    let discord = std::fs::read_dir(format!(r"{local}\Discord")).ok().and_then(|d| {
+        d.flatten().map(|e| e.path().join("Discord.exe")).find(|p| p.exists()).map(|p| p.display().to_string())
+    });
+    [
+        ("chrome.exe", format!(r"{files}\Google\Chrome\Application\chrome.exe")),
+        ("vlc.exe", format!(r"{files}\VideoLAN\VLC\vlc.exe")),
+        ("steam.exe", format!(r"{files86}\Steam\steam.exe")),
+        ("obs64.exe", format!(r"{files}\obs-studio\bin\64bit\obs64.exe")),
+        ("spotify.exe", format!(r"{roaming}\Spotify\Spotify.exe")),
+        ("discord.exe", discord.unwrap_or_default()),
+        ("eldenring.exe", String::new()),
+    ]
+    .into_iter()
+    .map(|(exe, path)| (exe.to_string(), crate::win::icons::of(&path).map(Arc::new)))
+    .collect()
 }
 
 pub struct Synth {
     seed: u32,
     n: u64,
-    low: [f32; 5],
+    low: Vec<f32>,
 }
 
 impl Default for Synth {
     fn default() -> Self {
-        Self { seed: 1, n: 0, low: [0.0; 5] }
+        Self { seed: 1, n: 0, low: vec![0.0; MAX_CHANNELS + 1] }
     }
 }
 
 impl Synth {
-    pub fn fill(&mut self, b: &mut Block, frames: usize) {
-        b.reset(frames);
-        let level = [0.5, 0.35, 0.45, 0.2, 0.4];
-        for i in 0..frames {
-            let t = (self.n + i as u64) as f32 / 48_000.0;
-            for (c, buf) in b.channels.iter_mut().chain([&mut b.mic]).enumerate() {
+    /// Fills every channel and the mic with something that sounds alive.
+    pub fn fill(&mut self, engine: &mut Engine, ids: &[ChannelId], frames: usize) {
+        engine.begin(frames);
+        for (c, id) in ids.iter().map(Some).chain([None]).enumerate() {
+            let buf = match id {
+                Some(id) => engine.input(*id),
+                None => &mut engine.mic,
+            };
+            let level = [0.5, 0.35, 0.45, 0.2, 0.4][c % 5];
+            for i in 0..frames {
+                let t = (self.n + i as u64) as f32 / 48_000.0;
                 self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 let white = (self.seed >> 16) as f32 / 32768.0 - 1.0;
                 self.low[c] += (white - self.low[c]) * 0.08;
-                let pulse = (0.55 + 0.45 * (t * (1.3 + c as f32 * 0.9)).sin()).max(0.0);
-                let v = (self.low[c] * 1.6 + white * 0.05) * pulse * level[c];
+                let pulse = (0.55 + 0.45 * (t * (1.3 + (c % 7) as f32 * 0.9)).sin()).max(0.0);
+                let v = (self.low[c] * 1.6 + white * 0.05) * pulse * level;
                 buf[i * 2] = v;
                 buf[i * 2 + 1] = v * 0.9;
             }
         }
         self.n += frames as u64;
+        engine.process();
     }
 }
 
 pub fn start(state: Arc<State>) {
     std::thread::spawn(move || {
         let mut engine = Engine::new(state.shared.clone());
-        let (mut synth, mut block) = (Synth::default(), Block::default());
+        let mut synth = Synth::default();
         let (start, mut done) = (Instant::now(), 0u64);
         loop {
             fill_status(&state);
+            let ids: Vec<_> = state.peek(|c| c.params.channels.iter().map(|c| c.id).collect());
             while (done as f32) < start.elapsed().as_secs_f32() * 48_000.0 {
-                synth.fill(&mut block, 480);
-                engine.process(&mut block);
+                synth.fill(&mut engine, &ids, 480);
                 done += 480;
             }
             std::thread::sleep(Duration::from_millis(10));

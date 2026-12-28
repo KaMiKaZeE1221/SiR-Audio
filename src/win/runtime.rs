@@ -8,11 +8,10 @@ use super::{devices, policy, stream::*};
 use crate::config::*;
 use crate::dsp::ring::{self, Reader, Writer};
 use crate::dsp::whine::WhineFilter;
-use crate::engine::{Block, Engine};
-use crate::params::CHANNELS;
+use crate::engine::Engine;
 use crate::routing::capture_roots;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::{Duration, Instant};
@@ -107,7 +106,7 @@ fn mic_worker(state: Arc<State>, id: String, mut to: Writer) -> Worker {
 
 /// Messages to the audio loop.
 enum Patch {
-    App(u32, Arc<AtomicUsize>, Reader),
+    App(u32, Arc<AtomicU32>, Reader),
     RemoveApp(u32),
     Mic(Option<Reader>),
     MicOut(Option<Writer>),
@@ -117,8 +116,7 @@ enum Patch {
 /// The audio loop: the listening device sets the pace for everything.
 fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, live: Arc<AtomicBool>) -> Worker {
     let mut engine = Engine::new(state.shared.clone());
-    let mut block = Block::default();
-    let mut apps: Vec<(u32, Arc<AtomicUsize>, Reader)> = Vec::new();
+    let mut apps: Vec<(u32, Arc<AtomicU32>, Reader)> = Vec::new();
     let (mut mic, mut mic_out, mut stream_out) = (None::<Reader>, None::<Writer>, None::<Writer>);
     Worker::new(move |stop| {
         live.store(false, Relaxed);
@@ -137,21 +135,21 @@ fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, l
             if frames == 0 {
                 continue;
             }
-            block.reset(frames);
+            engine.begin(frames);
             for (_, ch, r) in &mut apps {
-                r.add_to(&mut block.channels[ch.load(Relaxed).min(CHANNELS - 1)]);
+                r.add_to(engine.input(ch.load(Relaxed)));
             }
             if let Some(m) = &mut mic {
-                m.add_to(&mut block.mic);
+                m.add_to(&mut engine.mic);
             }
-            engine.process(&mut block);
+            engine.process();
             if let Some(w) = &mut mic_out {
-                w.push(&block.mic_out);
+                w.push(&engine.mic_out);
             }
             if let Some(w) = &mut stream_out {
-                w.push(&block.stream);
+                w.push(&engine.stream);
             }
-            out.write(&block.monitor).inspect_err(|_| live.store(false, Relaxed))?;
+            out.write(&engine.monitor).inspect_err(|_| live.store(false, Relaxed))?;
             live.store(true, Relaxed);
         }
         Ok(())
@@ -162,7 +160,7 @@ fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, l
 struct Taken {
     process: ProcessRef,
     exe: String,
-    channel: Arc<AtomicUsize>,
+    channel: Arc<AtomicU32>,
     since: Instant,
     last_seen: Instant,
     last_try: Instant,
@@ -301,7 +299,7 @@ impl Live {
                 self.taken.insert(s.pid, Taken {
                     process,
                     exe: s.exe.clone(),
-                    channel: Arc::new(AtomicUsize::new(channel)),
+                    channel: Arc::new(AtomicU32::new(channel)),
                     since: now,
                     last_seen: now,
                     last_try: now,
@@ -475,6 +473,8 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let mut retry = Instant::now();
     let mut slow = Instant::now() - Duration::from_secs(60);
     let mut other_mixer = false;
+    let mut icons: HashMap<String, Option<Arc<AppIcon>>> = HashMap::new();
+    let mut speakers = (None, false);
     while !stop.load(Relaxed) {
         let c = state.get();
         // A different output or spare means starting over.
@@ -515,6 +515,15 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             }
         }
 
+        let known = icons.len();
+        for s in &seen {
+            icons.entry(s.exe.to_lowercase()).or_insert_with(|| super::icons::of(&s.path).map(Arc::new));
+        }
+        let fresh_icons = (icons.len() != known).then(|| Arc::new(icons.clone()));
+        let output = c.devices.output.as_ref().map(|o| o.id.clone());
+        if speakers.0 != output {
+            speakers = (output.clone(), output.is_some_and(|id| devices::is_speakers(&id)));
+        }
         let mut apps: Vec<AppInfo> = Vec::new();
         for s in &seen {
             let stuck = live.as_ref().and_then(|l| l.taken.get(&s.pid)).is_some_and(|t| t.stuck && t.exe == s.exe);
@@ -545,6 +554,10 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             st.live = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
             st.error = error.clone();
             st.other_mixer = other_mixer;
+            st.speakers = speakers.1;
+            if let Some(i) = fresh_icons {
+                st.icons = i;
+            }
         }
         state.save(false);
         sleep(Duration::from_millis(200));

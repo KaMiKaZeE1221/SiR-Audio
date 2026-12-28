@@ -1,0 +1,168 @@
+//! Takes pictures of every page with made-up sound: `shots <folder> [filter]`.
+//! The window stays off the screen and never takes the focus.
+use eframe::egui::*;
+use sir_audio::config::{Action, State, Target};
+use sir_audio::params::*;
+use sir_audio::ui::{App, Page, Tab};
+use std::sync::{Arc, Mutex};
+
+struct Shot {
+    name: &'static str,
+    page: Page,
+    size: (f32, f32),
+    zoom: f32,
+    channels: usize,
+    long: bool,
+    set: fn(&State),
+    /// Where to click before the picture, and where to leave the pointer.
+    clicks: &'static [(f32, f32)],
+}
+
+const DEFAULT: (f32, f32) = (1240.0, 800.0);
+const SMALL: (f32, f32) = (980.0, 660.0);
+const WIDE: (f32, f32) = (1880.0, 980.0);
+
+fn shots() -> Vec<Shot> {
+    let shot = |name, page, size, zoom, channels, long| Shot { name, page, size, zoom, channels, long, set: |_| {}, clicks: &[] };
+    use Page::*;
+    let mut all = vec![
+        shot("mixer", Mixer, DEFAULT, 1.0, 4, false),
+        shot("mixer-3-channels", Mixer, DEFAULT, 1.0, 3, false),
+        shot("mixer-6-channels", Mixer, DEFAULT, 1.0, 6, false),
+        shot("mixer-12-channels", Mixer, DEFAULT, 1.0, 12, false),
+        shot("mixer-small", Mixer, SMALL, 1.0, 6, false),
+        shot("mixer-small-3", Mixer, SMALL, 1.0, 3, false),
+        shot("mixer-small-12-long-names", Mixer, SMALL, 1.0, 12, true),
+        shot("mixer-wide-3", Mixer, WIDE, 1.0, 3, false),
+        shot("mixer-wide-6", Mixer, WIDE, 1.0, 6, false),
+        shot("mixer-wide-12", Mixer, WIDE, 1.0, 12, true),
+        shot("mixer-150-percent", Mixer, DEFAULT, 1.5, 6, false),
+        shot("channel", Channel(GAME), DEFAULT, 1.0, 4, false),
+        shot("channel-small-long-name", Channel(CHAT), SMALL, 1.0, 12, true),
+        shot("channel-wide", Channel(MEDIA), WIDE, 1.0, 6, false),
+        shot("channel-150-percent", Channel(GAME), DEFAULT, 1.5, 4, false),
+        shot("channel-tall", Channel(GAME), (1240.0, 1300.0), 1.0, 4, false),
+        shot("mic", Channel(MIC), DEFAULT, 1.0, 4, false),
+        shot("mic-small", Channel(MIC), SMALL, 1.0, 4, false),
+        shot("mic-tall", Channel(MIC), (1240.0, 1500.0), 1.0, 4, false),
+        shot("settings-devices", Settings(Tab::Devices), DEFAULT, 1.0, 4, false),
+        shot("settings-devices-small", Settings(Tab::Devices), SMALL, 1.0, 4, false),
+        shot("settings-shortcuts", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false),
+        shot("settings-shortcuts-12", Settings(Tab::Shortcuts), WIDE, 1.0, 12, true),
+        shot("settings-shortcuts-small", Settings(Tab::Shortcuts), SMALL, 1.0, 6, false),
+        shot("settings-general", Settings(Tab::General), DEFAULT, 1.0, 4, false),
+    ];
+    let stream: fn(&State) = |s| s.edit(|c| c.params.streamer_mode = true);
+    all.push(Shot { set: stream, ..shot("mixer-stream", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: stream, ..shot("mixer-stream-small-12", Mixer, SMALL, 1.0, 12, false) });
+    all.push(Shot { set: |s| s.edit(|c| c.running = false), ..shot("mixer-off", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { clicks: &[(348.0, 99.0)], ..shot("open-channel-menu", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { clicks: &[(760.0, 42.0)], ..shot("open-output-list", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { clicks: &[(251.0, 44.0)], ..shot("open-icon-and-colour", Channel(GAME), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { clicks: &[(1000.0, 44.0)], ..shot("open-presets", Channel(GAME), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { clicks: &[(300.0, 752.0)], ..shot("open-chatmix-sides", Mixer, DEFAULT, 1.0, 6, false) });
+    all.push(Shot {
+        set: |s| s.status.lock().unwrap().refused = vec![Action::Mute(Target::Mic)],
+        ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
+    });
+    all
+}
+
+struct Camera {
+    app: App,
+    state: Arc<State>,
+    left: Vec<Shot>,
+    frame: u32,
+    folder: String,
+    busy: Arc<Mutex<bool>>,
+}
+
+impl eframe::App for Camera {
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        let Some(shot) = self.left.last() else { return };
+        // Real pointer movements would spoil the pictures.
+        input.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone));
+        input.focused = true;
+        input.predicted_dt = 1.0 / 30.0;
+        for (i, (x, y)) in shot.clicks.iter().enumerate() {
+            let pos = pos2(*x, *y);
+            let start = 12 + i as u32 * 6;
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            match self.frame {
+                f if f == start => input.events.push(Event::PointerMoved(pos)),
+                f if f == start + 1 => input.events.push(button(true)),
+                f if f == start + 2 => input.events.push(button(false)),
+                _ => {}
+            }
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let Some(shot) = self.left.last() else {
+            if !*self.busy.lock().unwrap() {
+                std::process::exit(0);
+            }
+            ctx.request_repaint();
+            return;
+        };
+        if self.frame == 0 {
+            if *self.busy.lock().unwrap() {
+                ctx.request_repaint();
+                return self.app.draw(ui);
+            }
+            self.state.edit(|c| *c = sir_audio::demo::config(shot.channels, shot.long));
+            self.state.status.lock().unwrap().refused.clear();
+            (shot.set)(&self.state);
+            self.app.page = shot.page;
+            ctx.set_pixels_per_point(shot.zoom);
+            ctx.memory_mut(|m| m.reset_areas());
+        }
+        // Once the new zoom is in effect.
+        if self.frame == 3 {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(shot.size.into()));
+        }
+        self.app.draw(ui);
+        self.frame += 1;
+        if self.frame == 45 {
+            let (busy, path) = (self.busy.clone(), format!("{}/{}.png", self.folder, shot.name));
+            *busy.lock().unwrap() = true;
+            ctx.request_screenshot(move |image: Arc<ColorImage>| {
+                let [w, h] = image.resolution();
+                image::save_buffer(&path, image.as_raw(), w as u32, h as u32, image::ColorType::Rgba8).unwrap();
+                println!("{path} {w} x {h}");
+                *busy.lock().unwrap() = false;
+            });
+        }
+        if self.frame == 47 {
+            self.left.pop();
+            self.frame = 0;
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let folder = args.first().expect("a folder for the pictures").clone();
+    let mut left = shots();
+    left.retain(|s| args.len() < 2 || args[1..].iter().any(|a| s.name.contains(a.as_str())));
+    left.reverse();
+    let state = State::new(sir_audio::demo::config(4, false), None);
+    sir_audio::demo::start(state.clone());
+    let options = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title("SiR Audio pictures")
+            .with_position([-20_000.0, -20_000.0])
+            .with_active(false)
+            .with_taskbar(false)
+            .with_decorations(false)
+            .with_inner_size(DEFAULT),
+        ..Default::default()
+    };
+    eframe::run_native("shots", options, Box::new(move |cc| {
+        let app = App::new(&cc.egui_ctx, state.clone());
+        Ok(Box::new(Camera { app, state, left, frame: 0, folder, busy: Default::default() }))
+    }))
+    .unwrap();
+}

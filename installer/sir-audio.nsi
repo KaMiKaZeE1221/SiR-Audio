@@ -86,7 +86,8 @@ Section "!${APPNAME} (required)" SecCore
 
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\${EXENAME}"
-  File "${ROOTDIR}\assets\Barlow-OFL.txt"
+  File "${ROOTDIR}\assets\Licences.txt"
+  Delete "$INSTDIR\Barlow-OFL.txt" ; 0.1.0 had only this one
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "${APPKEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTKEY}" "DisplayName" "${APPNAME}"
@@ -137,7 +138,7 @@ Section "Uninstall"
   Delete "$DESKTOP\${APPNAME}.lnk"
   DeleteRegValue HKCU "${RUNKEY}" "${APPNAME}"
   Delete "$INSTDIR\${EXENAME}"
-  Delete "$INSTDIR\Barlow-OFL.txt"
+  Delete "$INSTDIR\Licences.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTKEY}"

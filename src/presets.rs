@@ -43,12 +43,18 @@ const BUILT_IN: &[(Kind, &str, Gains)] = &[
     (Kind::Mic, "Less sibilance", [-12., -6., 0., 0., 0., 1., 1., -2., -5., -3.]),
 ];
 
-pub fn kind_of(source: usize) -> Kind {
-    match source {
-        GAME => Kind::Game,
-        CHAT => Kind::Chat,
-        s if s < CHANNELS => Kind::Media,
-        _ => Kind::Mic,
+impl Kind {
+    pub fn is_mic(self) -> bool {
+        self == Self::Mic
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Game => "Games",
+            Self::Chat => "Voices",
+            Self::Media => "Music and film",
+            Self::Mic => "Your mic",
+        }
     }
 }
 

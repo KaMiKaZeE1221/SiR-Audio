@@ -2,11 +2,18 @@
 //! the audio engine reads.
 use serde::{Deserialize, Serialize};
 
-pub const CHANNELS: usize = 4;
 pub const BANDS: usize = 10;
-pub const CHANNEL_NAMES: [&str; CHANNELS] = ["Game", "Chat", "Media", "Aux"];
-pub const GAME: usize = 0;
-pub const CHAT: usize = 1;
+
+/// Never reused, so that shortcuts, app rules and sound devices keep pointing
+/// at the right channel through renames and reordering.
+pub type ChannelId = u32;
+pub const GAME: ChannelId = 0;
+pub const CHAT: ChannelId = 1;
+pub const MEDIA: ChannelId = 2;
+pub const AUX: ChannelId = 3;
+/// Stands for the mic where a channel id is expected.
+pub const MIC: ChannelId = u32::MAX;
+pub const MAX_CHANNELS: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BandKind {
@@ -218,15 +225,59 @@ impl Default for Mic {
     }
 }
 
+/// Which end of ChatMix a channel belongs to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Side {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Channel {
+    pub id: ChannelId,
+    pub name: String,
+    /// A key from `ui::icons`.
+    pub icon: String,
+    pub color: [u8; 3],
+    pub side: Side,
+    pub strip: Strip,
+}
+
+impl Channel {
+    fn new(id: ChannelId, name: &str, icon: &str, color: [u8; 3], side: Side) -> Self {
+        Self { id, name: name.into(), icon: icon.into(), color, side, strip: Strip::default() }
+    }
+}
+
+/// Colours offered for channels. New ones take the first that isn't in use.
+pub const COLORS: [[u8; 3]; 12] = [
+    [255, 138, 76],
+    [84, 160, 255],
+    [190, 124, 255],
+    [72, 207, 160],
+    [255, 196, 72],
+    [255, 105, 140],
+    [70, 205, 226],
+    [160, 210, 80],
+    [124, 134, 255],
+    [240, 120, 214],
+    [214, 164, 118],
+    [158, 176, 200],
+];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
     pub master: Fader,
     pub stream_master: Fader,
     pub streamer_mode: bool,
-    /// -1 = game only, 0 = both, 1 = chat only
+    /// -1 = only the left side, 0 = both, 1 = only the right side
     pub chatmix: f32,
-    pub strips: [Strip; CHANNELS],
+    pub channels: Vec<Channel>,
+    pub next_id: ChannelId,
     pub mic: Mic,
 }
 
@@ -237,18 +288,83 @@ impl Default for Params {
             stream_master: Fader::default(),
             streamer_mode: false,
             chatmix: 0.0,
-            strips: std::array::from_fn(|_| Strip::default()),
+            channels: vec![
+                Channel::new(GAME, "Game", "game", COLORS[0], Side::Left),
+                Channel::new(CHAT, "Chat", "chat", COLORS[1], Side::Right),
+                Channel::new(MEDIA, "Media", "music", COLORS[2], Side::None),
+                Channel::new(AUX, "Aux", "aux", COLORS[3], Side::None),
+            ],
+            next_id: 4,
             mic: Mic::default(),
         }
     }
 }
 
+impl Params {
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.id == id)
+    }
+
+    pub fn channel_mut(&mut self, id: ChannelId) -> Option<&mut Channel> {
+        self.channels.iter_mut().find(|c| c.id == id)
+    }
+
+    fn take_id(&mut self) -> ChannelId {
+        // Holds even if a hand-edited file has the counter wrong.
+        let id = self.channels.iter().map(|c| c.id + 1).max().unwrap_or(0).max(self.next_id);
+        self.next_id = id + 1;
+        id
+    }
+
+    fn free_name(&self, wanted: &str) -> String {
+        let taken = |n: &str| self.channels.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+        if !taken(wanted) {
+            return wanted.into();
+        }
+        (2..).map(|n| format!("{wanted} {n}")).find(|n| !taken(n)).unwrap_or_default()
+    }
+
+    pub fn add_channel(&mut self) -> Option<ChannelId> {
+        if self.channels.len() >= MAX_CHANNELS {
+            return None;
+        }
+        let id = self.take_id();
+        let uses = |c: &[u8; 3]| self.channels.iter().filter(|x| x.color == *c).count();
+        let color = COLORS.into_iter().min_by_key(uses).unwrap_or(COLORS[0]);
+        let name = self.free_name("New channel");
+        self.channels.push(Channel::new(id, &name, "wave", color, Side::None));
+        Some(id)
+    }
+
+    /// A copy with all settings, placed right after the original.
+    pub fn duplicate(&mut self, id: ChannelId) -> Option<ChannelId> {
+        let at = self.channels.iter().position(|c| c.id == id)?;
+        if self.channels.len() >= MAX_CHANNELS {
+            return None;
+        }
+        let mut copy = self.channels[at].clone();
+        copy.id = self.take_id();
+        copy.name = self.free_name(&copy.name);
+        let new = copy.id;
+        self.channels.insert(at + 1, copy);
+        Some(new)
+    }
+
+    /// Moves a channel so that it ends up at position `to` among the others.
+    pub fn move_channel(&mut self, id: ChannelId, to: usize) {
+        if let Some(from) = self.channels.iter().position(|c| c.id == id) {
+            let c = self.channels.remove(from);
+            self.channels.insert(to.min(self.channels.len()), c);
+        }
+    }
+}
+
 /// How much ChatMix turns a channel down.
-pub fn chatmix_gain(chatmix: f32, channel: usize) -> f32 {
-    let g = match channel {
-        GAME => 1.0 - chatmix.max(0.0),
-        CHAT => 1.0 + chatmix.min(0.0),
-        _ => 1.0,
+pub fn chatmix_gain(chatmix: f32, side: Side) -> f32 {
+    let g = match side {
+        Side::Left => 1.0 - chatmix.max(0.0),
+        Side::Right => 1.0 + chatmix.min(0.0),
+        Side::None => 1.0,
     };
     g * g
 }

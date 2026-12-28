@@ -3,8 +3,10 @@ use crate::engine::Shared;
 use crate::params::*;
 use crate::presets::Preset;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,50 +29,84 @@ pub struct Devices {
     pub spare: Option<DeviceRef>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Target {
+    Master,
+    Mic,
+    Channel(ChannelId),
+}
+
+/// Something a keyboard shortcut can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Action {
-    MuteMic,
-    MuteAll,
-    MuteChat,
-    VolumeUp,
-    VolumeDown,
-    MixToGame,
-    MixToChat,
+    Mute(Target),
+    Up(Target),
+    Down(Target),
+    MixLeft,
+    MixRight,
+}
+
+impl Target {
+    pub fn name(self, p: &Params) -> String {
+        match self {
+            Self::Master => "Master".into(),
+            Self::Mic => "Mic".into(),
+            Self::Channel(id) => p.channel(id).map_or("Removed channel".into(), |c| c.name.clone()),
+        }
+    }
+
+    pub fn fader(self, p: &mut Params) -> Option<&mut Fader> {
+        match self {
+            Self::Master => Some(&mut p.master),
+            Self::Mic => Some(&mut p.mic.out),
+            Self::Channel(id) => p.channel_mut(id).map(|c| &mut c.strip.monitor),
+        }
+    }
 }
 
 impl Action {
-    pub const ALL: [Self; 7] = [
-        Self::MuteMic,
-        Self::MuteAll,
-        Self::MuteChat,
-        Self::VolumeUp,
-        Self::VolumeDown,
-        Self::MixToGame,
-        Self::MixToChat,
-    ];
-
-    pub fn label(self) -> &'static str {
+    pub fn target(self) -> Option<Target> {
         match self {
-            Self::MuteMic => "Mute or unmute mic",
-            Self::MuteAll => "Mute or unmute everything you hear",
-            Self::MuteChat => "Mute or unmute Chat",
-            Self::VolumeUp => "Master volume up",
-            Self::VolumeDown => "Master volume down",
-            Self::MixToGame => "ChatMix towards Game",
-            Self::MixToChat => "ChatMix towards Chat",
+            Self::Mute(t) | Self::Up(t) | Self::Down(t) => Some(t),
+            _ => None,
         }
+    }
+
+    pub fn label(self, p: &Params) -> String {
+        match self {
+            Self::Mute(t) => format!("{}, mute", t.name(p)),
+            Self::Up(t) => format!("{}, volume up", t.name(p)),
+            Self::Down(t) => format!("{}, volume down", t.name(p)),
+            Self::MixLeft => "ChatMix to the left".into(),
+            Self::MixRight => "ChatMix to the right".into(),
+        }
+    }
+
+    /// Holding the keys keeps going, except for mute, which would flicker.
+    pub fn repeats(self) -> bool {
+        !matches!(self, Self::Mute(_))
     }
 
     pub fn apply(self, p: &mut Params) {
         let nudge = |v: f32, by: f32| ((v + by) * 20.0).round() / 20.0;
         match self {
-            Self::MuteMic => p.mic.out.mute ^= true,
-            Self::MuteAll => p.master.mute ^= true,
-            Self::MuteChat => p.strips[CHAT].monitor.mute ^= true,
-            Self::VolumeUp => p.master.level = nudge(p.master.level, 0.05).min(1.0),
-            Self::VolumeDown => p.master.level = nudge(p.master.level, -0.05).max(0.0),
-            Self::MixToGame => p.chatmix = nudge(p.chatmix, -0.1).max(-1.0),
-            Self::MixToChat => p.chatmix = nudge(p.chatmix, 0.1).min(1.0),
+            Self::Mute(t) => {
+                if let Some(f) = t.fader(p) {
+                    f.mute ^= true;
+                }
+            }
+            Self::Up(t) => {
+                if let Some(f) = t.fader(p) {
+                    f.level = nudge(f.level, 0.05).min(1.0);
+                }
+            }
+            Self::Down(t) => {
+                if let Some(f) = t.fader(p) {
+                    f.level = nudge(f.level, -0.05).max(0.0);
+                }
+            }
+            Self::MixLeft => p.chatmix = nudge(p.chatmix, -0.1).max(-1.0),
+            Self::MixRight => p.chatmix = nudge(p.chatmix, 0.1).min(1.0),
         }
     }
 }
@@ -97,19 +133,25 @@ pub struct Undo {
 /// ids. `None` is the Windows default.
 pub type AppChoice = [Option<String>; 3];
 
+/// Format of the settings file. 0.1.0 wrote none.
+const FORMAT: u32 = 2;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub format: u32,
     pub params: Params,
     pub devices: Devices,
     /// Mixer on or off.
     pub running: bool,
     /// Lower-case exe name to channel. `None` means the user took it out.
-    pub rules: BTreeMap<String, Option<usize>>,
+    pub rules: BTreeMap<String, Option<ChannelId>>,
     /// Channel for apps without a rule.
-    pub catch_all: Option<usize>,
+    pub catch_all: Option<ChannelId>,
     pub presets: Vec<Preset>,
-    pub hotkeys: BTreeMap<Action, Hotkey>,
+    pub hotkeys: Vec<(Action, Hotkey)>,
+    /// Show the volume on screen for a moment when a shortcut changes it.
+    pub show_volume: bool,
     pub close_to_tray: bool,
     pub undo: Option<Undo>,
     /// Apps sent to the spare output, by exe path, with what they used before.
@@ -121,13 +163,15 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            format: FORMAT,
             params: Params::default(),
             devices: Devices::default(),
             running: false,
             rules: BTreeMap::new(),
             catch_all: Some(GAME),
             presets: Vec::new(),
-            hotkeys: BTreeMap::new(),
+            hotkeys: Vec::new(),
+            show_volume: true,
             close_to_tray: true,
             undo: None,
             moved: BTreeMap::new(),
@@ -146,18 +190,58 @@ const MEDIA_APPS: [&str; 13] = [
 
 impl Config {
     /// The user's choice first, then well-known apps, then the catch-all.
-    pub fn channel_for(&self, exe: &str) -> Option<usize> {
+    pub fn channel_for(&self, exe: &str) -> Option<ChannelId> {
         let exe = exe.to_lowercase();
-        if let Some(rule) = self.rules.get(&exe) {
-            return rule.filter(|c| *c < CHANNELS);
+        let exists = |id: &ChannelId| self.params.channel(*id).is_some();
+        match self.rules.get(&exe) {
+            Some(None) => return None,
+            Some(Some(id)) if exists(id) => return Some(*id),
+            _ => {}
         }
-        if CHAT_APPS.contains(&exe.as_str()) {
-            return Some(CHAT);
+        let usual = if CHAT_APPS.contains(&exe.as_str()) {
+            Some(CHAT)
+        } else if MEDIA_APPS.contains(&exe.as_str()) {
+            Some(MEDIA)
+        } else {
+            None
+        };
+        usual.filter(exists).or(self.catch_all.filter(exists))
+    }
+
+    /// Removes a channel and everything that points at it. Its apps go to the
+    /// catch-all channel.
+    pub fn remove_channel(&mut self, id: ChannelId) {
+        self.params.channels.retain(|c| c.id != id);
+        if self.catch_all == Some(id) {
+            self.catch_all = self.params.channels.first().map(|c| c.id);
         }
-        if MEDIA_APPS.contains(&exe.as_str()) {
-            return Some(2);
+        self.rules.retain(|_, r| *r != Some(id));
+        self.hotkeys.retain(|(a, _)| a.target() != Some(Target::Channel(id)));
+    }
+
+    pub fn hotkey(&self, action: Action) -> Option<Hotkey> {
+        self.hotkeys.iter().find(|h| h.0 == action).map(|h| h.1)
+    }
+
+    /// Which action already uses these keys.
+    pub fn used_by(&self, keys: Hotkey) -> Option<Action> {
+        self.hotkeys.iter().find(|h| h.1 == keys).map(|h| h.0)
+    }
+
+    /// Binds keys to an action, taking them away from any other.
+    pub fn bind(&mut self, action: Action, keys: Option<Hotkey>) {
+        self.hotkeys.retain(|(a, h)| *a != action && Some(*h) != keys);
+        self.hotkeys.extend(keys.map(|k| (action, k)));
+    }
+
+    /// Reads a settings file of any version. True if it had to be converted.
+    pub fn read(text: &str) -> Result<(Self, bool), serde_json::Error> {
+        let mut v: Value = serde_json::from_str(text)?;
+        let old = v.get("format").is_none();
+        if old {
+            from_0_1(&mut v);
         }
-        self.catch_all
+        Ok((serde_json::from_value(v)?, old))
     }
 
     /// Why the mixer can't start with these devices, if it can't.
@@ -189,6 +273,35 @@ impl Config {
     }
 }
 
+/// 0.1.0 had four fixed channels, numbered 0 to 3. They keep those numbers as
+/// ids, so app rules and the catch-all carry over as they are.
+fn from_0_1(v: &mut Value) {
+    v["format"] = FORMAT.into();
+    if let Some(Value::Array(strips)) = v.get_mut("params").and_then(|p| p.as_object_mut()?.remove("strips")) {
+        let mut list = Params::default().channels.iter().map(|c| serde_json::json!(c)).collect::<Vec<_>>();
+        for (channel, strip) in list.iter_mut().zip(strips) {
+            channel["strip"] = strip;
+        }
+        v["params"]["channels"] = list.into();
+    }
+    if let Some(Value::Object(keys)) = v.get("hotkeys") {
+        let list: Vec<Value> = keys.iter().filter_map(|(name, keys)| {
+            let action = match name.as_str() {
+                "MuteMic" => Action::Mute(Target::Mic),
+                "MuteAll" => Action::Mute(Target::Master),
+                "MuteChat" => Action::Mute(Target::Channel(CHAT)),
+                "VolumeUp" => Action::Up(Target::Master),
+                "VolumeDown" => Action::Down(Target::Master),
+                "MixToGame" => Action::MixLeft,
+                "MixToChat" => Action::MixRight,
+                _ => return None,
+            };
+            Some(serde_json::json!([action, keys]))
+        }).collect();
+        v["hotkeys"] = list.into();
+    }
+}
+
 /// Outputs that belong to other mixers or virtual cables.
 pub fn is_virtual(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -208,24 +321,36 @@ pub fn suggest(d: &mut Devices, outputs: &[DeviceRef], inputs: &[DeviceRef], def
             .or_else(|| outputs.iter().find(|o| !is_virtual(&o.name) && !screen(&o.name)))
             .cloned();
     }
+    if d.mic.is_none() {
+        d.mic = inputs.iter().find(|i| !is_virtual(&i.name)).cloned();
+    }
     if d.spare.is_none() {
+        // "Speakers (AE-5)" and "Microphone (AE-5)" are the same piece of hardware.
+        let hardware = |n: &str| n.split_once('(').map(|(_, h)| h.to_string());
+        let mic = d.mic.as_ref().and_then(|m| hardware(&m.name));
+        let on_mic = |o: &&DeviceRef| mic.is_some() && hardware(&o.name) == mic;
         let free = |o: &&DeviceRef| Some(*o) != d.output.as_ref();
         d.spare = outputs
             .iter()
             .filter(free)
             .find(|o| screen(&o.name) && !is_virtual(&o.name))
+            .or_else(|| outputs.iter().filter(free).find(|o| !is_virtual(&o.name) && !on_mic(o)))
             .or_else(|| outputs.iter().filter(free).find(|o| !is_virtual(&o.name)))
             .cloned();
     }
-    if d.mic.is_none() {
-        d.mic = inputs.iter().find(|i| !is_virtual(&i.name)).cloned();
-    }
+}
+
+/// An app's icon: square, premultiplied RGBA.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppIcon {
+    pub size: usize,
+    pub rgba: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppInfo {
     pub exe: String,
-    pub channel: Option<usize>,
+    pub channel: Option<ChannelId>,
     pub playing: bool,
     /// Set when the app ignores Windows' per-app output.
     pub stuck: bool,
@@ -241,6 +366,12 @@ pub struct Status {
     pub error: Option<String>,
     pub other_mixer: bool,
     pub default_output: Option<String>,
+    /// The chosen output is a set of speakers, which a mic can hear.
+    pub speakers: bool,
+    /// By exe name. `None` once it is known that there is no icon.
+    pub icons: Arc<HashMap<String, Option<Arc<AppIcon>>>>,
+    /// Shortcuts Windows refused, because another program has them.
+    pub refused: Vec<Action>,
 }
 
 struct Inner {
@@ -252,6 +383,9 @@ pub struct State {
     inner: Mutex<Inner>,
     pub shared: Arc<Shared>,
     pub status: Mutex<Status>,
+    /// Set while the window waits for new shortcut keys, so that pressing an
+    /// existing shortcut doesn't trigger it.
+    pub choosing_keys: AtomicBool,
     path: Option<PathBuf>,
 }
 
@@ -261,6 +395,7 @@ impl State {
             shared: Shared::new(config.params.clone()),
             inner: Mutex::new(Inner { config, dirty: None }),
             status: Mutex::default(),
+            choosing_keys: AtomicBool::new(false),
             path,
         })
     }
@@ -273,8 +408,16 @@ impl State {
     pub fn load() -> Arc<Self> {
         let path = Self::default_path();
         let text = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        let config = match text.as_deref().map(serde_json::from_str::<Config>) {
-            Some(Ok(c)) => c,
+        let config = match text.as_deref().map(Config::read) {
+            Some(Ok((c, converted))) => {
+                if let (true, Some(p)) = (converted, &path) {
+                    let copy = p.with_file_name("config-before-0.2.json");
+                    if !copy.exists() {
+                        let _ = std::fs::copy(p, copy);
+                    }
+                }
+                c
+            }
             Some(Err(_)) => {
                 // Keep a damaged file instead of overwriting it.
                 if let Some(p) = &path {
@@ -289,6 +432,10 @@ impl State {
 
     pub fn get(&self) -> Config {
         self.inner.lock().unwrap().config.clone()
+    }
+
+    pub fn peek<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
+        f(&self.inner.lock().unwrap().config)
     }
 
     pub fn edit<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
@@ -346,6 +493,18 @@ mod tests {
     }
 
     #[test]
+    fn the_headphone_socket_on_the_mic_is_the_last_choice() {
+        let outs = ["Speakers (AE-5)", "Headphones (USB Mic)", "Line out (Realtek)"].map(dev);
+        let ins = ["Microphone (USB Mic)"].map(dev);
+        let mut d = Devices::default();
+        suggest(&mut d, &outs, &ins, Some(&outs[0].id));
+        assert_eq!(d.spare.as_ref(), Some(&outs[2]));
+        let mut d = Devices::default();
+        suggest(&mut d, &outs[..2], &ins, Some(&outs[0].id));
+        assert_eq!(d.spare.as_ref(), Some(&outs[1]));
+    }
+
+    #[test]
     fn one_device_is_never_used_for_two_jobs() {
         let mut d = Devices::default();
         suggest(&mut d, &[dev("Speakers")], &[], Some("Speakers"));
@@ -367,17 +526,100 @@ mod tests {
         assert_eq!(c.channel_for("eldenring.exe"), None);
     }
 
+    const KEYS: Hotkey = Hotkey { ctrl: true, alt: false, shift: true, key: 77 };
+
     #[test]
-    fn settings_survive_saving_and_old_files_still_load() {
+    fn settings_survive_saving() {
         let mut c = Config::default();
-        c.params.strips[1].eq.bands[3].gain = -4.5;
-        c.hotkeys.insert(Action::MuteMic, Hotkey { ctrl: true, alt: false, shift: true, key: 77 });
+        c.params.channels[1].strip.eq.bands[3].gain = -4.5;
+        c.params.add_channel();
+        c.bind(Action::Mute(Target::Mic), Some(KEYS));
+        c.bind(Action::Up(Target::Channel(4)), Some(Hotkey { key: 78, ..KEYS }));
         c.rules.insert("a.exe".into(), None);
         c.moved.insert(r"C:\a.exe".into(), [None, Some("{0.0.0.00000000}.{x}".into()), None]);
-        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        let (back, converted) = Config::read(&serde_json::to_string(&c).unwrap()).unwrap();
         assert_eq!(back, c);
-        let old: Config = serde_json::from_str(r#"{"params":{"chatmix":0.5}}"#).unwrap();
-        assert_eq!(old.params.chatmix, 0.5);
-        assert_eq!(old.catch_all, Some(GAME));
+        assert!(!converted);
+    }
+
+    /// Equal, apart from how a number was written down.
+    fn same(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(a), Value::Number(b)) => a.as_f64().unwrap() as f32 == b.as_f64().unwrap() as f32,
+            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+            (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same(v, w))),
+            _ => a == b,
+        }
+    }
+
+    /// A file as 0.1.0 wrote it, with something changed in every part.
+    #[test]
+    fn settings_from_0_1_0_lose_nothing() {
+        let text = include_str!("../tests/config-0.1.0.json");
+        let old: Value = serde_json::from_str(text).unwrap();
+        let (c, converted) = Config::read(text).unwrap();
+        assert!(converted);
+        let new = serde_json::to_value(&c).unwrap();
+        for (i, strip) in old["params"]["strips"].as_array().unwrap().iter().enumerate() {
+            assert!(same(&new["params"]["channels"][i]["strip"], strip), "channel {i}");
+            assert_eq!(new["params"]["channels"][i]["id"], i);
+        }
+        for key in ["master", "stream_master", "streamer_mode", "chatmix"] {
+            assert!(same(&new["params"][key], &old["params"][key]), "{key}");
+        }
+        for (key, value) in old["params"]["mic"].as_object().unwrap() {
+            assert!(same(&new["params"]["mic"][key], value), "mic {key}");
+        }
+        for key in ["devices", "running", "rules", "catch_all", "presets", "close_to_tray", "undo", "moved"] {
+            assert!(same(&new[key], &old[key]), "{key}");
+        }
+        assert_eq!(c.hotkeys.len(), 7);
+        assert_eq!(c.hotkey(Action::Mute(Target::Mic)), Some(KEYS));
+        assert_eq!(c.hotkey(Action::MixRight).unwrap().key, 0x27);
+        assert!(c.params.mic.dewhine);
+        assert_eq!(c.channel_for("spotify.exe"), Some(AUX));
+    }
+
+    #[test]
+    fn removing_a_channel_leaves_nothing_pointing_at_it() {
+        let mut c = Config::default();
+        let id = c.params.add_channel().unwrap();
+        c.rules.insert("a.exe".into(), Some(id));
+        c.bind(Action::Up(Target::Channel(id)), Some(KEYS));
+        assert_eq!(c.channel_for("a.exe"), Some(id));
+        c.remove_channel(id);
+        assert_eq!(c.channel_for("a.exe"), Some(GAME));
+        assert!(c.hotkeys.is_empty());
+        // The id is never handed out again.
+        assert_ne!(c.params.add_channel(), Some(id));
+        c.remove_channel(GAME);
+        assert_eq!(c.channel_for("a.exe"), Some(CHAT));
+        for channel in c.params.channels.clone() {
+            c.remove_channel(channel.id);
+        }
+        assert_eq!(c.channel_for("discord.exe"), None);
+    }
+
+    #[test]
+    fn shortcuts_follow_a_channel_and_never_share_keys() {
+        let mut c = Config::default();
+        c.bind(Action::Down(Target::Channel(CHAT)), Some(KEYS));
+        c.params.move_channel(CHAT, 3);
+        c.params.channel_mut(CHAT).unwrap().name = "Friends".into();
+        c.hotkeys[0].0.apply(&mut c.params);
+        assert_eq!(c.params.channel(CHAT).unwrap().strip.monitor.level, 0.95);
+        assert_eq!(c.hotkeys[0].0.label(&c.params), "Friends, volume down");
+        assert_eq!(c.used_by(KEYS), Some(Action::Down(Target::Channel(CHAT))));
+        c.bind(Action::Mute(Target::Master), Some(KEYS));
+        assert_eq!(c.hotkeys, vec![(Action::Mute(Target::Master), KEYS)]);
+    }
+
+    #[test]
+    fn copies_keep_their_settings_and_get_their_own_name() {
+        let mut p = Params::default();
+        p.channels[0].strip.boost_db = 6.0;
+        let id = p.duplicate(GAME).unwrap();
+        assert_eq!((p.channels[1].id, p.channels[1].name.as_str()), (id, "Game 2"));
+        assert_eq!(p.channels[1].strip, p.channels[0].strip);
     }
 }
