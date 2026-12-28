@@ -130,7 +130,7 @@ impl App {
             ui.set_height(48.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
             if id == MIC {
-                badge(ui.painter(), rect.center(), 44.0, glyph, color);
+                face(ui, rect, &mut c.params.mic_mark, glyph, color, true);
                 ui.add_space(4.0);
                 ui.label(RichText::new("Mic").font(strong(24.0)));
             } else {
@@ -151,53 +151,9 @@ impl App {
     /// Icon and name, both of which can be changed right here.
     fn identity(&mut self, ui: &mut Ui, c: &mut Config, id: ChannelId, rect: Rect, glyph: &str, color: Color32) {
         let Some(ch) = c.params.channel_mut(id) else { return };
-        let r = ui.interact(rect, ui.scope_id().with("identity"), Sense::click());
-        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Change icon and colour"));
-        let t = ui.ctx().animate_bool_responsive(r.id, r.hovered() || r.has_focus());
-        badge(ui.painter(), rect.center(), 44.0, glyph, color);
-        let pen = rect.right_bottom() - vec2(7.0, 7.0);
-        ui.painter().circle(pen, 9.0, pal().raised.lerp_to_gamma(pal().hover, t), Stroke::new(2.0, pal().back));
-        icon(ui.painter(), pen, icons::EDIT, 11.0, pal().dim.lerp_to_gamma(pal().text, t));
-        ring(ui, &r, 23.0);
-        let r = r.on_hover_text("Change icon and colour");
-        Popup::menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            menu_heading(ui, "Colour");
-            for row in COLORS.chunks(6) {
-                ui.horizontal(|ui| {
-                    for shade in row {
-                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                        let on = ch.color == *shade;
-                        r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, format!("Colour {shade:?}")));
-                        let grow = if r.hovered() { 1.5 } else { 0.0 };
-                        ui.painter().circle_filled(rect.center(), 12.0 + grow, rgb(*shade));
-                        if on || r.has_focus() {
-                            ui.painter().circle_stroke(rect.center(), 16.0, Stroke::new(2.0, pal().text));
-                        }
-                        if r.clicked() {
-                            ch.color = *shade;
-                        }
-                    }
-                });
-            }
-            menu_heading(ui, "Icon");
-            for row in icons::CHOICES.chunks(6) {
-                ui.horizontal(|ui| {
-                    for (key, name, glyph) in row {
-                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                        let on = ch.icon == *key;
-                        r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *name));
-                        let fill = if on { rgb(ch.color) } else { surface(ui, &r, Color32::TRANSPARENT) };
-                        ui.painter().rect_filled(rect, rd(8.0), fill);
-                        super::icon(ui.painter(), rect.center(), glyph, 20.0, if on { ink_on(fill) } else { pal().text });
-                        ring(ui, &r, 8.0);
-                        if r.on_hover_text(*name).clicked() {
-                            ch.icon = key.to_string();
-                        }
-                    }
-                });
-            }
-        });
+        let mut m = Mark { icon: Some(ch.icon.clone()), color: Some(ch.color) };
+        face(ui, rect, &mut m, glyph, color, false);
+        (ch.icon, ch.color) = (m.icon.unwrap_or_default(), m.color.unwrap_or(ch.color));
 
         ui.add_space(2.0);
         let field = ui.scope_id().with(("name", id));
@@ -491,5 +447,63 @@ impl App {
         if let Some((glyph, text)) = notice {
             self.say(ui, glyph, text);
         }
+    }
+}
+
+/// The round mark with a pencil on it, which opens the choice of colours and icons.
+fn face(ui: &mut Ui, rect: Rect, m: &mut Mark, glyph: &str, color: Color32, own: bool) {
+    let r = ui.interact(rect, ui.scope_id().with("identity"), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Change icon and colour"));
+    let t = ui.ctx().animate_bool_responsive(r.id, r.hovered() || r.has_focus());
+    badge(ui.painter(), rect.center(), 44.0, glyph, color);
+    let pen = rect.right_bottom() - vec2(7.0, 7.0);
+    ui.painter().circle(pen, 9.0, pal().raised.lerp_to_gamma(pal().hover, t), Stroke::new(2.0, pal().back));
+    icon(ui.painter(), pen, icons::EDIT, 11.0, pal().dim.lerp_to_gamma(pal().text, t));
+    ring(ui, &r, 23.0);
+    let r = r.on_hover_text("Change icon and colour");
+    Popup::menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| face_menu(ui, m, glyph, color, own));
+}
+
+/// Colours and icons to choose from. `own` adds a way back to the theme's.
+pub(super) fn face_menu(ui: &mut Ui, m: &mut Mark, glyph: &str, color: Color32, own: bool) {
+    ui.set_max_width(234.0);
+    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+    menu_heading(ui, "Colour");
+    for row in COLORS.chunks(6) {
+        ui.horizontal(|ui| {
+            for shade in row {
+                let (rect, r) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                let on = m.color == Some(*shade);
+                r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, format!("Colour {shade:?}")));
+                let grow = if r.hovered() { 1.5 } else { 0.0 };
+                ui.painter().circle_filled(rect.center(), 12.0 + grow, rgb(*shade));
+                if on || r.has_focus() {
+                    ui.painter().circle_stroke(rect.center(), 16.0, Stroke::new(2.0, pal().text));
+                }
+                if r.clicked() {
+                    m.color = Some(*shade);
+                }
+            }
+        });
+    }
+    menu_heading(ui, "Icon");
+    for row in icons::CHOICES.chunks(6) {
+        ui.horizontal(|ui| {
+            for (key, name, sign) in row {
+                let (rect, r) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+                let on = glyph == *sign;
+                r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *name));
+                let fill = if on { color } else { surface(ui, &r, Color32::TRANSPARENT) };
+                ui.painter().rect_filled(rect, rd(8.0), fill);
+                icon(ui.painter(), rect.center(), sign, 20.0, if on { ink_on(fill) } else { pal().text });
+                ring(ui, &r, 8.0);
+                if r.on_hover_text(*name).clicked() {
+                    m.icon = Some(key.to_string());
+                }
+            }
+        });
+    }
+    if own && *m != Mark::default() && menu_row(ui, icons::UNDO, "Use the usual ones again", false).clicked() {
+        *m = Mark::default();
     }
 }

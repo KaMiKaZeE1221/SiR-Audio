@@ -175,5 +175,6 @@ fn set_default(id: &str, roles: &[i32]) -> windows::core::Result<()> {
             set(config.as_raw(), PCWSTR(id.as_ptr()), *role).ok()?;
         }
     }
+    super::devices::changed();
     Ok(())
 }

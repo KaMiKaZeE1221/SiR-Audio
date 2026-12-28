@@ -28,6 +28,8 @@ pub struct Shared {
     version: AtomicU32,
     /// Peak levels: channels in their order, then master, stream, mic.
     meters: [AtomicU32; MAX_CHANNELS + 3],
+    /// The same again for the dashboard, as reading a peak clears it.
+    remote_meters: [AtomicU32; MAX_CHANNELS + 3],
     /// Which channel (or `MIC`) the spectrum display is looking at.
     pub tap_source: AtomicU32,
     tap: Mutex<Vec<f32>>,
@@ -51,6 +53,7 @@ impl Shared {
             }),
             version: AtomicU32::new(1),
             meters: std::array::from_fn(|_| AtomicU32::new(0)),
+            remote_meters: std::array::from_fn(|_| AtomicU32::new(0)),
             tap_source: AtomicU32::new(GAME),
             tap: Mutex::new(vec![0.0; TAP]),
             gate_open: AtomicBool::new(true),
@@ -93,11 +96,21 @@ impl Shared {
         f32::from_bits(self.meters[i].swap(0, Relaxed))
     }
 
+    /// Whether there was any sound since the window last looked.
+    pub fn loud(&self) -> bool {
+        self.meters.iter().any(|m| f32::from_bits(m.load(Relaxed)) > 1e-4)
+    }
+
+    pub fn take_remote_meter(&self, i: usize) -> f32 {
+        f32::from_bits(self.remote_meters[i].swap(0, Relaxed))
+    }
+
     fn meter(&self, i: usize, buf: &[f32], gain: f32) {
-        let Some(m) = self.meters.get(i) else { return };
         let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs())) * gain;
-        if peak > f32::from_bits(m.load(Relaxed)) {
-            m.store(peak.to_bits(), Relaxed);
+        for m in [&self.meters, &self.remote_meters].into_iter().filter_map(|m| m.get(i)) {
+            if peak > f32::from_bits(m.load(Relaxed)) {
+                m.store(peak.to_bits(), Relaxed);
+            }
         }
     }
 

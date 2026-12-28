@@ -10,6 +10,11 @@ fn main() -> eframe::Result {
         std::process::exit(sir_audio::win::system::restore());
     }
     #[cfg(windows)]
+    if args.iter().any(|a| a == "--remove-firewall-rule") {
+        sir_audio::win::network::remove_rule();
+        return Ok(());
+    }
+    #[cfg(windows)]
     if let [first, path] = &args[..] {
         if first == "--install-driver" {
             std::process::exit(sir_audio::win::usbip::install(std::path::Path::new(path)));
@@ -33,17 +38,42 @@ fn main() -> eframe::Result {
         state.edit(|c| c.running = true);
         demo::start(state.clone());
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("SiR Audio")
-            .with_inner_size([1240.0, 800.0])
-            .with_min_inner_size([980.0, 660.0])
-            .with_icon(sir_audio::ui::app_mark()),
-        ..Default::default()
+    #[cfg(windows)]
+    let network = if demo_mode { sir_audio::remote::loopback } else { sir_audio::win::network::access };
+    #[cfg(not(windows))]
+    let network = sir_audio::remote::loopback;
+    sir_audio::remote::start(state.clone(), network);
+    let result = loop {
+        let mut result = open(state.clone(), demo_mode, true);
+        if let Err(e) = &result {
+            sir_audio::note!("Couldn't draw with Direct3D ({e}); trying OpenGL");
+            result = open(state.clone(), demo_mode, false);
+        }
+        #[cfg(windows)]
+        if sir_audio::win::system::wait_in_tray() {
+            continue;
+        }
+        break result;
     };
-    let result = eframe::run_native(
+    #[cfg(windows)]
+    if let Some(r) = runtime {
+        r.stop();
+    }
+    result
+}
+
+/// Opens the window and stays here until it closes.
+fn open(state: std::sync::Arc<State>, demo_mode: bool, direct3d: bool) -> eframe::Result {
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("SiR Audio")
+        .with_inner_size([1240.0, 800.0])
+        .with_min_inner_size([980.0, 660.0])
+        .with_icon(sir_audio::ui::app_mark());
+    #[cfg(windows)]
+    let viewport = sir_audio::win::system::take_seat(viewport);
+    eframe::run_native(
         "SiR Audio",
-        options,
+        sir_audio::ui::window(viewport, direct3d),
         Box::new(move |cc| {
             #[cfg(windows)]
             if !demo_mode {
@@ -51,10 +81,5 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(App::new(&cc.egui_ctx, state)))
         }),
-    );
-    #[cfg(windows)]
-    if let Some(r) = runtime {
-        r.stop();
-    }
-    result
+    )
 }

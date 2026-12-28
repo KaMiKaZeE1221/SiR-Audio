@@ -1,8 +1,8 @@
 //! Tray icon, global shortcuts, start-up entry and other desktop odds and ends.
 use crate::config::*;
 use crate::params::*;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -14,6 +14,92 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Set while there is a tray icon, so the window may go.
+static TRAY: AtomicBool = AtomicBool::new(false);
+/// The window was closed, but the mixer goes on in the tray. Without a window
+/// there is nothing to draw, and its graphics memory is free for games.
+static AWAY: AtomicBool = AtomicBool::new(false);
+/// Asks for the window to be opened again.
+static OPEN: AtomicBool = AtomicBool::new(false);
+static VIEW: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+static SEAT: Mutex<Option<Seat>> = Mutex::new(None);
+
+/// Where the window was.
+#[derive(Clone, Copy)]
+struct Seat {
+    at: Option<eframe::egui::Pos2>,
+    size: Option<eframe::egui::Vec2>,
+    maximized: bool,
+}
+
+fn repaint() {
+    if let Some(ctx) = &*VIEW.lock().unwrap() {
+        ctx.request_repaint();
+    }
+}
+
+/// Called when the window is about to close for good.
+pub fn stay_in_tray(now: eframe::egui::ViewportInfo) {
+    if TRAY.load(Relaxed) {
+        let maximized = now.maximized == Some(true);
+        // Of a maximized window only the screen is worth remembering.
+        *SEAT.lock().unwrap() = Some(Seat { at: now.outer_rect.map(|r| r.min), size: now.inner_rect.map(|r| r.size()).filter(|_| !maximized), maximized });
+        AWAY.store(true, Relaxed);
+    }
+}
+
+/// Puts a window back where the last one was, if there is still a screen.
+pub fn take_seat(mut v: eframe::egui::ViewportBuilder) -> eframe::egui::ViewportBuilder {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    let Some(s) = *SEAT.lock().unwrap() else { return v };
+    if let Some(at) = s.at {
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
+        let title = POINT { x: ((at.x + 60.0) * scale) as i32, y: ((at.y + 15.0) * scale) as i32 };
+        if unsafe { !MonitorFromPoint(title, MONITOR_DEFAULTTONULL).is_invalid() } {
+            v = v.with_position(at);
+        }
+    }
+    if let Some(size) = s.size {
+        v = v.with_inner_size(size);
+    }
+    v.with_maximized(s.maximized)
+}
+
+/// After the window closed: false if the app is done, true once the window is
+/// wanted again.
+pub fn wait_in_tray() -> bool {
+    WINDOW.store(0, Relaxed);
+    *VIEW.lock().unwrap() = None;
+    if !AWAY.load(Relaxed) {
+        return false;
+    }
+    note!("In the tray");
+    while !OPEN.swap(false, Relaxed) {
+        // Other programs send messages to every window, and wait for the answer.
+        unsafe {
+            MsgWaitForMultipleObjects(None, false, 100, QS_ALLINPUT);
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    AWAY.store(false, Relaxed);
+    true
+}
+
+/// Brings the window forward, or opens it again.
+fn show() {
+    match window() {
+        Some(h) if !AWAY.load(Relaxed) => {
+            show_window(h);
+            repaint();
+        }
+        _ => OPEN.store(true, Relaxed),
+    }
+}
 
 fn window() -> Option<HWND> {
     let h = WINDOW.load(Relaxed);
@@ -30,15 +116,6 @@ fn show_window(h: HWND) {
     }
 }
 
-/// False if there is no tray icon to come back from.
-pub fn hide_window() -> bool {
-    let Some(h) = window() else { return false };
-    unsafe {
-        let _ = ShowWindow(h, SW_HIDE);
-    }
-    true
-}
-
 /// True if no other copy is running. The claim lasts until this process ends.
 fn claim() -> bool {
     unsafe {
@@ -52,10 +129,17 @@ fn claim() -> bool {
 }
 
 const QUIT: windows::core::PCWSTR = w!("Local\\SiRAudioQuit");
+const SHOW: windows::core::PCWSTR = w!("Local\\SiRAudioShow");
 
 /// Lets `--restore` end this copy the same way the tray's Quit does. Closing the
 /// window isn't enough, because that may only hide it.
 pub fn listen_for_quit(state: Arc<State>) {
+    std::thread::spawn(|| unsafe {
+        let Ok(event) = CreateEventW(None, false, false, SHOW) else { return };
+        while WaitForSingleObject(event, INFINITE).0 == 0 {
+            show();
+        }
+    });
     std::thread::spawn(move || unsafe {
         let Ok(event) = CreateEventW(None, false, false, QUIT) else { return };
         if WaitForSingleObject(event, INFINITE).0 == 0 {
@@ -97,6 +181,11 @@ pub fn claim_single_instance() -> bool {
     unsafe {
         if let Ok(h) = FindWindowW(None, w!("SiR Audio")) {
             show_window(h);
+        } else if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, SHOW) {
+            // The other copy may put its window in front.
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
         }
     }
     false
@@ -106,19 +195,22 @@ pub fn attach_window(cc: &eframe::CreationContext<'_>, state: Arc<State>) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = cc.window_handle() else { return };
     if let RawWindowHandle::Win32(h) = handle.as_raw() {
-        let (ctx, window) = (cc.egui_ctx.clone(), h.hwnd.get());
-        std::thread::spawn(move || desktop(state, ctx, window));
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        *VIEW.lock().unwrap() = Some(cc.egui_ctx.clone());
+        WINDOW.store(h.hwnd.get(), Relaxed);
+        // Asked for while it was opening: that has just been done.
+        OPEN.store(false, Relaxed);
+        ONCE.call_once(|| drop(std::thread::spawn(move || desktop(state))));
     }
 }
 
 /// Tray icon, shortcuts and the volume display. They get a thread of their own
 /// because they have to keep working while the window is hidden.
-fn desktop(state: Arc<State>, ctx: eframe::egui::Context, window: isize) {
-    let mut tray = add_tray(ctx.clone(), state.clone());
-    if tray.is_some() {
-        // Only now can the window be hidden: there is a way to get it back.
-        WINDOW.store(window, Relaxed);
-    }
+fn desktop(state: Arc<State>) {
+    let mut tray = add_tray(state.clone());
+    // Only now can the window go: there is a way to get it back.
+    TRAY.store(tray.is_some(), Relaxed);
+    let mut watch = super::pace::Watch::default();
     let mut osd = super::osd::Osd::new();
     let mut keys = Shortcuts::default();
     let mut ears = super::keys::Ears::new();
@@ -128,8 +220,11 @@ fn desktop(state: Arc<State>, ctx: eframe::egui::Context, window: isize) {
         keys.update(&state);
         if let Some(e) = &mut ears {
             for action in e.update(&state) {
-                act(action, &state, &ctx, &mut osd);
+                act(action, &state, &mut osd);
             }
+        }
+        if watch.tick(&state, window()) {
+            repaint();
         }
         let muted = state.peek(|c| c.params.mic.out.mute);
         if muted != was_muted {
@@ -150,14 +245,14 @@ fn desktop(state: Arc<State>, ctx: eframe::egui::Context, window: isize) {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 } else if let Some((action, _)) = keys.want.get((msg.wParam.0 as usize).wrapping_sub(1)) {
-                    act(*action, &state, &ctx, &mut osd);
+                    act(*action, &state, &mut osd);
                 }
             }
         }
     }
 }
 
-fn act(action: Action, state: &State, ctx: &eframe::egui::Context, osd: &mut Option<super::osd::Osd>) {
+fn act(action: Action, state: &State, osd: &mut Option<super::osd::Osd>) {
     let reading = state.edit(|c| {
         action.apply(&mut c.params);
         crate::ui::theme::set(&c.looks);
@@ -166,11 +261,10 @@ fn act(action: Action, state: &State, ctx: &eframe::egui::Context, osd: &mut Opt
     if let (Some(o), Some(r)) = (osd, reading) {
         o.show(r);
     }
-    ctx.request_repaint();
 }
 
 /// What the volume display says after a shortcut.
-fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
+pub(crate) fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
     use crate::ui::{icons, theme};
     let Some(target) = action.target() else {
         let mix = p.chatmix;
@@ -218,7 +312,7 @@ fn tray_art(muted: bool) -> Option<tray_icon::Icon> {
     })
 }
 
-fn add_tray(ctx: eframe::egui::Context, state: Arc<State>) -> Option<tray_icon::TrayIcon> {
+fn add_tray(state: Arc<State>) -> Option<tray_icon::TrayIcon> {
     let menu = Menu::new();
     let open = MenuItem::new("Open SiR Audio", true, None);
     let quit = MenuItem::new("Quit", true, None);
@@ -231,18 +325,15 @@ fn add_tray(ctx: eframe::egui::Context, state: Arc<State>) -> Option<tray_icon::
         .with_icon(tray_art(false)?)
         .build()
         .ok()?;
-    let repaint = ctx.clone();
     TrayIconEvent::set_event_handler(Some(move |e| {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-            window().into_iter().for_each(show_window);
-            repaint.request_repaint();
+            show();
         }
     }));
     let (open, quit) = (open.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
         if e.id == open {
-            window().into_iter().for_each(show_window);
-            ctx.request_repaint();
+            show();
         } else if e.id == quit {
             // The window may be hidden and not drawing, so shut down from here.
             let state = state.clone();
@@ -357,6 +448,30 @@ pub fn set_default_output(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_goes_to_the_tray_and_comes_back() {
+        use eframe::egui::{pos2, vec2, Rect, ViewportBuilder, ViewportInfo};
+        let info = ViewportInfo { inner_rect: Some(Rect::from_min_size(pos2(40.0, 40.0), vec2(1100.0, 700.0))), ..Default::default() };
+        // Without a tray icon there is no way back, so closing ends the app.
+        TRAY.store(false, Relaxed);
+        stay_in_tray(info.clone());
+        assert!(!wait_in_tray());
+        TRAY.store(true, Relaxed);
+        for _ in 0..3 {
+            stay_in_tray(info.clone());
+            let asked = std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                show();
+            });
+            assert!(wait_in_tray());
+            asked.join().unwrap();
+            assert_eq!(take_seat(ViewportBuilder::default()).inner_size, Some(vec2(1100.0, 700.0)));
+        }
+        // Quit from the tray's menu, or closing without going there.
+        assert!(!wait_in_tray());
+        TRAY.store(false, Relaxed);
+    }
 
     const RARE: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, key: 0x87 };
 

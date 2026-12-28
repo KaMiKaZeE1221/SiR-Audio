@@ -1,6 +1,6 @@
 [package]
 name = "sir-audio"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Sonar-style audio mixer for Windows with a native Rust GUI"
 default-run = "sir-audio"
@@ -25,6 +25,12 @@ tract-onnx = "=0.21.4"
 tract-pulse = "=0.21.4"
 tract-hir = "=0.21.4"
 ndarray = "0.15"
+# The dashboard for phones and tablets.
+tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+httparse = "1"
+sha2 = "0.10"
+getrandom = "0.4"
+qrcodegen = "1.8"
 nnnoiseless = { version = "0.5", default-features = false }
 realfft = "3.5"
 rtrb = "0.3"
@@ -38,11 +44,18 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "x11"
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.29"
 raw-window-handle = "0.6"
+# Draws with Direct3D, which gives all of its memory back when the window closes.
+# OpenGL above is the way out if that fails.
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"] }
 tray-icon = { version = "0.29", default-features = false }
+# The macro for answering Windows' calls needs it by name.
+windows-core = "0.101"
 windows = { version = "0.101", features = [
   "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com",
   "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry",
   "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Storage_FileSystem",
+  "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_NetworkListManager", "Win32_Networking_WinSock", "Win32_System_Ole",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

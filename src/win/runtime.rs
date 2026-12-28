@@ -844,6 +844,7 @@ fn setup(c: &Config, own: bool) -> (bool, Option<DeviceRef>, Option<DeviceRef>, 
 
 fn control(state: &Arc<State>, stop: &AtomicBool) {
     note!("SiR Audio {} started", env!("CARGO_PKG_VERSION"));
+    devices::remember();
     // Left over from a crash or a power cut.
     unmute_spare(state);
     clean_cards(state);
@@ -863,6 +864,8 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let (mut recording, mut mic_apps) = (Vec::new(), Vec::new());
     let mut slow = Instant::now() - Duration::from_secs(60);
     let mut other_mixer = false;
+    // Lists of all devices and programs take longest and change least.
+    let (mut listed_at, mut searched) = (None::<(u32, Instant)>, None::<Instant>);
     let mut icons: HashMap<String, Option<Arc<AppIcon>>> = HashMap::new();
     let mut keeper: Option<(Keeper, Defaults)> = None;
     let (mut homes, mut titles) = (Homes::default(), Names::default());
@@ -879,7 +882,10 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         if slow.elapsed() > Duration::from_secs(1) {
             slow = Instant::now();
             drop_missing(state);
-            other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
+            if searched.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
+                searched = Some(Instant::now());
+                other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
+            }
             // Installed, updated or removed while the mixer was open.
             if usbip::stamp() != driver_file {
                 (driver, driver_file) = (usbip::state(), usbip::stamp());
@@ -888,6 +894,10 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             // Only asks Windows who is recording; the mic itself stays closed.
             recording = look(&mut listeners, devices::sessions(true).unwrap_or_default());
             mic_apps = mic_users(&recording, &c, |id| ours.key(id));
+        }
+        let changes = devices::changes();
+        if listed_at.is_none_or(|(n, t)| (n != changes && t.elapsed() > Duration::from_millis(400)) || t.elapsed() > Duration::from_secs(4)) {
+            listed_at = Some((changes, Instant::now()));
             if let (Ok(o), Ok(i)) = (list_devices(false), list_devices(true)) {
                 let mine = c.wanted_cards();
                 (outputs, inputs) = (ours.leave_out(o, &mine), ours.leave_out(i, &mine));
@@ -1017,8 +1027,11 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 given_up = want[0].is_some() && d.keeper.given_up();
             }
             titles.check(&ours, &cards);
-            let now = devices::defaults();
-            (field.default, field.calls) = (now[0].clone(), now[1].clone());
+        }
+        let [default, calls, default_input, _] = devices::defaults();
+        field.default = default;
+        if keeper.is_some() {
+            field.calls = calls;
             field.follow = field.default.as_ref().and_then(|d| field.channel(d));
         }
 
@@ -1087,8 +1100,8 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             let mut st = state.status.lock().unwrap();
             st.outputs = outputs.clone();
             st.inputs = inputs.clone();
-            st.default_output = if keeper.is_some() { field.default.clone() } else { devices::default_id(false) };
-            st.default_input = devices::default_id(true);
+            st.default_output = field.default.clone();
+            st.default_input = default_input;
             st.card_ids = ours.known.iter().filter_map(|(id, key)| Some(((*key)?, id.clone()))).collect();
             st.defaults_left = given_up;
             st.apps = apps;

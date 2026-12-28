@@ -375,6 +375,11 @@ impl App {
             if target == Target::Mic {
                 r.on_hover_text("Open mic settings");
             }
+            let pen = Rect::from_min_size(pos2(rect.right() - 34.0, rect.top() + 8.0), Vec2::splat(28.0));
+            let m = ui.interact(pen, key.with("face"), Sense::click());
+            let m = icon_button_at(ui, pen, m, icons::EDIT, "Change icon and colour");
+            let marks = if target == Target::Mic { &mut c.params.mic_mark } else { &mut c.params.master_mark };
+            Popup::menu(&m).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| super::channel::face_menu(ui, marks, glyph, color, true));
             return;
         };
         r.dnd_set_drag_payload(DraggedChannel(id));

@@ -322,6 +322,14 @@ pub const COLORS: [[u8; 3]; 12] = [
     [158, 176, 200],
 ];
 
+/// Icon and colour of the mic and of Master. `None` is what the theme gives them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Mark {
+    pub icon: Option<String>,
+    pub color: Option<[u8; 3]>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
@@ -333,6 +341,8 @@ pub struct Params {
     pub channels: Vec<Channel>,
     pub next_id: ChannelId,
     pub mic: Mic,
+    pub mic_mark: Mark,
+    pub master_mark: Mark,
 }
 
 impl Default for Params {
@@ -350,6 +360,8 @@ impl Default for Params {
             ],
             next_id: 4,
             mic: Mic::default(),
+            mic_mark: Mark::default(),
+            master_mark: Mark::default(),
         }
     }
 }

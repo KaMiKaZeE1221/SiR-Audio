@@ -1,5 +1,8 @@
 use crate::config::DefaultDevices;
-use windows::core::{Interface, Result, HSTRING, PWSTR};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use windows::core::{implement, Interface, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
@@ -18,7 +21,98 @@ unsafe fn take(p: PWSTR) -> String {
 }
 
 fn enumerator() -> Result<IMMDeviceEnumerator> {
+    if let Some(e) = KNOWN.with_borrow(|k| k.as_ref().map(|k| k.list.clone())) {
+        return Ok(e);
+    }
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+/// Goes up whenever Windows says that something about its devices changed.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+/// Just in case a change goes by unannounced.
+const TRUST: Duration = Duration::from_secs(2);
+
+/// Answers that stay the same until Windows announces a change.
+struct Known {
+    list: IMMDeviceEnumerator,
+    changes: u32,
+    since: Instant,
+    defaults: Option<DefaultDevices>,
+    active: Option<Vec<String>>,
+    /// Outputs, then inputs.
+    managers: [Option<Vec<(String, IAudioSessionManager2)>>; 2],
+}
+
+thread_local! {
+    static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
+}
+
+#[implement(IMMNotificationClient)]
+struct Bell;
+
+impl IMMNotificationClient_Impl for Bell_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
+        changed();
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
+        changed();
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
+        changed();
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
+        changed();
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
+        changed();
+        Ok(())
+    }
+}
+
+/// What was known about devices no longer counts.
+pub fn changed() {
+    CHANGES.fetch_add(1, Relaxed);
+}
+
+pub fn changes() -> u32 {
+    CHANGES.load(Relaxed)
+}
+
+/// For a thread that asks the same things over and over: from now on it only
+/// asks again after a change. Others always get a fresh answer.
+pub fn remember() {
+    let start = || -> Result<Known> {
+        let list = enumerator()?;
+        let bell: IMMNotificationClient = Bell.into();
+        unsafe { list.RegisterEndpointNotificationCallback(&bell)? };
+        Ok(Known { list, changes: changes(), since: Instant::now(), defaults: None, active: None, managers: [None, None] })
+    };
+    match start() {
+        Ok(k) => KNOWN.with_borrow_mut(|known| *known = Some(k)),
+        Err(e) => note!("Windows won't announce changes of devices ({e}); asking all the time instead"),
+    }
+}
+
+/// The remembered answer, or a new one.
+fn known<T: Clone>(slot: fn(&mut Known) -> &mut Option<T>, ask: impl FnOnce() -> T) -> T {
+    let old = KNOWN.with_borrow_mut(|k| {
+        let k = k.as_mut()?;
+        let now = changes();
+        if k.changes != now || k.since.elapsed() > TRUST {
+            (k.changes, k.since) = (now, Instant::now());
+            (k.defaults, k.active, k.managers) = (None, None, [None, None]);
+        }
+        slot(k).clone()
+    });
+    old.unwrap_or_else(|| {
+        let new = ask();
+        KNOWN.with_borrow_mut(|k| if let Some(k) = k { *slot(k) = Some(new.clone()) });
+        new
+    })
 }
 
 pub fn default_id(capture: bool) -> Option<String> {
@@ -34,7 +128,7 @@ pub fn active_ids() -> Vec<String> {
             Ok((0..all.GetCount()?).filter_map(|i| Some(take(all.Item(i).ok()?.GetId().ok()?))).collect())
         }
     };
-    [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect()
+    known(|k| &mut k.active, || [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect())
 }
 
 /// For the log: a device's full name.
@@ -45,7 +139,7 @@ pub fn name(id: &str) -> String {
 /// Windows' default devices.
 pub fn defaults() -> DefaultDevices {
     let read = |flow, role| unsafe { Some(take(enumerator().ok()?.GetDefaultAudioEndpoint(flow, role).ok()?.GetId().ok()?)) };
-    [read(eRender, eConsole), read(eRender, eCommunications), read(eCapture, eConsole), read(eCapture, eCommunications)]
+    known(|k| &mut k.defaults, || [read(eRender, eConsole), read(eRender, eCommunications), read(eCapture, eConsole), read(eCapture, eCommunications)])
 }
 
 fn endpoint_volume(id: &str) -> Result<IAudioEndpointVolume> {
@@ -113,7 +207,6 @@ pub struct Session {
     pub pid: u32,
     pub active: bool,
     pub device: String,
-    pub display_name: String,
     volume: ISimpleAudioVolume,
 }
 
@@ -129,17 +222,35 @@ impl Session {
     }
 }
 
+/// What lists the sessions of each active output, or of each mic.
+fn managers(capture: bool) -> Result<Vec<(String, IAudioSessionManager2)>> {
+    unsafe {
+        let devices = enumerator()?.EnumAudioEndpoints(if capture { eCapture } else { eRender }, DEVICE_STATE_ACTIVE)?;
+        let one = |i| -> Result<_> {
+            let dev = devices.Item(i)?;
+            Ok((take(dev.GetId()?), dev.Activate(CLSCTX_ALL, None)?))
+        };
+        Ok((0..devices.GetCount()?).filter_map(|i| one(i).ok()).collect())
+    }
+}
+
 /// Every app audio session on every active output, or on every active mic.
 /// Listing them opens nothing.
 pub fn sessions(capture: bool) -> Result<Vec<Session>> {
     let mut out = Vec::new();
-    unsafe {
-        let devices = enumerator()?.EnumAudioEndpoints(if capture { eCapture } else { eRender }, DEVICE_STATE_ACTIVE)?;
-        for i in 0..devices.GetCount()? {
-            let _ = (|| -> Result<()> {
-                let dev = devices.Item(i)?;
-                let id = take(dev.GetId()?);
-                let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
+    let mut failed = Ok(());
+    let slot: fn(&mut Known) -> &mut Option<Vec<(String, IAudioSessionManager2)>> = if capture { |k| &mut k.managers[1] } else { |k| &mut k.managers[0] };
+    let all = known(slot, || managers(capture).unwrap_or_else(|e| {
+        failed = Err(e);
+        Vec::new()
+    }));
+    if failed.is_err() {
+        changed();
+    }
+    failed?;
+    for (id, mgr) in all {
+        let read = unsafe {
+            (|| -> Result<()> {
                 let list = mgr.GetSessionEnumerator()?;
                 for s in 0..list.GetCount()? {
                     let Ok(ctl) = list.GetSession(s) else { continue };
@@ -149,16 +260,14 @@ pub fn sessions(capture: bool) -> Result<Vec<Session>> {
                     if pid == 0 || state == AudioSessionStateExpired {
                         continue;
                     }
-                    out.push(Session {
-                        pid,
-                        active: state == AudioSessionStateActive,
-                        device: id.clone(),
-                        display_name: ctl.GetDisplayName().map(|p| take(p)).unwrap_or_default(),
-                        volume: ctl.cast()?,
-                    });
+                    out.push(Session { pid, active: state == AudioSessionStateActive, device: id.clone(), volume: ctl.cast()? });
                 }
                 Ok(())
-            })();
+            })()
+        };
+        // Gone or restarted, so asked for anew next time.
+        if read.is_err() {
+            changed();
         }
     }
     Ok(out)

@@ -173,6 +173,11 @@ Section "Uninstall"
     ${Loop}
   ${EndIf}
 
+  ; Windows asks for permission, and only if the dashboard ever got a rule.
+  ${IfNot} ${Silent}
+    ExecWait '"$INSTDIR\${EXENAME}" --remove-firewall-rule'
+  ${EndIf}
+
   Delete "$SMPROGRAMS\${APPNAME}.lnk"
   Delete "$DESKTOP\${APPNAME}.lnk"
   DeleteRegValue HKCU "${RUNKEY}" "${APPNAME}"

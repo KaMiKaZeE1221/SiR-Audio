@@ -11,9 +11,10 @@ impl App {
                     (Tab::Devices, icons::OUTPUT, "Devices"),
                     (Tab::Appearance, icons::LOOKS, "Appearance"),
                     (Tab::Shortcuts, icons::KEYS, "Shortcuts"),
+                    (Tab::Dashboard, icons::PHONE, "Dashboard"),
                     (Tab::General, icons::SETTINGS, "General"),
                 ];
-                segments(ui, &mut now, &tabs, 520.0f32.min(ui.available_width()), pal().accent);
+                segments(ui, &mut now, &tabs, 640.0f32.min(ui.available_width()), pal().accent);
             });
         });
         if now != tab {
@@ -26,6 +27,7 @@ impl App {
                 Tab::Devices => self.devices(ui, c, status),
                 Tab::Shortcuts => self.shortcuts(ui, c, status),
                 Tab::Appearance => self.appearance(ui, c),
+                Tab::Dashboard => self.dashboard(ui, c),
                 Tab::General => self.general(ui, c),
             }
         });
@@ -117,7 +119,10 @@ impl App {
             }
             ui.add_space(4.0);
             let channels = c.params.channels.iter().map(|ch| (CardKey::Channel(ch.id), icons::channel(&ch.icon), rgb(ch.color), ch.name.clone()));
-            let rows: Vec<_> = channels.chain([(CardKey::Mic, icons::MIC, look(Target::Mic, &c.params).1, "Mic".into()), (CardKey::Stream, icons::STREAM, pal().accent, "Stream mix".into())]).collect();
+            let rows: Vec<_> = channels.chain([{
+                let (glyph, color) = look(Target::Mic, &c.params);
+                (CardKey::Mic, glyph, color, "Mic".into())
+            }, (CardKey::Stream, icons::STREAM, pal().accent, "Stream mix".into())]).collect();
             ui.spacing_mut().item_spacing.y = 2.0;
             for (key, glyph, color, name) in rows {
                 ui.horizontal(|ui| {
@@ -279,7 +284,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(format!("SiR Audio {}", env!("CARGO_PKG_VERSION"))).font(strong(15.5)));
-                    caption(ui, "Icons by Phosphor (MIT). Barlow typeface (SIL Open Font License). Noise cancellation by DeepFilterNet (MIT) and RNNoise (BSD). Sound devices by usbip-audio (MIT) and usbip-win2 (BSD).");
+                    caption(ui, "Icons by Phosphor (MIT). Barlow typeface (SIL Open Font License). Noise cancellation by DeepFilterNet (MIT) and RNNoise (BSD). Sound devices by usbip-audio (MIT) and usbip-win2 (BSD). QR codes by Project Nayuki (MIT).");
                 });
             });
         });

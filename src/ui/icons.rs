@@ -51,11 +51,15 @@ pub const APP: &str = p::APP_WINDOW;
 pub const DROP: &str = p::TRAY;
 pub const LEFT_OUT: &str = p::PROHIBIT;
 pub const SAVE: &str = p::FLOPPY_DISK;
+pub const PHONE: &str = p::DEVICE_MOBILE;
+pub const DEVICES: &str = p::DEVICES;
+pub const MOVE: &str = p::ARROWS_OUT_CARDINAL;
+pub const RESIZE: &str = p::ARROW_DOWN_RIGHT;
 pub const PASTE: &str = p::CLIPBOARD_TEXT;
 
 /// Offered for channels: the name saved in the settings, what it shows, and
 /// the icon itself.
-pub const CHOICES: [(&str, &str, &str); 30] = [
+pub const CHOICES: [(&str, &str, &str); 36] = [
     ("game", "Game controller", p::GAME_CONTROLLER),
     ("chat", "Speech bubbles", p::CHATS_CIRCLE),
     ("music", "Music notes", p::MUSIC_NOTES),
@@ -86,6 +90,12 @@ pub const CHOICES: [(&str, &str, &str); 30] = [
     ("star", "Star", p::STAR),
     ("heart", "Heart", p::HEART),
     ("wind", "Wind", p::WIND),
+    ("mic", "Microphone", p::MICROPHONE),
+    ("stage", "Stage microphone", p::MICROPHONE_STAGE),
+    ("headphones", "Headphones", p::HEADPHONES),
+    ("home", "House", p::HOUSE),
+    ("moon", "Moon", p::MOON),
+    ("cat", "Cat", p::CAT),
 ];
 
 pub fn channel(key: &str) -> &'static str {
@@ -96,6 +106,10 @@ pub fn channel(key: &str) -> &'static str {
 pub fn all() -> impl Iterator<Item = &'static str> {
     [
         MIXER,
+        PHONE,
+        DEVICES,
+        MOVE,
+        RESIZE,
         MIC,
         MIC_MUTED,
         SETTINGS,

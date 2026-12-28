@@ -1,4 +1,5 @@
 mod channel;
+mod dashboard;
 mod eq_view;
 pub mod icons;
 mod keys;
@@ -16,8 +17,8 @@ use crate::params::*;
 use eframe::egui::*;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use theme::*;
 use widgets::*;
 
@@ -34,6 +35,7 @@ pub enum Tab {
     Devices,
     Appearance,
     Shortcuts,
+    Dashboard,
     General,
 }
 
@@ -58,6 +60,9 @@ pub struct App {
     pub page: Page,
     eq: eq_view::EqView,
     meters: Vec<Meter>,
+    drawn: Instant,
+    /// The last time there was any sound.
+    heard: Instant,
     icons: HashMap<String, TextureHandle>,
     mark: TextureHandle,
     preset_name: String,
@@ -69,7 +74,14 @@ pub struct App {
     conflict: Option<(Action, Hotkey, Action)>,
     /// Put the cursor in the name field on the next frame.
     naming: bool,
+    /// The paired device whose name is being typed.
+    renaming: Option<(String, String)>,
 }
+
+/// The page that was open when the window was closed to the tray.
+static LAST: Mutex<Page> = Mutex::new(Page::Mixer);
+/// No channel has this id.
+const NO_TAP: ChannelId = MIC - 1;
 
 pub fn target_of(id: ChannelId) -> Target {
     if id == MIC { Target::Mic } else { Target::Channel(id) }
@@ -84,9 +96,11 @@ impl App {
         let mark = ctx.load_texture("mark", ColorImage::from_rgba_unmultiplied(size, &art.rgba), SMOOTH);
         Self {
             state,
-            page: Page::Mixer,
+            page: *LAST.lock().unwrap(),
             eq: Default::default(),
             meters: vec![Meter::default(); MAX_CHANNELS + 3],
+            drawn: Instant::now(),
+            heard: Instant::now(),
             icons: HashMap::new(),
             mark,
             preset_name: String::new(),
@@ -95,6 +109,7 @@ impl App {
             capturing: None,
             conflict: None,
             naming: false,
+            renaming: None,
         }
     }
 
@@ -232,7 +247,10 @@ impl App {
         ui.add_space(8.0);
         hairline(ui);
         ui.add_space(8.0);
-        self.rail_item(ui, Page::Channel(MIC), icons::MIC, "Mic", pal().mic, c.params.mic.out.mute);
+        {
+            let (glyph, color) = look(Target::Mic, &c.params);
+            self.rail_item(ui, Page::Channel(MIC), glyph, "Mic", color, c.params.mic.out.mute)
+        };
         self.rail_item(ui, Page::Settings(Tab::Devices), icons::SETTINGS, "Settings", pal().accent, false);
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(16.0);
@@ -324,7 +342,19 @@ impl eframe::App for App {
         self.draw(ui);
     }
 
+    /// Also called while the window can't be seen.
+    fn logic(&mut self, _ctx: &Context, _: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if _ctx.input(|i| i.viewport().close_requested()) && self.state.peek(|c| c.close_to_tray) {
+            crate::win::system::stay_in_tray(_ctx.input(|i| i.viewport().clone()));
+        }
+    }
+
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        // The mixer goes on in the tray, and with it the shortcuts.
+        self.state.choosing_keys.store(false, Relaxed);
+        self.state.shared.tap_source.store(NO_TAP, Relaxed);
+        *LAST.lock().unwrap() = self.page;
         self.state.save(true);
     }
 }
@@ -334,20 +364,28 @@ impl App {
         let before = self.state.get();
         let mut c = before.clone();
         theme::wear(ui.ctx(), &c.looks);
-        #[cfg(windows)]
-        if c.close_to_tray && ui.input(|i| i.viewport().close_requested()) && crate::win::system::hide_window() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
-        }
         let status = self.state.status.lock().unwrap().clone();
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        // Time really gone by, as there may have been a pause between frames.
+        let dt = self.drawn.elapsed().as_secs_f32().min(1.0);
+        self.drawn = Instant::now();
+        let mut loud = false;
         for (i, m) in self.meters.iter_mut().enumerate() {
-            m.feed(self.state.shared.take_meter(i), dt);
+            let peak = self.state.shared.take_meter(i);
+            loud |= peak > 1e-4;
+            // What was loudest while nobody was looking is old news.
+            m.feed(if dt < 1.0 { peak } else { 0.0 }, dt);
         }
+        if loud {
+            self.heard = self.drawn;
+        }
+        // Until the last bar and the spectrum have settled.
+        let moving = self.heard.elapsed() < Duration::from_secs(5);
+        // Nobody needs the spectrum anywhere else.
+        self.state.shared.tap_source.store(if let Page::Channel(id) = self.page { id } else { NO_TAP }, Relaxed);
         if let Page::Channel(id) = self.page {
             if id != MIC && c.params.channel(id).is_none() {
                 self.page = Page::Mixer;
             }
-            self.state.shared.tap_source.store(id, Relaxed);
         }
         if !c.guessed && !status.outputs.is_empty() {
             c.guessed = true;
@@ -373,8 +411,35 @@ impl App {
             // parts it owns are kept from there.
             self.state.edit(|live| live.merge(c, &before));
         }
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        #[cfg(windows)]
+        let next = crate::win::pace::next(moving);
+        #[cfg(not(windows))]
+        let next = Some(Duration::from_millis(if moving { 33 } else { 500 }));
+        if let Some(wait) = next {
+            ui.ctx().request_repaint_after(wait);
+        }
     }
+}
+
+/// How the window is drawn: with Direct3D, or else OpenGL.
+pub fn window(viewport: ViewportBuilder, direct3d: bool) -> eframe::NativeOptions {
+    let mut options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
+    #[cfg(windows)]
+    if direct3d {
+        use eframe::egui_wgpu::WgpuSetup;
+        options.renderer = eframe::Renderer::Wgpu;
+        // On a laptop, the graphics chip that games don't use.
+        if let WgpuSetup::CreateNew(new) = &mut options.wgpu_options.wgpu_setup {
+            new.power_preference = wgpu::PowerPreference::LowPower;
+            new.instance_descriptor.backends = wgpu::Backends::DX12;
+            let usual = new.device_descriptor.clone();
+            // The other setting reserves a few hundred MB in advance, for games.
+            new.device_descriptor = Arc::new(move |a| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..usual(a) });
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (direct3d, &mut options);
+    options
 }
 
 /// The app's mark, for the window and wherever Windows can't use the exe's own.
@@ -486,7 +551,7 @@ mod tests {
                 let mut w = Window::new(channels, size);
                 for stream in [false, true] {
                     w.state.edit(|c| c.params.streamer_mode = stream);
-                    let tabs = [Tab::Devices, Tab::Appearance, Tab::Shortcuts, Tab::General].map(Page::Settings);
+                    let tabs = [Tab::Devices, Tab::Appearance, Tab::Shortcuts, Tab::Dashboard, Tab::General].map(Page::Settings);
                     for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME)].into_iter().chain(tabs) {
                         w.app.page = page;
                         (0..3).for_each(|_| w.frame(vec![]));
@@ -511,6 +576,37 @@ mod tests {
                 assert_eq!(w.state.get().looks, looks);
             }
         }
+    }
+
+    #[test]
+    fn mic_and_master_wear_what_was_chosen_everywhere() {
+        let mut p = Params::default();
+        // Settings from before there was a choice.
+        let mut old = serde_json::to_value(&p).unwrap();
+        old.as_object_mut().unwrap().retain(|k, _| !k.ends_with("_mark"));
+        assert!(serde_json::from_value::<Params>(old).unwrap() == p);
+        assert_eq!(look(Target::Mic, &p), (icons::MIC, pal().mic));
+        assert_eq!(look(Target::Master, &p), (icons::OUTPUT, pal().master));
+        p.mic_mark = Mark { icon: Some("cat".into()), color: Some(COLORS[1]) };
+        p.master_mark.color = Some(COLORS[2]);
+        let p: Params = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(look(Target::Mic, &p), (icons::channel("cat"), rgb(COLORS[1])));
+        assert_eq!(look(Target::Master, &p), (icons::OUTPUT, rgb(COLORS[2])));
+    }
+
+    #[test]
+    fn the_mic_picker_changes_the_mic() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        w.app.page = Page::Channel(MIC);
+        (0..3).for_each(|_| w.frame(vec![]));
+        w.click(pos2(251.0, 44.0));
+        (0..3).for_each(|_| w.frame(vec![]));
+        w.click(pos2(294.0, 118.0));
+        assert_eq!(w.state.peek(|c| c.params.mic_mark.color), Some(COLORS[1]));
+        // Muted keeps its own sign and colour, whatever was chosen.
+        w.state.edit(|c| c.params.mic.out.mute = true);
+        #[cfg(windows)]
+        assert_eq!(w.state.edit(|c| crate::win::system::reading(Action::Mute(Target::Mic), &mut c.params)).icon, icons::MIC_MUTED);
     }
 
     #[test]

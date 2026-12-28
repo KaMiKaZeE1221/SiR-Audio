@@ -394,10 +394,14 @@ pub fn shades() -> crate::win::osd::Shades {
 /// The icon and colour something has everywhere in the app.
 pub fn look(t: Target, p: &Params) -> (&'static str, Color32) {
     match t {
-        Target::Master => (icons::OUTPUT, pal().master),
-        Target::Mic => (icons::MIC, pal().mic),
+        Target::Master => marked(&p.master_mark, icons::OUTPUT, pal().master),
+        Target::Mic => marked(&p.mic_mark, icons::MIC, pal().mic),
         Target::Channel(id) => p.channel(id).map_or((icons::SOUND, pal().dim), |c| (icons::channel(&c.icon), rgb(c.color))),
     }
+}
+
+fn marked(m: &crate::params::Mark, glyph: &'static str, color: Color32) -> (&'static str, Color32) {
+    (m.icon.as_deref().map_or(glyph, icons::channel), m.color.map_or(color, rgb))
 }
 
 pub fn fonts(ctx: &Context) {

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -256,6 +256,7 @@ pub struct Config {
     /// Shortcuts that a new version had to take off their keys.
     pub lost_keys: Vec<Action>,
     pub looks: Looks,
+    pub dashboard: crate::remote::Settings,
     /// Apps sent to one of our devices or the spare output, by exe path, with what they used before.
     /// Windows only lets an app be put back while it runs, so closed ones wait
     /// here until they are next opened.
@@ -281,6 +282,7 @@ impl Default for Config {
             logging: Level::default(),
             lost_keys: Vec::new(),
             looks: Looks::default(),
+            dashboard: Default::default(),
             moved: BTreeMap::new(),
         }
     }
@@ -564,8 +566,11 @@ pub struct State {
     /// Set while the window waits for new shortcut keys, so that pressing an
     /// existing shortcut doesn't trigger it.
     pub choosing_keys: AtomicBool,
+    /// Counts changes, so that others can tell that there was one.
+    pub edits: AtomicU32,
     /// Asks for the Windows defaults to be taken again.
     pub retake: AtomicBool,
+    pub remote: crate::remote::Remote,
     path: Option<PathBuf>,
     /// Held while writing the file.
     writing: Mutex<()>,
@@ -578,7 +583,9 @@ impl State {
             inner: Mutex::new(Inner { config, dirty: None }),
             status: Mutex::default(),
             choosing_keys: AtomicBool::new(false),
+            edits: AtomicU32::new(0),
             retake: AtomicBool::new(false),
+            remote: crate::remote::Remote::new(path.as_ref().map(|p| p.with_file_name("dashboard.json"))),
             path,
             writing: Mutex::new(()),
         })
@@ -635,6 +642,7 @@ impl State {
             self.shared.set_params(&g.config.params);
         }
         g.dirty.get_or_insert_with(Instant::now);
+        self.edits.fetch_add(1, Relaxed);
         r
     }
 

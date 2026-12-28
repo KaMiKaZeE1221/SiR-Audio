@@ -68,6 +68,35 @@ fn shots() -> Vec<Shot> {
         }),
         ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
     });
+    use sir_audio::remote::{Access, Report};
+    let mut dash = |name: &str, size, report: Report, offer: bool| {
+        all.push(Shot {
+            set: Box::new(move |s| {
+                s.edit(|c| c.dashboard.on = report != Report::Off);
+                s.remote.pretend(report.clone());
+                if offer {
+                    s.remote.offer();
+                }
+            }),
+            ..shot(name, Settings(Tab::Dashboard), size, 1.0, 4, false)
+        })
+    };
+    let open = || Report::Open(vec!["192.168.1.20:47800".parse().unwrap()]);
+    dash("dashboard-off", DEFAULT, Report::Off, false);
+    dash("dashboard-open", DEFAULT, open(), false);
+    dash("dashboard-pairing", DEFAULT, open(), true);
+    dash("dashboard-pairing-small", SMALL, open(), true);
+    dash("dashboard-public", DEFAULT, Report::Waiting(Access::Public), false);
+    dash("dashboard-firewall", DEFAULT, Report::Waiting(Access::Firewall), false);
+    let marks = |s: &State| {
+        s.edit(|c| {
+            c.params.mic_mark = Mark { icon: Some("stage".into()), color: Some(COLORS[1]) };
+            c.params.master_mark = Mark { icon: Some("speaker".into()), color: Some(COLORS[2]) };
+            c.params.mic.out.mute = true;
+        })
+    };
+    all.push(Shot { set: Box::new(marks), ..shot("own-mic-and-master", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(marks), clicks: &[(251.0, 44.0)], ..shot("open-mic-icon-and-colour", Channel(MIC), DEFAULT, 1.0, 4, false) });
     all.push(shot("settings-devices-tall", Settings(Tab::Devices), (1240.0, 1300.0), 1.0, 6, false));
     all.push(Shot { set: Box::new(|s| s.status.lock().unwrap().driver = DriverState::Missing), ..shot("settings-devices-no-driver", Settings(Tab::Devices), (1240.0, 1000.0), 1.0, 4, false) });
     all.push(shot("settings-appearance", Settings(Tab::Appearance), (1240.0, 1250.0), 1.0, 4, false));
@@ -183,16 +212,14 @@ fn main() {
     left.reverse();
     let state = State::new(sir_audio::demo::config(4, false), None);
     sir_audio::demo::start(state.clone());
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("SiR Audio pictures")
-            .with_position([-20_000.0, -20_000.0])
-            .with_active(false)
-            .with_taskbar(false)
-            .with_decorations(false)
-            .with_inner_size(DEFAULT),
-        ..Default::default()
-    };
+    let viewport = ViewportBuilder::default()
+        .with_title("SiR Audio pictures")
+        .with_position([-20_000.0, -20_000.0])
+        .with_active(false)
+        .with_taskbar(false)
+        .with_decorations(false)
+        .with_inner_size(DEFAULT);
+    let options = sir_audio::ui::window(viewport, std::env::var("GL").is_err());
     eframe::run_native("shots", options, Box::new(move |cc| {
         let app = App::new(&cc.egui_ctx, state.clone());
         Ok(Box::new(Camera { app, state, left, frame: 0, folder, busy: Default::default() }))
