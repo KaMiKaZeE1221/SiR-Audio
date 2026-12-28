@@ -1,4 +1,5 @@
 //! `--demo`: the real engine fed with made-up sound, touching no devices.
+use crate::cards::CardState;
 use crate::config::*;
 use crate::engine::Engine;
 use crate::params::*;
@@ -88,6 +89,9 @@ pub fn fill_status(state: &State) {
     .map(app)
     .to_vec();
     s.live = config.running;
+    let cards = if config.running && s.driver == DriverState::Ready { config.wanted_cards() } else { Vec::new() };
+    s.card_ids = cards.iter().map(|w| (w.0, w.1.clone())).collect();
+    s.cards = cards.into_iter().map(|w| (w.0, CardState::On)).collect();
     #[cfg(windows)]
     if s.icons.is_empty() {
         s.icons = Arc::new(icons());
@@ -152,6 +156,13 @@ impl Synth {
         self.n += frames as u64;
         engine.process();
     }
+}
+
+/// As if everything were installed.
+pub fn state() -> Arc<State> {
+    let state = State::new(config(4, false), None);
+    state.status.lock().unwrap().driver = DriverState::Ready;
+    state
 }
 
 pub fn start(state: Arc<State>) {

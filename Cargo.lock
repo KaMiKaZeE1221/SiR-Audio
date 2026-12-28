@@ -1997,7 +1997,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "sir-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -2009,6 +2009,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tray-icon",
+ "usbip-audio",
  "wasapi",
  "windows",
  "winresource",
@@ -2301,6 +2302,14 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
+name = "usbip-audio"
+version = "0.1.0"
+source = "git+https://github.com/network-audio/usbip-audio?rev=226e91c26e3c8455a0f94515a44fe781af2de152#226e91c26e3c8455a0f94515a44fe781af2de152"
+dependencies = [
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "uuid"

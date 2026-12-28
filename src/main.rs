@@ -10,10 +10,16 @@ fn main() -> eframe::Result {
         std::process::exit(sir_audio::win::system::restore());
     }
     #[cfg(windows)]
+    if let [first, path] = &args[..] {
+        if first == "--install-driver" {
+            std::process::exit(sir_audio::win::usbip::install(std::path::Path::new(path)));
+        }
+    }
+    #[cfg(windows)]
     if !demo_mode && !sir_audio::win::system::claim_single_instance() {
         return Ok(());
     }
-    let state = if demo_mode { State::new(demo::config(4, false), None) } else { State::load() };
+    let state = if demo_mode { demo::state() } else { State::load() };
     #[cfg(windows)]
     let runtime = (!demo_mode).then(|| sir_audio::win::runtime::Runtime::start(state.clone()));
     #[cfg(windows)]

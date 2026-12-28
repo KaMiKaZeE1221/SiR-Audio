@@ -7,3 +7,4 @@ pub mod process;
 pub mod runtime;
 pub mod stream;
 pub mod system;
+pub mod usbip;

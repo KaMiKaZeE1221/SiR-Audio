@@ -8,6 +8,11 @@ if (-not $makensis) {
 }
 if (-not $makensis) { throw 'makensis.exe was not found. Install NSIS 3 from https://nsis.sourceforge.io' }
 
+# The driver installer goes in unmodified, and only this exact file.
+$driver = "$root\driver\USBip-0.9.8.1-x64.exe"
+$sum = '38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A'
+if ((Get-FileHash $driver -Algorithm SHA256).Hash -ne $sum) { throw "$driver is not the reviewed driver installer" }
+
 $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 Push-Location $root
 try { cargo build --release --bin sir-audio } finally { Pop-Location }
@@ -15,6 +20,6 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 
 New-Item -ItemType Directory -Force "$root\dist" | Out-Null
 $out = "$root\dist\SiR-Audio-Setup-$version.exe"
-& $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSRCDIR=$root\target\release" "/DROOTDIR=$root" "/DOUTFILE=$out" "$PSScriptRoot\sir-audio.nsi"
+& $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSRCDIR=$root\target\release" "/DROOTDIR=$root" "/DDRIVER=$driver" "/DOUTFILE=$out" "$PSScriptRoot\sir-audio.nsi"
 if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
 Get-Item $out | Select-Object FullName, Length

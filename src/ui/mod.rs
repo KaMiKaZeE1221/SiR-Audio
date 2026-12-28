@@ -7,6 +7,7 @@ mod settings;
 pub mod theme;
 mod widgets;
 
+use crate::cards::{CardState, Key as CardKey};
 use crate::config::*;
 use crate::engine::{MASTER_METER, MIC_METER, STREAM_METER};
 use crate::params::*;
@@ -91,6 +92,15 @@ impl App {
             conflict: None,
             naming: false,
         }
+    }
+
+    fn make_default(&mut self, ui: &Ui, id: &str) {
+        #[cfg(windows)]
+        let ok = crate::win::system::set_default_output(id);
+        #[cfg(not(windows))]
+        let ok = !id.is_empty();
+        let (glyph, text) = if ok { (icons::CHECK, "Done. That's the Windows default now.") } else { (icons::WARN, "Windows refused that change.") };
+        self.say(ui, glyph, text);
     }
 
     fn say(&mut self, ui: &Ui, glyph: &'static str, text: impl Into<String>) {
@@ -367,6 +377,44 @@ impl App {
 /// The app's mark, for the window and wherever Windows can't use the exe's own.
 pub fn app_mark() -> IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon-128.png")).expect("the app's own icon is valid")
+}
+
+fn card_wanted(c: &Config, key: CardKey) -> bool {
+    c.cards.on && match key {
+        CardKey::Channel(id) => !c.cards.without.contains(&id),
+        CardKey::Mic => c.cards.mic,
+        CardKey::Stream => c.cards.stream,
+    }
+}
+
+/// Why there are no sound devices at all, if there aren't.
+fn driver_problem(status: &Status) -> Option<String> {
+    let again = "Run the SiR Audio installer again and leave \u{201c}Sound devices\u{201d} ticked.";
+    match &status.driver {
+        DriverState::Ready => None,
+        DriverState::Missing => Some(format!("Not installed. Everything else works without it. {again}")),
+        DriverState::Old(v) => Some(format!("The sound device driver on this PC ({v}) is too old. {again}")),
+    }
+}
+
+/// How one of our sound devices is doing.
+fn card_line(ui: &mut Ui, c: &Config, status: &Status, key: CardKey) {
+    let name = c.wanted_cards().into_iter().find(|w| w.0 == key).map(|w| w.1).unwrap_or_default();
+    let (glyph, color, text) = if !c.cards.on {
+        (icons::INFO, DIM, "Sound devices are turned off in Settings.".into())
+    } else if let Some(p) = driver_problem(status) {
+        (icons::INFO, DIM, p)
+    } else if !c.running {
+        (icons::INFO, DIM, format!("{name} is in Windows while the mixer is on."))
+    } else {
+        match status.cards.get(&key) {
+            Some(CardState::On) => (icons::CHECK, LIVE, format!("In Windows as {name}")),
+            Some(CardState::Failed(why)) => (icons::WARN, theme::WARN, format!("Windows didn't take {name}. The mixer works without it. {why}")),
+            _ => (icons::INFO, DIM, format!("Adding {name} to Windows\u{2026}")),
+        }
+    };
+    ui.label(RichText::new(glyph).font(symbol(15.0)).color(color));
+    ui.add(Label::new(RichText::new(text).size(13.5).color(if color == LIVE { TEXT } else { color })).truncate());
 }
 
 #[cfg(test)]

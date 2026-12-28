@@ -1,10 +1,11 @@
 //! Saved settings, and the live copy every part of the app shares.
+use crate::cards::{CardState, Key, Plugged};
 use crate::engine::Shared;
 use crate::params::*;
 use crate::presets::Preset;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -133,6 +134,43 @@ pub struct Undo {
 /// ids. `None` is the Windows default.
 pub type AppChoice = [Option<String>; 3];
 
+/// The mixer's own sound devices ("SiR Game", "SiR Mic").
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CardSettings {
+    pub on: bool,
+    /// Channels that shouldn't have one.
+    pub without: BTreeSet<ChannelId>,
+    pub mic: bool,
+    pub stream: bool,
+    /// Those in Windows right now, to clean up after a crash.
+    pub plugged: Vec<Plugged>,
+    /// Windows' default devices from before ours were there, for as long as
+    /// they are.
+    pub defaults: Option<DefaultDevices>,
+    /// Ours that the user made the Windows default with a button in here.
+    pub chosen: BTreeSet<String>,
+}
+
+impl Default for CardSettings {
+    fn default() -> Self {
+        Self { on: true, without: BTreeSet::new(), mic: true, stream: true, plugged: Vec::new(), defaults: None, chosen: BTreeSet::new() }
+    }
+}
+
+/// Device ids: output, output for calls, input, input for calls.
+pub type DefaultDevices = [Option<String>; 4];
+
+/// The driver that lets Windows see our sound devices.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DriverState {
+    #[default]
+    Missing,
+    /// Too old, with its version.
+    Old(String),
+    Ready,
+}
+
 /// Format of the settings file. 0.1.0 wrote none.
 const FORMAT: u32 = 2;
 
@@ -154,6 +192,7 @@ pub struct Config {
     pub show_volume: bool,
     pub close_to_tray: bool,
     pub undo: Option<Undo>,
+    pub cards: CardSettings,
     /// Apps sent to the spare output, by exe path, with what they used before.
     /// Windows only lets an app be put back while it runs, so closed ones wait
     /// here until they are next opened.
@@ -174,6 +213,7 @@ impl Default for Config {
             show_volume: true,
             close_to_tray: true,
             undo: None,
+            cards: CardSettings::default(),
             moved: BTreeMap::new(),
         }
     }
@@ -216,7 +256,35 @@ impl Config {
             self.catch_all = self.params.channels.first().map(|c| c.id);
         }
         self.rules.retain(|_, r| *r != Some(id));
+        self.cards.without.remove(&id);
         self.hotkeys.retain(|(a, _)| a.target() != Some(Target::Channel(id)));
+    }
+
+    /// The sound devices Windows should have while the mixer is on.
+    pub fn wanted_cards(&self) -> Vec<(Key, String)> {
+        let s = &self.cards;
+        if !s.on {
+            return Vec::new();
+        }
+        let extra = [(s.mic, Key::Mic, "SiR Mic"), (s.stream, Key::Stream, "SiR Stream")];
+        let channels = self.params.channels.iter().filter(|c| !s.without.contains(&c.id)).map(|c| (Key::Channel(c.id), format!("SiR {}", c.name.trim().chars().take(60).collect::<String>())));
+        channels.chain(extra.into_iter().filter(|e| e.0).map(|e| (e.1, e.2.to_string()))).collect()
+    }
+
+    /// Switches one sound device on or off.
+    pub fn want_card(&mut self, key: Key, on: bool) {
+        match key {
+            Key::Mic => self.cards.mic = on,
+            Key::Stream => self.cards.stream = on,
+            Key::Channel(id) if on => drop(self.cards.without.remove(&id)),
+            Key::Channel(id) => drop(self.cards.without.insert(id)),
+        }
+    }
+
+    /// The channel an app belongs to that plays into one of our own devices by
+    /// its own choice. A channel the user picked here comes first.
+    pub fn stays_on_card(&self, exe: &str, card: ChannelId) -> bool {
+        self.rules.get(&exe.to_lowercase()).is_none_or(|r| *r == Some(card))
     }
 
     pub fn hotkey(&self, action: Action) -> Option<Hotkey> {
@@ -372,6 +440,11 @@ pub struct Status {
     pub icons: Arc<HashMap<String, Option<Arc<AppIcon>>>>,
     /// Shortcuts Windows refused, because another program has them.
     pub refused: Vec<Action>,
+    pub driver: DriverState,
+    pub cards: BTreeMap<Key, CardState>,
+    /// The Windows device ids of those that are there.
+    pub card_ids: BTreeMap<Key, String>,
+    pub default_input: Option<String>,
 }
 
 struct Inner {
@@ -387,6 +460,8 @@ pub struct State {
     /// existing shortcut doesn't trigger it.
     pub choosing_keys: AtomicBool,
     path: Option<PathBuf>,
+    /// Held while writing the file.
+    writing: Mutex<()>,
 }
 
 impl State {
@@ -397,6 +472,7 @@ impl State {
             status: Mutex::default(),
             choosing_keys: AtomicBool::new(false),
             path,
+            writing: Mutex::new(()),
         })
     }
 
@@ -451,6 +527,7 @@ impl State {
 
     /// Writes to disk if something changed at least a second ago (or now, if forced).
     pub fn save(&self, now: bool) {
+        let _turn = self.writing.lock().unwrap();
         let config = {
             let mut g = self.inner.lock().unwrap();
             match g.dirty {
@@ -513,6 +590,34 @@ mod tests {
         assert!(c.device_problem().is_some());
         c.devices.spare = c.devices.output.clone();
         assert!(c.device_problem().is_some());
+    }
+
+    #[test]
+    fn every_channel_gets_a_sound_device_unless_told_otherwise() {
+        let mut c = Config::default();
+        let names = |c: &Config| c.wanted_cards().into_iter().map(|w| w.1).collect::<Vec<_>>();
+        assert_eq!(names(&c), ["SiR Game", "SiR Chat", "SiR Media", "SiR Aux", "SiR Mic", "SiR Stream"]);
+        c.cards.without.insert(MEDIA);
+        c.cards.stream = false;
+        c.params.channel_mut(CHAT).unwrap().name = "Friends ".into();
+        let id = c.params.add_channel().unwrap();
+        c.params.channel_mut(id).unwrap().name = "Radio".into();
+        assert_eq!(names(&c), ["SiR Game", "SiR Friends", "SiR Aux", "SiR Radio", "SiR Mic"]);
+        c.remove_channel(MEDIA);
+        assert!(c.cards.without.is_empty());
+        c.cards.on = false;
+        assert!(c.wanted_cards().is_empty());
+    }
+
+    #[test]
+    fn an_app_stays_on_a_card_it_chose_unless_you_moved_it() {
+        let mut c = Config::default();
+        assert!(c.stays_on_card("Discord.exe", MEDIA));
+        c.rules.insert("discord.exe".into(), Some(CHAT));
+        assert!(!c.stays_on_card("Discord.exe", MEDIA));
+        assert!(c.stays_on_card("Discord.exe", CHAT));
+        c.rules.insert("discord.exe".into(), None);
+        assert!(!c.stays_on_card("Discord.exe", MEDIA));
     }
 
     #[test]

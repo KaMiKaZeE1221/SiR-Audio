@@ -1,7 +1,7 @@
 //! Takes pictures of every page with made-up sound: `shots <folder> [filter]`.
 //! The window stays off the screen and never takes the focus.
 use eframe::egui::*;
-use sir_audio::config::{Action, State, Target};
+use sir_audio::config::{Action, DriverState, State, Target};
 use sir_audio::params::*;
 use sir_audio::ui::{App, Page, Tab};
 use std::sync::{Arc, Mutex};
@@ -65,6 +65,8 @@ fn shots() -> Vec<Shot> {
         set: |s| s.status.lock().unwrap().refused = vec![Action::Mute(Target::Mic)],
         ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
     });
+    all.push(shot("settings-devices-tall", Settings(Tab::Devices), (1240.0, 1300.0), 1.0, 6, false));
+    all.push(Shot { set: |s| s.status.lock().unwrap().driver = DriverState::Missing, ..shot("settings-devices-no-driver", Settings(Tab::Devices), (1240.0, 1000.0), 1.0, 4, false) });
     all
 }
 
@@ -112,7 +114,11 @@ impl eframe::App for Camera {
                 return self.app.draw(ui);
             }
             self.state.edit(|c| *c = sir_audio::demo::config(shot.channels, shot.long));
-            self.state.status.lock().unwrap().refused.clear();
+            {
+                let mut s = self.state.status.lock().unwrap();
+                s.refused.clear();
+                s.driver = DriverState::Ready;
+            }
             (shot.set)(&self.state);
             self.app.page = shot.page;
             ctx.set_pixels_per_point(shot.zoom);

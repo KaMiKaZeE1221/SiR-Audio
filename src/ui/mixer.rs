@@ -325,7 +325,7 @@ impl App {
             Target::Channel(id) => self.app_list(&mut ui, status, Some(id), color),
             Target::Mic => {
                 ui.add_space(2.0);
-                ui.label(RichText::new("Mic goes to").size(12.0).color(DIM));
+                ui.label(RichText::new(if status.cards.get(&CardKey::Mic) == Some(&CardState::On) { "SiR Mic, and also" } else { "Mic goes to" }).size(12.0).color(DIM));
                 let w = ui.available_width();
                 device_pick(&mut ui, w, Pick { glyph: icons::SEND, title: None, none: "Not sent" }, &mut c.devices.mic_out, &status.outputs);
                 ui.add_space(2.0);

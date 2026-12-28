@@ -10,6 +10,7 @@ pub const MUTED: &str = p::SPEAKER_X;
 pub const OUTPUT: &str = p::HEADPHONES;
 pub const SPARE: &str = p::DESKTOP;
 pub const STREAM: &str = p::BROADCAST;
+pub const CARD: &str = p::USB;
 pub const SEND: &str = p::PLUGS;
 pub const EFFECTS: &str = p::SLIDERS_HORIZONTAL;
 pub const EQUALIZER: &str = p::EQUALIZER;

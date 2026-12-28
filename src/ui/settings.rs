@@ -68,18 +68,57 @@ impl App {
             }) as Card,
             pick(icons::SPARE, "Spare output", "Any output you don't listen on, such as a monitor without speakers. Your apps play into it, muted, and the mixer picks the sound up from there.", &mut d.spare, outs, "Choose an output"),
             pick(icons::MIC, "Your mic", "The microphone you speak into.", &mut d.mic, ins, "None"),
-            pick(icons::SEND, "Send mic to", "A virtual cable that Discord and games can use as their microphone.", &mut d.mic_out, outs, "Not sent"),
-            pick(icons::STREAM, "Send stream mix to", "A second virtual cable, or another output, that OBS records. Used when the stream mix is on.", &mut d.stream_out, outs, "Not sent"),
+            pick(icons::SEND, "Send mic to", "Only needed without SiR Mic: a virtual cable that apps use as their microphone.", &mut d.mic_out, outs, "Not sent"),
+            pick(icons::STREAM, "Send stream mix to", "Only needed without SiR Stream: a virtual cable, or another output, that OBS records.", &mut d.stream_out, outs, "Not sent"),
         ];
         grid(ui, "devices", 2, cards);
-        #[cfg(windows)]
+        self.card_list(ui, c, status);
         if let Some(id) = make_default {
-            let ok = crate::win::system::set_default_output(&id);
-            let (glyph, text) = if ok { (icons::CHECK, "Done. Windows now plays there by default.") } else { (icons::WARN, "Windows refused that change.") };
-            self.say(ui, glyph, text);
+            self.make_default(ui, &id);
         }
-        #[cfg(not(windows))]
-        let _ = make_default;
+    }
+
+    /// Our own sound devices, all in one place.
+    fn card_list(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
+        card(ui, |ui| {
+            let shade = if c.cards.on { ACCENT } else { DIM };
+            heading(ui, icons::CARD, "SiR Audio's own sound devices", "They appear in Windows while the mixer is on, so apps can pick a channel themselves and use your treated mic.", shade, |ui| {
+                switch(ui, &mut c.cards.on, ACCENT, "SiR Audio's own sound devices");
+            });
+            if !c.cards.on {
+                return;
+            }
+            if let Some(p) = driver_problem(status) {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icons::INFO).font(symbol(16.0)).color(DIM));
+                    ui.add(Label::new(RichText::new(p).size(13.5).color(DIM)).wrap());
+                });
+                return;
+            }
+            ui.add_space(2.0);
+            let channels = c.params.channels.iter().map(|ch| (CardKey::Channel(ch.id), icons::channel(&ch.icon), rgb(ch.color), ch.name.clone()));
+            let rows: Vec<_> = channels.chain([(CardKey::Mic, icons::MIC, look(Target::Mic, &c.params).1, "Mic".into()), (CardKey::Stream, icons::STREAM, ACCENT, "Stream mix".into())]).collect();
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for (key, glyph, color, name) in rows {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2((ui.available_width() * 0.28).clamp(130.0, 260.0), 34.0), Sense::hover());
+                    icon(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), glyph, 19.0, color);
+                    line(ui.painter(), Rect::from_min_max(rect.min + vec2(32.0, 0.0), rect.max), Align::Min, &name, plain(14.5), TEXT);
+                    let mut on = card_wanted(c, key);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        switch(ui, &mut on, color, &format!("Sound device for {name}"));
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            if on {
+                                card_line(ui, c, status, key);
+                            }
+                        });
+                    });
+                    if on != card_wanted(c, key) {
+                        c.want_card(key, on);
+                    }
+                });
+            }
+        });
     }
 
     fn shortcuts(&mut self, ui: &mut Ui, c: &mut Config, status: &Status) {
@@ -184,7 +223,7 @@ impl App {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(format!("SiR Audio {}", env!("CARGO_PKG_VERSION"))).font(strong(15.5)));
-                    caption(ui, "Icons by Phosphor (MIT). Barlow typeface (SIL Open Font License). Noise cancellation by RNNoise (BSD).");
+                    caption(ui, "Icons by Phosphor (MIT). Barlow typeface (SIL Open Font License). Noise cancellation by RNNoise (BSD). Sound devices by usbip-audio (MIT) and usbip-win2 (BSD).");
                 });
             });
         });

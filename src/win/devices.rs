@@ -1,3 +1,4 @@
+use crate::config::DefaultDevices;
 use windows::core::{Interface, Result, HSTRING, PWSTR};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
@@ -22,6 +23,12 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
 pub fn default_id(capture: bool) -> Option<String> {
     let flow = if capture { eCapture } else { eRender };
     unsafe { Some(take(enumerator().ok()?.GetDefaultAudioEndpoint(flow, eConsole).ok()?.GetId().ok()?)) }
+}
+
+/// Windows' default devices.
+pub fn defaults() -> DefaultDevices {
+    let read = |flow, role| unsafe { Some(take(enumerator().ok()?.GetDefaultAudioEndpoint(flow, role).ok()?.GetId().ok()?)) };
+    [read(eRender, eConsole), read(eRender, eCommunications), read(eCapture, eConsole), read(eCapture, eCommunications)]
 }
 
 fn endpoint_volume(id: &str) -> Result<IAudioEndpointVolume> {
@@ -57,6 +64,34 @@ pub fn is_speakers(id: &str) -> bool {
         }
     };
     read().is_ok_and(|kind| kind == Speakers.0 as u32)
+}
+
+/// Every active output or input, with the Windows id of the device behind it.
+/// Reads properties only; nothing is opened.
+pub fn hardware_ids(capture: bool) -> Vec<(String, String)> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+    /// "{1}." followed by the device id.
+    const DEVICE: PROPERTYKEY =
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc), pid: 2 };
+    let flow = if capture { eCapture } else { eRender };
+    let read = |dev: &IMMDevice| -> Result<(String, String)> {
+        unsafe {
+            let id = take(dev.GetId()?);
+            let mut value = dev.OpenPropertyStore(STGM_READ)?.GetValue(&DEVICE)?;
+            let text = PropVariantToStringAlloc(&value).map(|p| take(p));
+            let _ = PropVariantClear(&mut value);
+            let text = text?;
+            Ok((id, text.split_once('.').map_or(text.clone(), |t| t.1.to_string())))
+        }
+    };
+    let list = || -> Result<Vec<_>> {
+        unsafe {
+            let all = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+            Ok((0..all.GetCount()?).filter_map(|i| read(&all.Item(i).ok()?).ok()).collect())
+        }
+    };
+    list().unwrap_or_default()
 }
 
 pub fn set_endpoint_level(id: &str, level: f32) -> Result<()> {

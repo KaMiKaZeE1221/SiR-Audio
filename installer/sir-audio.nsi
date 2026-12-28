@@ -1,6 +1,7 @@
-; SiR Audio installer (NSIS 3, Unicode). Per user, no admin rights.
+; SiR Audio installer (NSIS 3, Unicode). Per user. Only the sound device driver
+; needs admin rights; its own installer asks for them.
 ; Built by installer/build.ps1, which passes:
-;   /DVERSION=0.1.0 /DSRCDIR=<release dir> /DROOTDIR=<repo root> /DOUTFILE=<setup.exe>
+;   /DVERSION=0.1.0 /DSRCDIR=<release dir> /DROOTDIR=<repo root> /DDRIVER=<USBip installer> /DOUTFILE=<setup.exe>
 
 Unicode true
 ManifestDPIAware true
@@ -36,9 +37,12 @@ VIAddVersionKey "LegalCopyright" "${PUBLISHER}"
 !define MUI_ICON "${ROOTDIR}\assets\icon.ico"
 !define MUI_UNICON "${ROOTDIR}\assets\icon.ico"
 !define MUI_ABORTWARNING
-!define MUI_COMPONENTSPAGE_SMALLDESC
+!define MUI_WELCOMEPAGE_TEXT "This installs ${APPNAME} ${VERSION}. If it is already open, it closes first.$\r$\n$\r$\nIt also adds a free driver (USBip) that lets Windows see ${APPNAME}'s own sound devices. Windows asks for your permission once for that.$\r$\n$\r$\nWhile the driver installs, everything on USB drops out for a few seconds: mouse, keyboard, headset, drives. Finish any recording, call or file copy first.$\r$\n$\r$\nYou can leave the driver out on the next page. Everything else works without it."
+!define MUI_FINISHPAGE_TEXT "$Finish"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXENAME}"
 !define MUI_FINISHPAGE_RUN_TEXT "Open ${APPNAME}"
+
+Var Finish
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
@@ -74,6 +78,7 @@ Function .onInit
     MessageBox MB_ICONSTOP "${APPNAME} requires 64-bit Windows 10 or later." /SD IDOK
     Abort
   ${EndIf}
+  StrCpy $Finish "${APPNAME} is installed."
 FunctionEnd
 
 Section "!${APPNAME} (required)" SecCore
@@ -104,6 +109,31 @@ Section "!${APPNAME} (required)" SecCore
   CreateShortcut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\${EXENAME}"
 SectionEnd
 
+Section "Sound devices" SecDriver
+  ; The app checks the file, runs it if a good driver isn't there yet, and says how it went.
+  SetOutPath "$PLUGINSDIR\driver"
+  File /oname=USBip.exe "${DRIVER}"
+  DetailPrint "Installing the sound device driver. This can take a minute..."
+  SetDetailsPrint none
+  ExecWait '"$INSTDIR\${EXENAME}" --install-driver "$PLUGINSDIR\driver\USBip.exe"' $0
+  SetDetailsPrint lastused
+  SetOutPath "$INSTDIR"
+  Delete "$PLUGINSDIR\driver\USBip.exe"
+  ${If} $0 == 0
+    DetailPrint "The sound device driver is ready."
+    StrCpy $Finish "${APPNAME} is installed, with its sound devices. They appear in Windows while the mixer is on."
+  ${ElseIf} $0 == 3010
+    DetailPrint "The sound device driver is installed."
+    StrCpy $Finish "${APPNAME} is installed, with its sound devices. They appear in Windows while the mixer is on.$\r$\n$\r$\nThe driver asks for a restart of Windows. Do that when it suits you. Nothing restarts by itself."
+  ${ElseIf} $0 == 1223
+    DetailPrint "The sound device driver was left out."
+    StrCpy $Finish "${APPNAME} is installed, without its own sound devices, because Windows didn't get your permission. Everything else works.$\r$\n$\r$\nRun this installer again to add them."
+  ${Else}
+    DetailPrint "The sound device driver couldn't be installed ($0)."
+    StrCpy $Finish "${APPNAME} is installed, but its sound device driver isn't (error $0). Everything else works.$\r$\n$\r$\nRestart Windows and run this installer again to retry."
+  ${EndIf}
+SectionEnd
+
 Section /o "Desktop shortcut" SecDesktop
   CreateShortcut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\${EXENAME}"
 SectionEnd
@@ -114,7 +144,8 @@ Section /o "Start with Windows" SecStartup
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "The mixer and a Start menu shortcut. No drivers or services."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "The mixer and a Start menu shortcut."
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecDriver} "SiR Game, SiR Mic and the others, as devices in Windows. Installs the USBip driver if it isn't there. USB devices drop out for a few seconds."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Add a desktop shortcut."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecStartup} "Open SiR Audio when you sign in. You can change this in its settings."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
@@ -143,5 +174,8 @@ Section "Uninstall"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTKEY}"
   DeleteRegKey HKCU "${APPKEY}"
+  ${If} ${FileExists} "$PROGRAMFILES64\USBip\usbip.exe"
+    MessageBox MB_OK|MB_ICONINFORMATION "${APPNAME}'s sound devices are gone. The driver behind them (USBip) is still installed, in case another program uses it.$\n$\nTo remove it too, go to Windows Settings > Apps > Installed apps." /SD IDOK
+  ${EndIf}
   ; Settings in %APPDATA%\SiR Audio are left in place.
 SectionEnd

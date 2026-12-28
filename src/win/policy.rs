@@ -116,6 +116,15 @@ impl AppRouting {
 
 /// Make an output the Windows default for every kind of sound.
 pub fn set_default_output(id: &str) -> windows::core::Result<()> {
+    set_default(id, &ROLES)
+}
+
+/// Make a device the Windows default again, only for calls or only for the rest.
+pub fn restore_default(id: &str, calls: bool) -> windows::core::Result<()> {
+    set_default(id, if calls { &[COMMUNICATIONS] } else { &[CONSOLE, MULTIMEDIA] })
+}
+
+fn set_default(id: &str, roles: &[i32]) -> windows::core::Result<()> {
     use windows::core::{IUnknown, Interface};
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
     const CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -130,8 +139,8 @@ pub fn set_default_output(id: &str) -> windows::core::Result<()> {
         let config = IUnknown::from_raw(raw);
         let slots = *(config.as_raw() as *const *const usize);
         let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT = std::mem::transmute(*slots.add(SET_DEFAULT_SLOT));
-        for role in [CONSOLE, MULTIMEDIA, COMMUNICATIONS] {
-            set(config.as_raw(), PCWSTR(id.as_ptr()), role).ok()?;
+        for role in roles {
+            set(config.as_raw(), PCWSTR(id.as_ptr()), *role).ok()?;
         }
     }
     Ok(())

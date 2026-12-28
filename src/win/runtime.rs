@@ -4,13 +4,15 @@
 //! Threads: one control loop, one audio loop, and one small loop per captured
 //! app and per extra device. Audio crosses between them only through `ring`.
 use super::process::{parents, ProcessRef};
-use super::{devices, policy, stream::*};
+use super::{devices, policy, stream::*, usbip};
+use crate::cards::{CardState, unplug_left_behind, Keeper, Key, Lines};
 use crate::config::*;
 use crate::dsp::ring::{self, Reader, Writer};
 use crate::dsp::whine::WhineFilter;
 use crate::engine::Engine;
+use crate::params::ChannelId;
 use crate::routing::capture_roots;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{sleep, spawn, JoinHandle};
@@ -108,6 +110,11 @@ fn mic_worker(state: Arc<State>, id: String, mut to: Writer) -> Worker {
 enum Patch {
     App(u32, Arc<AtomicU32>, Reader),
     RemoveApp(u32),
+    /// One of our own devices, straight into its channel.
+    Card(ChannelId, Reader),
+    RemoveCard(ChannelId),
+    MicCard(Option<Writer>),
+    StreamCard(Option<Writer>),
     Mic(Option<Reader>),
     MicOut(Option<Writer>),
     StreamOut(Option<Writer>),
@@ -117,7 +124,9 @@ enum Patch {
 fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, live: Arc<AtomicBool>) -> Worker {
     let mut engine = Engine::new(state.shared.clone());
     let mut apps: Vec<(u32, Arc<AtomicU32>, Reader)> = Vec::new();
+    let mut cards: Vec<(ChannelId, Reader)> = Vec::new();
     let (mut mic, mut mic_out, mut stream_out) = (None::<Reader>, None::<Writer>, None::<Writer>);
+    let (mut mic_card, mut stream_card) = (None::<Writer>, None::<Writer>);
     Worker::new(move |stop| {
         live.store(false, Relaxed);
         let mut out = Render::new(Some(&id))?;
@@ -127,6 +136,10 @@ fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, l
                 match p {
                     Patch::App(pid, ch, r) => apps.push((pid, ch, r)),
                     Patch::RemoveApp(pid) => apps.retain(|a| a.0 != pid),
+                    Patch::Card(id, r) => cards.push((id, r)),
+                    Patch::RemoveCard(id) => cards.retain(|c| c.0 != id),
+                    Patch::MicCard(w) => mic_card = w,
+                    Patch::StreamCard(w) => stream_card = w,
                     Patch::Mic(r) => mic = r,
                     Patch::MicOut(w) => mic_out = w,
                     Patch::StreamOut(w) => stream_out = w,
@@ -139,14 +152,17 @@ fn mixer_worker(state: Arc<State>, id: String, patches: mpsc::Receiver<Patch>, l
             for (_, ch, r) in &mut apps {
                 r.add_to(engine.input(ch.load(Relaxed)));
             }
+            for (id, r) in &mut cards {
+                r.add_to(engine.input(*id));
+            }
             if let Some(m) = &mut mic {
                 m.add_to(&mut engine.mic);
             }
             engine.process();
-            if let Some(w) = &mut mic_out {
+            for w in [&mut mic_out, &mut mic_card].into_iter().flatten() {
                 w.push(&engine.mic_out);
             }
-            if let Some(w) = &mut stream_out {
+            for w in [&mut stream_out, &mut stream_card].into_iter().flatten() {
                 w.push(&engine.stream);
             }
             out.write(&engine.monitor).inspect_err(|_| live.store(false, Relaxed))?;
@@ -177,6 +193,9 @@ struct Live {
     mic: Option<(String, Worker)>,
     mic_out: Option<(String, Worker)>,
     stream_out: Option<(String, Worker)>,
+    lines: Lines,
+    /// Our own devices that are connected to the audio loop.
+    cards: HashSet<Key>,
 }
 
 struct Seen {
@@ -186,6 +205,53 @@ struct Seen {
     playing: bool,
     /// Outputs with sound playing right now.
     places: HashSet<String>,
+    /// Outputs it has open, playing or not.
+    open: HashSet<String>,
+    /// The channel whose own device this app chose to play into.
+    card: Option<ChannelId>,
+}
+
+impl Seen {
+    /// Finds out whether the app is on one of our devices by choice, rather
+    /// than because that device happens to be the Windows default.
+    fn find_card(&mut self, ours: &mut Ours, routing: &policy::AppRouting, c: &Config, default: Option<&str>) {
+        let places = if self.places.is_empty() { &self.open } else { &self.places };
+        self.card = places.iter().find_map(|p| {
+            let Some(Key::Channel(id)) = ours.key(p) else { return None };
+            let by_default = default == Some(p) && routing.choice(self.pid).is_ok_and(|c| c[0].is_none());
+            (!by_default && c.stays_on_card(&self.exe, id)).then_some(id)
+        });
+    }
+}
+
+/// Recognises our own devices among everything Windows lists.
+#[derive(Default)]
+struct Ours {
+    known: HashMap<String, Option<Key>>,
+    looked: Option<Instant>,
+}
+
+impl Ours {
+    fn key(&mut self, id: &str) -> Option<Key> {
+        if let Some(Some(key)) = self.known.get(id) {
+            return Some(*key);
+        }
+        // "Not ours" is checked again now and then: a new device may not have
+        // had all its details yet.
+        let wait = if self.known.contains_key(id) { 5000 } else { 200 };
+        if self.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(wait)) {
+            self.looked = Some(Instant::now());
+            self.known = [false, true].into_iter().flat_map(devices::hardware_ids).map(|(id, device)| (id, usbip::card_of(&device))).collect();
+        }
+        self.known.get(id).copied().flatten()
+    }
+
+    /// Leaves ours out. The mixer listening to itself would howl, so the name
+    /// counts too.
+    fn leave_out(&mut self, list: Vec<DeviceInfo>, cards: &[(Key, String)]) -> Vec<DeviceRef> {
+        let named = |name: &str| cards.iter().any(|c| name.ends_with(&format!("({})", c.1)) || name.ends_with(&format!("- {})", c.1)));
+        list.into_iter().filter(|d| self.key(&d.id).is_none() && !named(&d.name)).map(|d| DeviceRef { id: d.id, name: d.name }).collect()
+    }
 }
 
 fn exe_of(path: &str) -> String {
@@ -208,9 +274,10 @@ fn look(names: &mut HashMap<u32, (u64, String)>) -> Vec<Seen> {
                 names.insert(s.pid, (born, path));
             }
             let path = names[&s.pid].1.clone();
-            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: HashSet::new() });
+            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: HashSet::new(), open: HashSet::new(), card: None });
         }
         let seen = by_pid.get_mut(&s.pid).unwrap();
+        seen.open.insert(s.device.clone());
         if s.active {
             seen.playing = true;
             seen.places.insert(s.device);
@@ -221,7 +288,7 @@ fn look(names: &mut HashMap<u32, (u64, String)>) -> Vec<Seen> {
 }
 
 impl Live {
-    fn start(state: &Arc<State>, c: &Config) -> Result<Self, String> {
+    fn start(state: &Arc<State>, c: &Config, lines: Lines) -> Result<Self, String> {
         let (Some(output), Some(spare)) = (&c.devices.output, &c.devices.spare) else {
             return Err("Choose your devices in Settings first.".into());
         };
@@ -243,7 +310,28 @@ impl Live {
             mic: None,
             mic_out: None,
             stream_out: None,
+            lines,
+            cards: HashSet::new(),
         })
+    }
+
+    /// Connects our own devices to the audio loop.
+    fn sync_cards(&mut self, wanted: &[(Key, String)]) {
+        let want: HashSet<Key> = wanted.iter().map(|w| w.0).collect();
+        for key in self.cards.symmetric_difference(&want) {
+            let line = self.lines.get(*key);
+            let on = want.contains(key);
+            if !on {
+                line.disconnect();
+            }
+            let _ = self.patches.send(match key {
+                Key::Channel(id) if on => Patch::Card(*id, line.played()),
+                Key::Channel(id) => Patch::RemoveCard(*id),
+                Key::Mic => Patch::MicCard(on.then(|| line.recorded())),
+                Key::Stream => Patch::StreamCard(on.then(|| line.recorded())),
+            });
+        }
+        self.cards = want;
     }
 
     fn sync_devices(&mut self, state: &Arc<State>, c: &Config) {
@@ -287,6 +375,15 @@ impl Live {
     fn sync_apps(&mut self, state: &State, routing: &policy::AppRouting, c: &Config, seen: &[Seen]) {
         let now = Instant::now();
         for s in seen {
+            if s.card.is_some() {
+                self.release(s.pid);
+                // Chosen in Windows since we moved it: that choice now stands.
+                let moved = c.moved.contains_key(&s.path);
+                if moved && routing.choice(s.pid).is_ok_and(|now| now[0].as_deref() != Some(&self.spare)) {
+                    state.edit(|c| c.moved.remove(&s.path));
+                }
+                continue;
+            }
             let Some(channel) = c.channel_for(&s.exe) else {
                 self.release(s.pid);
                 continue;
@@ -348,7 +445,8 @@ impl Live {
         }
     }
 
-    fn stop(self, state: &State, routing: &policy::AppRouting) {
+    fn stop(mut self, state: &State, routing: &policy::AppRouting) {
+        self.sync_cards(&[]);
         let mut running: Vec<(u32, String)> = self.taken.iter()
             .filter(|(_, t)| t.process.running())
             .filter_map(|(pid, t)| Some((*pid, t.process.path()?))).collect();
@@ -411,12 +509,103 @@ fn unmute_spare(state: &State) {
     state.save(true);
 }
 
+/// Keeps Windows' default devices as they were. Windows likes to switch to a
+/// device that has just been plugged in, and ours are plugged in at every start.
+struct Defaults {
+    /// When one of ours last came or went.
+    changed: Instant,
+    on: usize,
+}
+
+impl Defaults {
+    fn watch(state: &State) -> Self {
+        // After a crash the ones written down then are the right ones.
+        state.edit(|c| {
+            c.cards.defaults.get_or_insert_with(devices::defaults);
+        });
+        state.save(true);
+        Self { changed: Instant::now(), on: 0 }
+    }
+
+    /// Call often. `on` is how many of ours are plugged in.
+    fn check(&mut self, state: &State, ours: &mut Ours, on: usize) {
+        if on != self.on {
+            (self.on, self.changed) = (on, Instant::now());
+        }
+        // Later than this it was the user, in Windows' own settings.
+        let settling = self.changed.elapsed() < Duration::from_secs(15);
+        let Some(before) = state.peek(|c| c.cards.defaults.clone()) else { return };
+        let now = devices::defaults();
+        let is_ours = now.each_ref().map(|d| d.as_ref().is_some_and(|id| ours.key(id).is_some()));
+        let chosen = state.peek(|c| c.cards.chosen.clone());
+        let (keep, back) = judge(&before, now, is_ours, settling, &chosen);
+        for i in back {
+            let _ = policy::restore_default(before[i].as_ref().unwrap(), i % 2 == 1);
+        }
+        if keep != before {
+            state.edit(|c| c.cards.defaults = Some(keep));
+        }
+    }
+}
+
+/// The defaults to remember, and which of them to put back now.
+fn judge(before: &DefaultDevices, now: DefaultDevices, ours: [bool; 4], settling: bool, chosen: &BTreeSet<String>) -> (DefaultDevices, Vec<usize>) {
+    let (mut keep, mut back) = (before.clone(), Vec::new());
+    for (i, now) in now.into_iter().enumerate() {
+        if !ours[i] {
+            keep[i] = now;
+        } else if settling && before[i].is_some() && now.is_some_and(|id| !chosen.contains(&id)) {
+            back.push(i);
+        }
+    }
+    (keep, back)
+}
+
+/// Before ours go: whatever they are the default for goes back to what it was.
+fn give_back_defaults(state: &State, ours: &mut Ours) {
+    let Some(before) = state.peek(|c| c.cards.defaults.clone()) else { return };
+    for (i, now) in devices::defaults().into_iter().enumerate() {
+        if let (Some(b), true) = (&before[i], now.is_some_and(|id| ours.key(&id).is_some())) {
+            let _ = policy::restore_default(b, i % 2 == 1);
+        }
+    }
+    state.edit(|c| {
+        c.cards.defaults = None;
+        c.cards.chosen.clear();
+    });
+}
+
+/// Unplugs what a crash left behind.
+fn clean_cards(state: &State) {
+    let left = state.peek(|c| c.cards.plugged.clone());
+    if left.is_empty() && state.peek(|c| c.cards.defaults.is_none()) {
+        return;
+    }
+    give_back_defaults(state, &mut Ours::default());
+    if let Some(driver) = usbip::Usbip::find() {
+        unplug_left_behind(&driver, &left);
+    }
+    state.edit(|c| c.cards.plugged.clear());
+    state.save(true);
+}
+
+fn start_keeper(state: &Arc<State>, lines: &Lines) -> Option<Keeper> {
+    let s = state.clone();
+    let note = move |plugged| {
+        s.edit(|c| c.cards.plugged = plugged);
+        s.save(true);
+    };
+    let left = state.peek(|c| c.cards.plugged.clone());
+    Some(Keeper::start(Box::new(usbip::Usbip::find()?), lines.clone(), left, Box::new(note)))
+}
+
 /// Undoes what an earlier run left behind, without starting anything. Returns
 /// the apps that are closed and so can't be put back yet.
 pub fn restore(state: &State) -> Vec<String> {
     devices::init_com();
     unmute_spare(state);
     drop_missing(state);
+    clean_cards(state);
     if !state.get().moved.is_empty() {
         if let Ok(routing) = policy::AppRouting::new() {
             let running: Vec<_> = look(&mut HashMap::new()).into_iter().map(|s| (s.pid, s.path)).collect();
@@ -425,10 +614,6 @@ pub fn restore(state: &State) -> Vec<String> {
     }
     state.save(true);
     state.get().moved.keys().map(|p| exe_of(p)).collect()
-}
-
-fn to_refs(list: Vec<DeviceInfo>) -> Vec<DeviceRef> {
-    list.into_iter().map(|d| DeviceRef { id: d.id, name: d.name }).collect()
 }
 
 static STOP: Mutex<Option<(Arc<AtomicBool>, JoinHandle<()>)>> = Mutex::new(None);
@@ -464,6 +649,7 @@ pub fn shut_down(state: &State) {
 fn control(state: &Arc<State>, stop: &AtomicBool) {
     // Left over from a crash or a power cut.
     unmute_spare(state);
+    clean_cards(state);
     let routing = policy::AppRouting::new()
         .map_err(|e| format!("This version of Windows won't let apps be moved between outputs ({:#010x}).", e.0));
     let mut live: Option<Live> = None;
@@ -475,6 +661,13 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let mut other_mixer = false;
     let mut icons: HashMap<String, Option<Arc<AppIcon>>> = HashMap::new();
     let mut speakers = (None, false);
+    let (lines, mut ours) = (Lines::default(), Ours::default());
+    let mut keeper: Option<(Keeper, Defaults)> = None;
+    let (mut driver, mut driver_file) = (usbip::state(), usbip::stamp());
+    let mut default = devices::default_id(false);
+    // What is wanted, and since when. A name being typed isn't final yet.
+    let mut asked = (Vec::new(), Instant::now());
+    let mut cards = Vec::new();
     while !stop.load(Relaxed) {
         let c = state.get();
         // A different output or spare means starting over.
@@ -491,7 +684,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         }
         if wanted && live.is_none() && Instant::now() >= retry {
             started_with = c.devices.clone();
-            match routing.as_ref().map_err(Clone::clone).and_then(|_| Live::start(state, &c)) {
+            match routing.as_ref().map_err(Clone::clone).and_then(|_| Live::start(state, &c, lines.clone())) {
                 Ok(l) => {
                     live = Some(l);
                     error = None;
@@ -503,9 +696,36 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 }
             }
         }
-        let seen = look(&mut names);
+        // Our own devices are there while the mixer is on. They stay through a
+        // change of headphones, which starts `live` over.
+        let want = if wanted && driver == DriverState::Ready { c.wanted_cards() } else { Vec::new() };
+        if want != asked.0 {
+            asked = (want, Instant::now());
+        }
+        if keeper.is_none() || asked.0.is_empty() || asked.1.elapsed() > Duration::from_millis(1500) {
+            cards = asked.0.clone();
+        }
+        if cards.is_empty() && keeper.is_some() {
+            give_back_defaults(state, &mut ours);
+            keeper = None;
+        } else if !cards.is_empty() && live.is_some() && keeper.is_none() {
+            // Written down before the first one is plugged in.
+            let defaults = Defaults::watch(state);
+            keeper = start_keeper(state, &lines).map(|k| (k, defaults));
+        }
+        let mut card_states = BTreeMap::new();
+        if let Some((k, d)) = &mut keeper {
+            k.want(cards.clone());
+            card_states = k.states();
+            d.check(state, &mut ours, card_states.values().filter(|s| **s == CardState::On).count());
+        }
+        let mut seen = look(&mut names);
         if let Ok(r) = &routing {
+            if keeper.is_some() {
+                seen.iter_mut().for_each(|s| s.find_card(&mut ours, r, &c, default.as_deref()));
+            }
             if let Some(l) = &mut live {
+                l.sync_cards(if keeper.is_some() { &cards } else { &[] });
                 l.sync_devices(state, &c);
                 l.sync_apps(state, r, &c, &seen);
             }
@@ -532,7 +752,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                     a.playing |= s.playing;
                     a.stuck |= stuck;
                 }
-                None => apps.push(AppInfo { exe: s.exe.clone(), channel: c.channel_for(&s.exe), playing: s.playing, stuck }),
+                None => apps.push(AppInfo { exe: s.exe.clone(), channel: s.card.or_else(|| c.channel_for(&s.exe)), playing: s.playing, stuck }),
             }
         }
         apps.sort_by_key(|a| a.exe.to_lowercase());
@@ -541,12 +761,20 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             drop_missing(state);
             other_mixer = super::process::is_running("SteelSeriesSonar.exe") || super::process::is_running("SteelSeriesGG.exe");
             let (outs, ins) = (list_devices(false), list_devices(true));
+            default = devices::default_id(false);
+            // Installed, updated or removed while the mixer was open.
+            if usbip::stamp() != driver_file {
+                (driver, driver_file) = (usbip::state(), usbip::stamp());
+            }
+            let names = c.wanted_cards();
             let mut st = state.status.lock().unwrap();
             if let (Ok(o), Ok(i)) = (outs, ins) {
-                st.outputs = to_refs(o);
-                st.inputs = to_refs(i);
+                st.outputs = ours.leave_out(o, &names);
+                st.inputs = ours.leave_out(i, &names);
             }
-            st.default_output = devices::default_id(false);
+            st.default_output = default.clone();
+            st.default_input = devices::default_id(true);
+            st.card_ids = ours.known.iter().filter_map(|(id, key)| Some(((*key)?, id.clone()))).collect();
         }
         {
             let mut st = state.status.lock().unwrap();
@@ -555,6 +783,9 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             st.error = error.clone();
             st.other_mixer = other_mixer;
             st.speakers = speakers.1;
+            st.driver = driver.clone();
+            // Nothing about a card that is only just being asked for.
+            st.cards = card_states;
             if let Some(i) = fresh_icons {
                 st.icons = i;
             }
@@ -564,5 +795,54 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     }
     if let (Some(l), Ok(r)) = (live, &routing) {
         l.stop(state, r);
+    }
+    if keeper.is_some() {
+        give_back_defaults(state, &mut ours);
+        drop(keeper);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::GAME;
+
+    fn ids(d: [&str; 4]) -> DefaultDevices {
+        d.map(|d| Some(d.to_string()))
+    }
+
+    #[test]
+    fn windows_switching_to_a_new_card_by_itself_is_undone() {
+        let before = ids(["phones", "phones", "mic", "mic"]);
+        let none = BTreeSet::new();
+        // Windows took "SiR Game" for sound and "SiR Mic" for calls.
+        let now = ids(["game", "phones", "mic", "sir mic"]);
+        let ours = [true, false, false, true];
+        assert_eq!(judge(&before, now.clone(), ours, true, &none), (before.clone(), vec![0, 3]));
+        // Much later it can only have been the user, and stays.
+        assert_eq!(judge(&before, now.clone(), ours, false, &none), (before.clone(), vec![]));
+        // So does what they chose with our button.
+        let chosen = BTreeSet::from(["game".to_string()]);
+        assert_eq!(judge(&before, now, ours, true, &chosen).1, [3]);
+        // Another ordinary device is the new one to go back to.
+        let (keep, back) = judge(&before, ids(["speakers", "phones", "mic", "mic"]), [false; 4], true, &none);
+        assert_eq!((keep, back), (ids(["speakers", "phones", "mic", "mic"]), vec![]));
+    }
+
+    #[test]
+    fn our_own_devices_are_never_offered() {
+        let dev = |id: &str, name: &str| DeviceInfo { id: id.into(), name: name.into() };
+        let mut ours = Ours { known: HashMap::from([("a".to_string(), Some(Key::Channel(GAME)))]), looked: Some(Instant::now()) };
+        let cards = [(Key::Channel(GAME), "SiR Game".to_string()), (Key::Mic, "SiR Mic".to_string())];
+        let list = vec![
+            dev("a", "Renamed in Windows"),
+            // Too new for Windows to have told us what they are.
+            dev("b", "Speakers (SiR Game)"),
+            dev("c", "Microphone (3- SiR Mic)"),
+            dev("d", "Speakers (USB Audio Device)"),
+            dev("e", "Speakers (SiR Gamer)"),
+        ];
+        let left: Vec<_> = ours.leave_out(list, &cards).into_iter().map(|d| d.id).collect();
+        assert_eq!(left, ["d", "e"]);
     }
 }

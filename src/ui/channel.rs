@@ -235,7 +235,48 @@ impl App {
             noise(&mut s.denoise, "Cleans up other people's mics. Not for music.", color),
             gate(&mut s.gate, None, color),
         ]);
+        self.card_card(ui, c, status, CardKey::Channel(id), color);
         self.shortcut_card(ui, c, status, Target::Channel(id), color);
+    }
+
+    /// One of our own sound devices, on the page of what it belongs to.
+    fn card_card(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, key: CardKey, color: Color32) {
+        let hint = match key {
+            CardKey::Channel(_) => "Its own output in Windows. Choose it in an app, and that app always plays into this channel.",
+            _ => "Your treated voice as a microphone in Windows. Choose it in Discord, OBS and games.",
+        };
+        let mut on = card_wanted(c, key);
+        let mut ask = None;
+        card(ui, |ui| {
+            heading(ui, icons::CARD, "Own sound device", hint, if on { color } else { DIM }, |ui| {
+                ui.add_enabled_ui(c.cards.on, |ui| switch(ui, &mut on, color, "Own sound device"));
+            });
+            if !on && c.cards.on {
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
+                card_line(ui, c, status, key);
+                let there = status.cards.get(&key) == Some(&CardState::On);
+                let Some(id) = status.card_ids.get(&key).filter(|_| there) else { return };
+                let default = if key.records() { &status.default_input } else { &status.default_output };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if default.as_ref() == Some(id) {
+                        ui.label(RichText::new("It's the Windows default until the mixer stops.").size(13.0).color(DIM));
+                        ui.label(RichText::new(icons::CHECK).font(symbol(15.0)).color(LIVE));
+                    } else if button(ui, icons::CHECK, "Make it the Windows default", Look::Plain).clicked() {
+                        ask = Some(id.clone());
+                    }
+                });
+            });
+        });
+        if on != card_wanted(c, key) {
+            c.want_card(key, on);
+        }
+        if let Some(id) = ask {
+            c.cards.chosen.insert(id.clone());
+            self.make_default(ui, &id);
+        }
     }
 
     fn shortcut_card(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, target: Target, color: Color32) {
@@ -274,7 +315,7 @@ impl App {
                 slide(ui, "Gain", gain, -20.0..=20.0, color, decibels);
             }),
             Box::new(move |ui| {
-                heading(ui, icons::SEND, "Send to apps", "Pick a virtual cable, then choose the same cable as the microphone in Discord or your game.", color, |_| {});
+                heading(ui, icons::SEND, "Send to apps", "Only needed without SiR Mic: a virtual cable that apps use as their microphone.", color, |_| {});
                 let w = ui.available_width();
                 device_pick(ui, w, Pick { glyph: icons::SEND, title: None, none: "Not sent" }, mic_out, &status.outputs);
                 slide(ui, "Volume", &mut out.level, 0.0..=1.0, color, percent);
@@ -314,6 +355,7 @@ impl App {
                 });
             }),
         ]);
+        self.card_card(ui, c, status, CardKey::Mic, color);
         self.shortcut_card(ui, c, status, Target::Mic, color);
     }
 

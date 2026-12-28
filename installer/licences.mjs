@@ -30,6 +30,7 @@ const out = [
   'SiR Audio is built with the work of others. These are their licences.',
   `${rule}\nBarlow typeface\n${rule}\n\n${read('Barlow-OFL.txt')}`,
   `${rule}\nPhosphor icons\n${rule}\n\n${read('Phosphor-MIT.txt')}`,
+  `${rule}\nusbip-win2, the sound device driver (its unmodified installer comes with ours)\n${rule}\n\n${read('usbip-win2-BSD.txt')}`,
   `${rule}\nRust libraries\n${rule}\n\n${packages.map((p) => `${p.name} ${p.version}: ${p.license ?? 'see below'}`).join('\n')}`,
   ...[...texts].map(([text, names]) => `${rule}\n${[...new Set(names)].join(', ')}\n${rule}\n\n${text}`),
 ].join('\n\n');
