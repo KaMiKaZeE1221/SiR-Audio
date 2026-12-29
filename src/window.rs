@@ -26,6 +26,9 @@ pub fn run(state: Arc<State>, desktop: bool, place: fn(ViewportBuilder) -> Viewp
             result = open(state.clone(), desktop, lowered, false, place);
         }
         lowered = false;
+        // The window may have gone while it waited for new keys. Nobody else would
+        // end that, and shortcuts are paused meanwhile.
+        state.choosing_keys.store(false, std::sync::atomic::Ordering::Relaxed);
         #[cfg(windows)]
         if crate::win::system::wait_in_tray() {
             continue;

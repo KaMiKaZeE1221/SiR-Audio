@@ -1,6 +1,6 @@
 [package]
 name = "sir-audio"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 description = "Audio mixer for Windows: a channel for each kind of sound, with a native Rust window"
 license = "GPL-3.0-only"

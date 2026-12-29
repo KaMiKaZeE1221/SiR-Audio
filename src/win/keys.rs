@@ -8,6 +8,7 @@ use crate::config::{Action, Hotkey, State};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,6 +34,8 @@ thread_local! {
 pub struct Ears {
     window: HWND,
     on: bool,
+    /// When to ask Windows again after it said no.
+    retry: Option<Instant>,
 }
 
 /// The number pad by position, because with Num Lock off Windows reports its
@@ -105,6 +108,27 @@ fn listen(window: Option<HWND>) -> bool {
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }.is_ok()
 }
 
+/// The window that gets this program's keyboard input. There is only one for the
+/// whole program, whoever asked last.
+fn listener() -> Option<(HWND, RAWINPUTDEVICE_FLAGS)> {
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    let mut list = [RAWINPUTDEVICE::default(); 16];
+    let mut n = list.len() as u32;
+    let got = unsafe { GetRegisteredRawInputDevices(Some(list.as_mut_ptr()), &mut n, size) };
+    let all = if got == u32::MAX { &[] } else { &list[..got as usize] };
+    all.iter().find(|d| (d.usUsagePage, d.usUsage) == (1, 6)).map(|d| (d.hwndTarget, d.dwFlags))
+}
+
+/// Whether single keys really reach us, asked of Windows. For the tests.
+#[doc(hidden)]
+pub fn listening() -> bool {
+    listener().is_some_and(|(window, flags)| {
+        let mut name = [0; 32];
+        let n = unsafe { GetClassNameW(window, &mut name) } as usize;
+        String::from_utf16_lossy(&name[..n]) == "SiRAudioKeys" && flags.contains(RIDEV_INPUTSINK)
+    })
+}
+
 impl Ears {
     /// Has to be used on the thread that makes it, which must handle messages.
     pub fn new() -> Option<Self> {
@@ -113,8 +137,35 @@ impl Ears {
             let class = w!("SiRAudioKeys");
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(handle), hInstance: instance.into(), lpszClassName: class, ..Default::default() });
             let window = CreateWindowExW(Default::default(), class, w!(""), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance.into()), None).ok()?;
-            Some(Self { window, on: false })
+            Some(Self { window, on: false, retry: None })
         }
+    }
+
+    /// Windows gives a program's keyboard input to one window only. The window
+    /// library asks for it too, when the first window opens, which can be long
+    /// after we did. So having asked once isn't enough.
+    fn listen(&mut self, on: bool, state: &State) {
+        let ours = || listener().is_some_and(|l| l.0 == self.window);
+        if !on {
+            if self.on && ours() {
+                listen(None);
+            }
+            (self.on, self.retry) = (false, None);
+            state.status.lock().unwrap().deaf = false;
+            return;
+        }
+        let had = self.on;
+        if had && ours() || self.retry.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
+        self.on = listen(Some(self.window)) && ours();
+        // Not the same line every few seconds.
+        if self.on || self.retry.is_none() {
+            let why = if had { "Something else in the app took the keyboard. " } else { "" };
+            note!("{why}Listening for shortcuts on single keys: {}", if self.on { "ready" } else { "Windows refused" });
+        }
+        self.retry = (!self.on).then(|| Instant::now() + Duration::from_secs(3));
+        state.status.lock().unwrap().deaf = !self.on;
     }
 
     /// Call often. Listens only while there is something to listen for, and
@@ -123,13 +174,7 @@ impl Ears {
         let choosing = state.choosing_keys.load(Relaxed);
         let want: Vec<_> = state.peek(|c| c.hotkeys.iter().filter(|h| h.1.shared()).copied().collect());
         let on = choosing || !want.is_empty();
-        if on != self.on {
-            let ok = listen(on.then_some(self.window));
-            if on && !choosing {
-                note!("Listening for shortcuts on single keys: {}", if ok { "ready" } else { "Windows refused" });
-            }
-            self.on = on && ok;
-        }
+        self.listen(on, state);
         HEARD.with(|h| {
             let mut h = h.borrow_mut();
             if h.want != want {
@@ -153,7 +198,7 @@ impl Ears {
 
 impl Drop for Ears {
     fn drop(&mut self) {
-        if self.on {
+        if self.on && listener().is_some_and(|l| l.0 == self.window) {
             listen(None);
         }
         unsafe {
@@ -211,16 +256,24 @@ mod tests {
         let mut ears = Ears::new().unwrap();
         ears.update(&state);
         assert!(ears.on, "Windows lets us listen");
-        let mut n = 0;
-        let mut list = vec![RAWINPUTDEVICE::default(); 8];
-        unsafe {
-            GetRegisteredRawInputDevices(None, &mut n, size_of::<RAWINPUTDEVICE>() as u32);
-            n = GetRegisteredRawInputDevices(Some(list.as_mut_ptr()), &mut n, size_of::<RAWINPUTDEVICE>() as u32);
+        assert_eq!(listener(), Some((ears.window, RIDEV_INPUTSINK)), "listening only, nothing held back");
+        assert!(listening());
+
+        // The window library asks for the keyboard as well when the first window
+        // opens, and Windows then stops telling us. Up to 0.9.0 the shortcuts
+        // were still shown, but did nothing until they were set again.
+        let other = Ears::new().unwrap();
+        let theirs = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_DEVNOTIFY, hwndTarget: other.window };
+        for _ in 0..3 {
+            unsafe { RegisterRawInputDevices(&[theirs], size_of::<RAWINPUTDEVICE>() as u32) }.unwrap();
+            assert!(listener().unwrap().0 == other.window);
+            ears.update(&state);
+            assert_eq!(listener(), Some((ears.window, RIDEV_INPUTSINK)), "the shortcuts are deaf");
         }
-        let mine = list[..n as usize].iter().find(|d| d.usUsage == 6).unwrap();
-        assert_eq!((mine.hwndTarget, mine.dwFlags), (ears.window, RIDEV_INPUTSINK), "listening only, nothing held back");
+        drop(other);
+        assert!(listening());
         state.edit(|c| c.bind(Action::Up(Target::Master), None));
         ears.update(&state);
-        assert!(!ears.on, "stops listening once nothing is assigned");
+        assert!(!ears.on && listener().is_none(), "stops listening once nothing is assigned");
     }
 }

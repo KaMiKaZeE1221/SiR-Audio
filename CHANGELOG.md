@@ -6,6 +6,14 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
+## [0.9.1] - 2026-12-29
+
+### Fixed
+- **Shortcuts on single keys, such as + on the number pad, could stop working** although Settings still showed them, until you removed and set them again. Windows tells only one window of a program about its keys, and opening the app's window took that away from the shortcuts. It happened after any start, not only after an update, and always when the app started in the tray and its window was opened later. Shortcuts you have already set work again as they are. This fault has been there since 0.4.0, which added them.
+- If you left the window while it was waiting for new shortcut keys, all shortcuts could stay paused.
+- A single key that Windows doesn't let the app listen for is now marked in yellow, with the reason.
+- "Start with Windows" showed as on when it had been switched off in the Task Manager.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added

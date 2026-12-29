@@ -641,6 +641,8 @@ pub struct Status {
     pub icons: Arc<HashMap<String, Option<Arc<AppIcon>>>>,
     /// Shortcuts Windows refused, because another program has them.
     pub refused: Vec<Action>,
+    /// Windows doesn't let us listen for single keys, so none of those work.
+    pub deaf: bool,
     pub driver: DriverState,
     pub cards: BTreeMap<Key, CardState>,
     /// The Windows device ids of those that are there.
@@ -693,6 +695,19 @@ pub struct State {
     path: Option<PathBuf>,
     /// Held while writing the file.
     writing: Mutex<()>,
+}
+
+impl Status {
+    /// Why a shortcut that is set does nothing.
+    pub fn no_use(&self, action: Action, keys: Hotkey) -> Option<&'static str> {
+        if self.refused.contains(&action) {
+            Some("Another program already uses these keys, so Windows won't let SiR Audio have them. Choose others, or close that program.")
+        } else if self.deaf && keys.shared() {
+            Some("Windows doesn't let SiR Audio listen for single keys right now. It keeps trying; until then, keys with Ctrl or Alt work.")
+        } else {
+            None
+        }
+    }
 }
 
 impl State {
@@ -1009,6 +1024,32 @@ mod tests {
         assert!(wanted.iter().all(|w| w.2 == Format::default() && matches!(w.0, Key::Channel(_) | Key::Mic | Key::Stream)));
         // And back into a file and out of it again.
         assert_eq!(Config::read(&serde_json::to_string(&c).unwrap()).unwrap().0, c);
+    }
+
+    /// The three on the number pad are how people set them; a file from 0.9.0.
+    #[test]
+    fn settings_from_0_9_0_lose_nothing() {
+        let text = include_str!("../tests/config-0.9.0.json");
+        let old: Value = serde_json::from_str(text).unwrap();
+        let (c, converted) = Config::read(text).unwrap();
+        assert!(!converted && keeps(&serde_json::to_value(&c).unwrap(), &old));
+        let key = |key| Hotkey { ctrl: false, alt: false, shift: false, key };
+        let media = Target::Channel(2);
+        assert_eq!(c.hotkeys[..3], [(Action::Mute(media), key(0x6A)), (Action::Up(media), key(0x6B)), (Action::Down(media), key(0x6D))]);
+        assert!(c.hotkeys[..3].iter().all(|h| h.1.shared()) && c.params.channel(2).is_some() && c.lost_keys.is_empty());
+        assert!(matches!(c.hotkeys[3].0, Action::Mute(Target::Voice(id)) if c.params.voice(id).is_some()));
+    }
+
+    #[test]
+    fn a_shortcut_that_does_nothing_says_so() {
+        let (alone, held) = (Hotkey { ctrl: false, alt: false, shift: false, key: 0x6B }, KEYS);
+        let (a, b) = (Action::Up(Target::Master), Action::Mute(Target::Mic));
+        let mut s = Status::default();
+        assert!(s.no_use(a, alone).is_none() && s.no_use(b, held).is_none());
+        s.deaf = true;
+        assert!(s.no_use(a, alone).unwrap().contains("listen") && s.no_use(b, held).is_none());
+        s.refused = vec![b];
+        assert!(s.no_use(b, held).unwrap().contains("Another program"));
     }
 
     #[test]

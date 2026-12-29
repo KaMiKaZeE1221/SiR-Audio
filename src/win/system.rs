@@ -292,6 +292,9 @@ fn desktop(state: Arc<State>) {
     let mut keys = Shortcuts::default();
     let mut ears = super::keys::Ears::new();
     state.status.lock().unwrap().hears_keys = ears.is_some();
+    if ears.is_none() {
+        note!("Shortcuts on single keys don't work: Windows gave no window to listen with");
+    }
     let mut was_muted = false;
     let mut looked: Option<Instant> = None;
     loop {
@@ -315,6 +318,9 @@ fn desktop(state: Arc<State>) {
             (s.screens, s.autostart) = (screens, auto);
         }
         keys.update(&state);
+        if ears.is_none() {
+            state.status.lock().unwrap().deaf = true;
+        }
         if let Some(e) = &mut ears {
             for action in e.update(&state) {
                 act(action, &state, &mut osd);
@@ -516,8 +522,20 @@ fn register(id: i32, h: Hotkey, repeats: bool) -> bool {
 const RUN: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const NAME: windows::core::PCWSTR = w!("SiR Audio");
 
+/// Where Windows notes what was switched off in Task Manager or its settings.
+const APPROVED: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+
 pub fn autostart() -> bool {
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None) }.is_ok()
+    let entry = unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None) }.is_ok();
+    let mut mark = [0u8; 64];
+    let mut n = mark.len() as u32;
+    let marked = unsafe { RegGetValueW(HKEY_CURRENT_USER, APPROVED, NAME, RRF_RT_REG_BINARY, None, Some(mark.as_mut_ptr() as *mut _), Some(&mut n)) }.is_ok();
+    entry && !(marked && switched_off(&mark[..n as usize]))
+}
+
+/// The first byte is even for on and odd for off.
+fn switched_off(mark: &[u8]) -> bool {
+    mark.first().is_some_and(|b| b & 1 == 1)
 }
 
 pub fn set_autostart(on: bool) {
@@ -526,6 +544,8 @@ pub fn set_autostart(on: bool) {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME);
             return;
         }
+        // Or it would stay off.
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, NAME);
         let Ok(exe) = std::env::current_exe() else { return };
         let text = HSTRING::from(format!("\"{}\"", exe.display()));
         let bytes = (text.len() as u32 + 1) * 2;
@@ -580,6 +600,11 @@ mod tests {
         // Quit from the tray's menu, or closing without going there.
         assert!(!wait_in_tray());
         TRAY.store(false, Relaxed);
+    }
+
+    #[test]
+    fn start_with_windows_heeds_the_task_manager() {
+        assert!(switched_off(&[3, 0, 0, 0, 1, 2]) && !switched_off(&[2, 0, 0, 0]) && !switched_off(&[6]) && !switched_off(&[]));
     }
 
     const RARE: Hotkey = Hotkey { ctrl: true, alt: true, shift: true, key: 0x87 };

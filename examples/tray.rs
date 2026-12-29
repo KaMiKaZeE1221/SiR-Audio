@@ -23,7 +23,7 @@ fn outside(rounds: u32) {
     let mut bad = 0;
     unsafe {
         let _desktop = CreateDesktopW(w!("SiRAudioTest"), None, None, Default::default(), 0x1000_0000, None).expect("a desktop");
-        for test in ["rounds", "start-tray", "start-taskbar", "start-usual"] {
+        for test in ["rounds", "start-tray", "start-taskbar", "start-usual", "keys-usual-0.8.0", "keys-usual-0.9.0", "keys-tray-0.8.0", "keys-tray-0.9.0", "keys-taskbar-0.9.0"] {
             let exe = std::env::current_exe().unwrap();
             let mut line: Vec<u16> = HSTRING::from(format!("\"{}\" inside {test} {rounds}", exe.display())).iter().copied().chain([0]).collect();
             let mut name: Vec<u16> = "SiRAudioTest\0".encode_utf16().collect();
@@ -55,7 +55,8 @@ fn report(test: &str) -> std::path::PathBuf {
 
 #[cfg(windows)]
 mod inside {
-    use sir_audio::config::{Ask, State};
+    use sir_audio::config::{Ask, Config, State};
+    use sir_audio::win::keys::listening;
     use sir_audio::win::system;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -134,6 +135,9 @@ mod inside {
             c.start_minimized = test != "rounds" && test != "start-usual";
             c.minimize_to_tray = test != "start-taskbar";
             c.close_to_tray = test != "rounds";
+            if test.starts_with("keys") {
+                saved(c, test);
+            }
         });
         sir_audio::demo::start(state.clone());
         system::listen_for_quit(state.clone());
@@ -143,7 +147,8 @@ mod inside {
                 "rounds" => many(&s, rounds),
                 "start-tray" => start_in_tray(&s),
                 "start-taskbar" => start_in_taskbar(),
-                _ => wait("the window opens as usual", open),
+                "start-usual" => wait("the window opens as usual", open),
+                _ => shortcuts(&s, test),
             }
             std::process::exit(0);
         });
@@ -185,6 +190,65 @@ mod inside {
         wait("it comes back from the taskbar", open);
         let last = weight();
         say(&format!("{rounds} times; memory after 10 rounds {} MB, at the end {} MB; handles {} and {}", first.0, last.0, first.1, last.1));
+    }
+
+    /// The shortcuts from a file that an earlier version wrote.
+    fn saved(c: &mut Config, test: &str) {
+        let text = if test.ends_with("0.8.0") { include_str!("../tests/config-0.8.0.json") } else { include_str!("../tests/config-0.9.0.json") };
+        let mut text: serde_json::Value = serde_json::from_str(text).unwrap();
+        // Both write a shortcut the same way; the older file has none on a single key.
+        let newer: serde_json::Value = serde_json::from_str(include_str!("../tests/config-0.9.0.json")).unwrap();
+        text["hotkeys"] = newer["hotkeys"].as_array().unwrap()[..3].into();
+        let (old, _) = Config::read(&text.to_string()).unwrap();
+        c.params = old.params;
+        c.hotkeys = old.hotkeys;
+        // Ctrl and Alt would be taken from everyone else. A number pad key isn't,
+        // and on this desktop nobody presses one.
+        c.hotkeys.retain(|h| h.1.shared());
+        c.minimize_to_tray = !test.contains("taskbar");
+        c.start_minimized = !test.contains("usual");
+    }
+
+    /// Saved shortcuts have to work from the start, and through everything that
+    /// happens to the window.
+    fn shortcuts(state: &Arc<State>, test: &str) {
+        let hear = |what: &str| {
+            // Whatever takes the keyboard away does it while the window opens.
+            std::thread::sleep(Duration::from_millis(400));
+            if !listening() {
+                fail(&format!("shortcuts are shown but don't work {what}"));
+            }
+        };
+        let n = state.peek(|c| c.hotkeys.len());
+        if n == 0 {
+            fail("there is no shortcut to try");
+        }
+        wait("it starts to listen", listening);
+        if test.contains("usual") {
+            wait("it opens", open);
+        } else {
+            std::thread::sleep(Duration::from_secs(1));
+            hear("before the window opens");
+            again();
+            wait("it opens", open);
+        }
+        hear("once the window is open");
+        for _ in 0..3 {
+            state.edit(|c| c.minimize_to_tray = true);
+            std::thread::sleep(Duration::from_millis(100));
+            // Left while choosing new keys.
+            state.choosing_keys.store(true, std::sync::atomic::Ordering::Relaxed);
+            post(WM_SYSCOMMAND, SC_MINIMIZE);
+            wait("it goes to the tray", || found().is_none());
+            hear("in the tray");
+            if state.choosing_keys.load(std::sync::atomic::Ordering::Relaxed) {
+                fail("shortcuts stay paused after leaving while choosing keys");
+            }
+            signal();
+            wait("it comes back", || open() && !system::away());
+            hear("after coming back from the tray");
+        }
+        say(&format!("{n} saved shortcuts heard all along"));
     }
 
     /// What a second copy does, without the time to start one.

@@ -219,11 +219,14 @@ impl App {
                     });
                 });
             }
-            if c.hotkeys.iter().any(|h| status.refused.contains(&h.0)) {
+            let set = |a: &Action| c.hotkeys.iter().any(|h| h.0 == *a);
+            let taken = status.refused.iter().any(set).then_some("Yellow keys with Ctrl or Alt don't work, because another program already uses them.");
+            let deaf = (status.deaf && c.hotkeys.iter().any(|h| h.1.shared())).then_some("Yellow single keys don't work, because Windows doesn't let SiR Audio listen for them right now. It keeps trying.");
+            for why in [taken, deaf].into_iter().flatten() {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     glyph(ui, icons::WARN, 16.0, pal().warn);
-                    ui.label(RichText::new("The ones in yellow don't work, because another program already uses those keys.").size(13.0).color(pal().warn));
+                    ui.label(RichText::new(why).size(13.0).color(pal().warn));
                 });
             }
         });

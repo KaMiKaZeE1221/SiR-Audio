@@ -1,7 +1,7 @@
 //! Takes pictures of every page with made-up sound: `shots <folder> [filter]`.
 //! The window stays off the screen and never takes the focus.
 use eframe::egui::*;
-use sir_audio::config::{Action, DriverState, State, Target};
+use sir_audio::config::{Action, DriverState, Hotkey, State, Target};
 use sir_audio::params::*;
 use sir_audio::ui::{App, Page, Tab};
 use std::sync::{Arc, Mutex};
@@ -71,7 +71,11 @@ fn shots() -> Vec<Shot> {
     all.push(Shot {
         set: Box::new(|s| {
             s.status.lock().unwrap().refused = vec![Action::Mute(Target::Mic)];
-            s.edit(|c| c.lost_keys = vec![Action::Up(Target::Master)]);
+            s.status.lock().unwrap().deaf = true;
+            s.edit(|c| {
+                c.lost_keys = vec![Action::Up(Target::Master)];
+                c.bind(Action::Up(Target::Channel(2)), Some(Hotkey { ctrl: false, alt: false, shift: false, key: 0x6B }));
+            });
         }),
         ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
     });

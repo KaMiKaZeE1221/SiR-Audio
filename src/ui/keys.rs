@@ -80,7 +80,7 @@ impl App {
     /// The keys of one shortcut. Click to change them.
     pub(super) fn key_button(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, action: Action, width: f32) {
         let bound = c.hotkey(action);
-        let refused = bound.is_some() && status.refused.contains(&action);
+        let no_use = bound.and_then(|keys| status.no_use(action, keys));
         let waiting = self.capturing == Some(action);
         let id = ui.scope_id().with(("keys", action));
         let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
@@ -97,7 +97,7 @@ impl App {
         p.rect_filled(rect, rd(7.0), surface(ui, &r, rest));
         let (edge, ink) = match () {
             _ if waiting => (pal().accent, pal().accent),
-            _ if refused => (pal().warn, pal().warn),
+            _ if no_use.is_some() => (pal().warn, pal().warn),
             _ if bound.is_some() => (pal().edge, pal().text),
             _ => (pal().line, pal().faint),
         };
@@ -105,7 +105,7 @@ impl App {
         let clear = Rect::from_min_max(pos2(rect.right() - 28.0, rect.top()), rect.max).shrink(3.0);
         let show_clear = bound.is_some() && !waiting && ui.rect_contains_pointer(rect);
         let mut room = rect.shrink2(vec2(8.0, 0.0));
-        if refused {
+        if no_use.is_some() {
             icon(p, pos2(rect.left() + 15.0, rect.center().y), icons::WARN, 15.0, pal().warn);
             room.min.x += 18.0;
         }
@@ -128,8 +128,8 @@ impl App {
         }
         if waiting {
             r.on_hover_text("Press the keys you want, or Esc to cancel. Typing keys need Ctrl or Alt; number pad, function and media keys don't.");
-        } else if refused {
-            r.on_hover_text("Another program already uses these keys, so Windows won't let SiR Audio have them. Choose others, or close that program.");
+        } else if let Some(why) = no_use {
+            r.on_hover_text(why);
         } else {
             r.on_hover_text(action.label(&c.params));
         }
