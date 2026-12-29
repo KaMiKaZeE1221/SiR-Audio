@@ -169,8 +169,12 @@ mod tests {
         assert!(next(false).is_some());
         // Calm until something changes.
         assert!((0..20).all(|_| !w.tick(&state, Some(below))));
-        state.edit(|_| {});
-        assert!(w.tick(&state, Some(below)));
+        // Other tests draw meanwhile, and may say that theirs is moving.
+        assert!((0..20).any(|_| {
+            next(false);
+            state.edit(|_| {});
+            w.tick(&state, Some(below))
+        }));
         show(below, false);
         w.tick(&state, Some(below));
         assert_eq!(next(true), None);
