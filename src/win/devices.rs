@@ -1,6 +1,7 @@
 use crate::config::DefaultDevices;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{implement, Interface, Result, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -50,6 +51,26 @@ thread_local! {
 #[implement(IMMNotificationClient)]
 struct Bell;
 
+/// Tells Windows, once, where to announce changes. Windows keeps the address of
+/// the bell but does not keep the bell itself, so it must never go away: up to
+/// 0.6.0 it did, and the app crashed inside Windows at the next change.
+fn listen() -> Result<()> {
+    static LISTENING: Mutex<bool> = Mutex::new(false);
+    let mut listening = LISTENING.lock().unwrap_or_else(|e| e.into_inner());
+    if !*listening {
+        unsafe {
+            // Keeps COM up when the thread that asked first has ended.
+            CoIncrementMTAUsage()?;
+            let list: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let bell: IMMNotificationClient = Bell.into();
+            list.RegisterEndpointNotificationCallback(&bell)?;
+            std::mem::forget((list, bell));
+        }
+        *listening = true;
+    }
+    Ok(())
+}
+
 impl IMMNotificationClient_Impl for Bell_Impl {
     fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
         changed();
@@ -86,10 +107,8 @@ pub fn changes() -> u32 {
 /// asks again after a change. Others always get a fresh answer.
 pub fn remember() {
     let start = || -> Result<Known> {
-        let list = enumerator()?;
-        let bell: IMMNotificationClient = Bell.into();
-        unsafe { list.RegisterEndpointNotificationCallback(&bell)? };
-        Ok(Known { list, changes: changes(), since: Instant::now(), defaults: None, active: None, managers: [None, None] })
+        listen()?;
+        Ok(Known { list: enumerator()?, changes: changes(), since: Instant::now(), defaults: None, active: None, managers: [None, None] })
     };
     match start() {
         Ok(k) => KNOWN.with_borrow_mut(|known| *known = Some(k)),
@@ -271,4 +290,34 @@ pub fn sessions(capture: bool) -> Result<Vec<Session>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+static BELLS_GONE: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(test)]
+impl Drop for Bell {
+    fn drop(&mut self) {
+        BELLS_GONE.fetch_add(1, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The crash of 0.6.0: Windows still had the address of a bell that was gone.
+    #[test]
+    fn what_windows_calls_is_never_freed() {
+        // As when the mixer is switched off and on.
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                init_com();
+                remember();
+                assert!(KNOWN.with_borrow(Option::is_some), "not listening");
+                assert_eq!(defaults(), defaults());
+            }).join().unwrap();
+        }
+        assert_eq!(BELLS_GONE.load(Relaxed), 0);
+    }
 }

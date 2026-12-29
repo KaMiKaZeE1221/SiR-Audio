@@ -418,7 +418,7 @@ impl App {
                 }
             });
             caption(ui, match c.logging {
-                crate::log::Level::Off => "Nothing is written down.",
+                crate::log::Level::Off => "Nothing is written down, except the reason if the app crashes.",
                 crate::log::Level::Normal => "Starting and stopping, changes of devices and channels, and errors with their reason.",
                 crate::log::Level::Advanced => "Also every app, every attempt to move one, and timing. Choose this to track down a problem.",
             });

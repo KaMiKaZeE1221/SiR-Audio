@@ -6,6 +6,14 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
+## [0.6.1] - 2026-12-29
+
+### Fixed
+- **The app could crash about a second after it opened.** It asks Windows to announce changes of sound devices, but let go of the part that listens, so Windows could call something that was no longer there. 0.5.0 has the same fault.
+
+### Added
+- If the app ever crashes, the reason is written to its log, also for faults inside Windows, and also with the log switched off.
+
 ## [0.6.0] - 2026-12-29
 
 ### Added
@@ -16,6 +24,9 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 ### Changed
 - The dashboard works whether Windows calls your network private or public. The firewall rule still covers only this app and your local network. A rule from 0.5.0 is updated the next time you allow the dashboard, with one question from Windows.
 - The USB id of the app's sound devices is one build setting. Channels, app choices and defaults don't depend on it.
+
+### Known faults
+- **The app could crash about a second after it opened** (fixed in 0.6.1).
 
 ### Fixed
 - **Copying works.** Copy buttons for the dashboard's address and for presets, and pasting presets, never reached the Windows clipboard.
@@ -32,6 +43,7 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - Windows is asked about devices and apps far less often.
 
 ### Known faults
+- **The app could crash when a sound device came, went or changed** (fixed in 0.6.1).
 - The copy button for the dashboard's address didn't copy (fixed in 0.6.0).
 - The dashboard refused networks that Windows calls public (changed in 0.6.0).
 
