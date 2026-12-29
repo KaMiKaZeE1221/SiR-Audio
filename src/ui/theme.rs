@@ -396,6 +396,7 @@ pub fn look(t: Target, p: &Params) -> (&'static str, Color32) {
     match t {
         Target::Master => marked(&p.master_mark, icons::OUTPUT, pal().master),
         Target::Mic => marked(&p.mic_mark, icons::MIC, pal().mic),
+        Target::Voice(id) => p.voice(id).map_or((icons::MIC, pal().dim), |v| (icons::channel(&v.icon), rgb(v.color))),
         Target::Channel(id) => p.channel(id).map_or((icons::SOUND, pal().dim), |c| (icons::channel(&c.icon), rgb(c.color))),
     }
 }

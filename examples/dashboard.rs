@@ -1,5 +1,5 @@
 //! The dashboard with made-up sound, for looking at the page without opening a
-//! window. This PC only: `dashboard [port] [channels]`.
+//! window. This PC only: `dashboard [port] [channels] [mics]`.
 use sir_audio::remote;
 
 fn main() {
@@ -9,6 +9,7 @@ fn main() {
     let channels = args.next().unwrap_or(4) as usize;
     state.edit(|c| {
         c.params = sir_audio::demo::config(channels, false).params;
+        sir_audio::demo::add_mics(&mut c.params, args.next().unwrap_or(0) as usize);
         c.dashboard = remote::Settings { on: true, port };
     });
     sir_audio::demo::fill_status(&state);

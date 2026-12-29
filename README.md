@@ -8,6 +8,10 @@ An audio mixer for Windows. Give games, chat, music and anything else a channel 
 | --- | --- |
 | ![Channel with equalizer](docs/screenshots/channel.png) | ![Mic with noise cancellation](docs/screenshots/mic.png) |
 
+| Equalizer with 32 bands | A mic for a voice changer |
+| --- | --- |
+| ![The advanced equalizer](docs/screenshots/equalizer-advanced.png) | ![Setting up a voice changer](docs/screenshots/voice-changer.png) |
+
 | Themes, styles, icons and graphs | Shortcuts |
 | --- | --- |
 | ![Appearance](docs/screenshots/settings-appearance.png) | ![Shortcuts](docs/screenshots/settings-shortcuts.png) |
@@ -29,7 +33,7 @@ A remote control for the mixer, in the browser, with nothing to install on the p
 - **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 - **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
 - **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. The driver may ask for a restart, but nothing restarts by itself.
-- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.8.0.exe` in PowerShell.
+- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.9.0.exe` in PowerShell.
 
 Versions before 0.8.0 are source only. You can also [build it yourself](#build).
 
@@ -40,7 +44,9 @@ To remove it, use **Settings > Apps > Installed apps** in Windows. Apps get thei
 - As many channels as you like, each with its own name, icon, volume, mute, level meter and shortcuts. Drag apps between them.
 - Its own sound devices in Windows (SiR Game, SiR Mic and so on), with an optional driver.
 - ChatMix slider, and a streamer mode with a second set of faders for what your stream hears.
-- 10-band parametric equalizer per channel with live spectrum, bass/voice/treble sliders, presets you can save and share as text.
+- Up to eight more microphones, each with its own name, sources, volume, effects and shortcuts, and a guide for [voice changers](#more-microphones-and-voice-changers).
+- A quality of your choice for each of those devices, from 16-bit 44.1 kHz to 32-bit 192 kHz.
+- Parametric equalizer per channel and mic with live spectrum: 10 bands and bass/voice/treble sliders in Basic, 32 bands to draw a curve with in Advanced. Presets you can save and share as text.
 - Spatial audio, smart volume and volume boost.
 - Mic: AI noise cancellation with two engines and presets, noise gate, compressor, background and impact noise reduction, and hearing yourself. The mixer lists the apps that are using the mic. Channels have a lighter noise cancellation, a gate and a compressor.
 - Global keyboard shortcuts, tray icon, start with Windows, start minimized. Single keys on the number pad, function and media keys work as shortcuts without being taken from other programs.
@@ -61,6 +67,24 @@ With its own sound devices, every channel is an output in Windows. While the mix
 Without the driver there is another way. Windows can send each app to a chosen output, so SiR Audio sends your apps to a *spare* output (one you don't listen on), keeps it muted, records each app from there, processes it, and plays the mix on your headphones. When the mixer stops, each app gets back the output it had before.
 
 Windows only lets an app be put back while it is open. Apps you closed while the mixer was on are put back the next time you open them with SiR Audio running (the mixer can be off). The window lists the ones still waiting.
+
+### More microphones and voice changers
+
+In the mixer or the sidebar, choose **Add mic**. For a voice changer that lets you choose where it plays, SiR Audio adds a mic and an output for it:
+
+1. In the voice changer, choose **SiR Mic** as the microphone.
+2. In the voice changer, choose **To SiR Voice** as the output.
+3. In Discord or your game, choose **SiR Voice** as the microphone.
+
+For one that brings its own microphone, choose that as the source of the new mic. SiR Audio stops loops it can see. It can't look inside another program, so never let a voice changer record the mic that it feeds. Added mics need the sound device driver.
+
+### Sample rates
+
+The mixer runs at 48 kHz, because the noise cancellation only knows that rate and Windows mixes everything for your headphones anyway. Devices set to another rate are converted (`src/dsp/resample.rs`), which leaves everything up to 20 kHz alone, keeps artefacts about 100 dB down and adds 0.4 to 1.7 ms. Eight devices at 192 kHz take about 10% of one processor core, against 1% at 48 kHz.
+
+### The equalizer
+
+Advanced has 32 third-octave bands. Neighbouring filters overlap, so gains are solved for together until the sum passes through the points you set, and the graph shows the response of the filters that really run. Every band can still be moved, widened or made a shelf. Bands at 0 dB aren't computed. Twelve channels and nine mics with all 32 bands in use take about 12% of one core.
 
 ### Noise cancellation
 

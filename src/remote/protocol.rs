@@ -1,24 +1,29 @@
 //! What the page and the mixer say to each other. The page can only ask for what
 //! is listed in `Command`.
 use super::catalog::{self, APP, STRIP, VOICE};
-use crate::cards::{CardState, Key};
+use crate::cards::{CardState, Format, Key};
 use crate::config::{Ask, Config, DeviceRef, DriverState, Spot, State, Status, Target};
-use crate::engine::{MASTER_METER, MIC_METER, STREAM_METER};
+use crate::dsp::eq::Curve;
+use crate::engine::{MASTER_METER, MIC_METER, STREAM_METER, VOICE_METER};
 use crate::looks::*;
 use crate::params::*;
 use crate::presets::{built_in, Kind, Preset};
-use crate::ui::{icons, theme};
+use crate::ui::{icons, theme, voices};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A fader, as the page names it: `master`, `mic` or `c3`, with `s:` in front for
-/// the stream mix.
+/// A fader, as the page names it: `master`, `mic`, `c3` for a channel or `v4` for
+/// an added mic, with `s:` in front for the stream mix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
     target: Target,
     stream: bool,
+}
+
+fn number(name: &str, kind: char) -> Option<ChannelId> {
+    name.strip_prefix(kind)?.parse().ok()
 }
 
 impl<'de> Deserialize<'de> for Place {
@@ -28,7 +33,7 @@ impl<'de> Deserialize<'de> for Place {
         let target = match name {
             "master" => Some(Target::Master),
             "mic" => Some(Target::Mic),
-            _ => name.strip_prefix('c').and_then(|n| n.parse().ok()).map(Target::Channel),
+            _ => number(name, 'c').map(Target::Channel).or_else(|| number(name, 'v').map(Target::Voice)),
         };
         Ok(Self { target: target.ok_or_else(|| serde::de::Error::custom("no such fader"))?, stream })
     }
@@ -43,6 +48,7 @@ impl Place {
             Target::Master => Some(&mut p.stream_master),
             Target::Mic => Some(&mut p.mic.stream),
             Target::Channel(id) => p.channel_mut(id).map(|c| &mut c.strip.stream),
+            Target::Voice(id) => p.voice_mut(id).map(|v| &mut v.mic.stream),
         }
     }
 }
@@ -60,12 +66,13 @@ pub enum Effect {
     Sidetone,
 }
 
-/// Where a setting lives: the app itself, or a channel or the mic.
+/// Where a setting lives: the app itself, or a channel or a mic.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Home {
     App,
     Mic,
     Channel(ChannelId),
+    Voice(ChannelId),
 }
 
 impl<'de> Deserialize<'de> for Home {
@@ -74,7 +81,7 @@ impl<'de> Deserialize<'de> for Home {
         match s.as_str() {
             "app" => Some(Self::App),
             "mic" => Some(Self::Mic),
-            _ => s.strip_prefix('c').and_then(|n| n.parse().ok()).map(Self::Channel),
+            _ => number(&s, 'c').map(Self::Channel).or_else(|| number(&s, 'v').map(Self::Voice)),
         }
         .ok_or_else(|| serde::de::Error::custom("no such place"))
     }
@@ -101,13 +108,33 @@ pub enum Command {
     Mix { v: f32 },
     Run { v: bool },
     Fx { id: Place, k: Effect, v: bool },
-    Noise { v: String },
+    /// Without `id`, for SiR Mic.
+    Noise { v: String, id: Option<Home> },
     Preset { id: Place, kind: Kind, mine: bool, v: String },
     /// One setting from the table in `catalog`.
     Set { id: Home, k: String, v: Value },
     /// A card back to the standard, or `all` of a channel's or the mic's sound.
     Reset { id: Home, k: String },
     Band { id: Home, n: usize, on: bool, kind: BandKind, freq: f32, gain: f32, q: f32 },
+    /// The gains of several bands at once, as drawn with a finger.
+    Gains { id: Home, v: Vec<(usize, f32)> },
+    /// These bands back to 0 dB, at their own frequency and width.
+    Flat { id: Home, v: Vec<usize> },
+    /// The equalizer with 32 bands instead of the usual.
+    Mode { id: Home, v: bool },
+    /// The 32 bands once more from the ten.
+    Widen { id: Home },
+    /// One more mic, made from this source.
+    Addmic { from: String, changer: bool },
+    /// Adds a source to a mic, or takes it away.
+    Feed { id: Home, from: String, v: bool },
+    Feedlevel { id: Home, from: String, v: f32 },
+    Feedmute { id: Home, from: String, v: bool },
+    /// Whether a mic's page says how to set up a voice changer.
+    Guide { id: Home, v: bool },
+    /// Bit depth and sample rate of one of our devices, or of all others. Without
+    /// a value, a device goes along with those.
+    Quality { k: Option<String>, v: Option<(u8, u32)> },
     Save { id: Home, v: String },
     Forget { mic: bool, v: String },
     Add {},
@@ -152,6 +179,55 @@ pub fn apply(cmd: Command, state: &State) -> Result<(), &'static str> {
 }
 
 const PRESETS: usize = 200;
+const MOST_CHANNELS: &str = "48 channels is the most there can be.";
+const MOST_MICS: &str = "8 added mics is the most there can be.";
+
+/// What the page calls a source of a mic.
+fn feed_key(s: &Source) -> String {
+    match s {
+        Source::Sir => "sir".into(),
+        Source::Raw => "raw".into(),
+        Source::Own => "own".into(),
+        Source::Mic(id) => format!("v{id}"),
+        Source::Device(d) => format!("d:{}", d.id),
+    }
+}
+
+/// Only what is really there can be chosen.
+fn source(key: &str, status: &Status) -> Option<Source> {
+    Some(match key {
+        "sir" => Source::Sir,
+        "raw" => Source::Raw,
+        "own" => Source::Own,
+        _ => match key.strip_prefix("d:") {
+            Some(id) => Source::Device(status.inputs.iter().find(|d| d.id == id)?.clone()),
+            None => Source::Mic(number(key, 'v')?),
+        },
+    })
+}
+
+fn card_name(key: Key) -> String {
+    match key {
+        Key::Channel(id) => format!("c{id}"),
+        Key::Voice(id) => format!("v{id}"),
+        Key::Return(id) => format!("r{id}"),
+        Key::Mic => "mic".into(),
+        Key::Stream => "stream".into(),
+    }
+}
+
+fn card_key(s: &str, p: &Params) -> Option<Key> {
+    let voice = |k| number(s, k).filter(|id| p.voice(*id).is_some());
+    match s {
+        "mic" => Some(Key::Mic),
+        "stream" => Some(Key::Stream),
+        _ => number(s, 'c').filter(|id| p.channel(*id).is_some()).map(Key::Channel).or_else(|| voice('v').map(Key::Voice)).or_else(|| voice('r').map(Key::Return)),
+    }
+}
+
+fn voice_of(id: Home, p: &mut Params) -> Option<&mut Voice> {
+    if let Home::Voice(id) = id { p.voice_mut(id) } else { None }
+}
 
 /// A name without anything odd in it.
 fn tidy(s: &str, most: usize) -> Option<String> {
@@ -164,6 +240,7 @@ fn sound(id: Home, p: &mut Params) -> Option<&mut Eq> {
         Home::App => None,
         Home::Mic => Some(&mut p.mic.eq),
         Home::Channel(id) => p.channel_mut(id).map(|c| &mut c.strip.eq),
+        Home::Voice(id) => p.voice_mut(id).map(|v| &mut v.mic.eq),
     }
 }
 
@@ -187,17 +264,24 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
             c.running = v;
         }
         Command::Fx { id, k, v } => *effect(p, id.target, k)? = v,
-        Command::Noise { v } => p.mic.denoise = Denoise::PRESETS.iter().find(|d| d.0 == v)?.1,
+        Command::Noise { v, id } => {
+            let new = Denoise::PRESETS.iter().find(|d| d.0 == v)?.1;
+            match id {
+                None | Some(Home::Mic) => p.mic.denoise = new,
+                Some(id) => voice_of(id, p)?.mic.denoise = new,
+            }
+        }
         Command::Preset { id, kind, mine, v } => {
-            let mic = id.target == Target::Mic;
+            let mic = matches!(id.target, Target::Mic | Target::Voice(_));
             if kind.is_mic() != mic {
                 return None;
             }
             let list = if mine { c.presets.clone() } else { built_in(kind) };
             let eq = list.into_iter().find(|p| p.kind == kind && p.name == v)?.eq;
             match id.target {
-                Target::Mic => p.mic.eq = eq,
-                Target::Channel(id) => p.channel_mut(id)?.strip.eq = eq,
+                Target::Mic => p.mic.eq.load(eq),
+                Target::Channel(id) => p.channel_mut(id)?.strip.eq.load(eq),
+                Target::Voice(id) => p.voice_mut(id)?.mic.eq.load(eq),
                 Target::Master => return None,
             }
         }
@@ -206,6 +290,7 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 Home::App => catalog::set(&APP, c, &k, &v),
                 Home::Mic => catalog::set(&VOICE, &mut p.mic, &k, &v),
                 Home::Channel(id) => catalog::set(&STRIP, &mut p.channel_mut(id)?.strip, &k, &v),
+                Home::Voice(id) => catalog::set(&VOICE, &mut p.voice_mut(id)?.mic, &k, &v),
             };
             if !done {
                 return None;
@@ -219,8 +304,7 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
             (Home::App, "popup") => c.popup = Default::default(),
             (Home::App, k) => return catalog::reset(&APP, c, k).then_some(()),
             (_, "eq") => {
-                let eq = sound(id, p)?;
-                *eq = Eq { on: eq.on, ..Default::default() };
+                sound(id, p)?.flatten();
             }
             // Volumes stay: nobody wants a sudden 100%.
             (Home::Mic, "all") => p.mic = Mic { out: p.mic.out, stream: p.mic.stream, gain_db: p.mic.gain_db, ..Default::default() },
@@ -228,20 +312,87 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 let s = &mut p.channel_mut(id)?.strip;
                 *s = Strip { monitor: s.monitor, stream: s.stream, ..Default::default() };
             }
+            (Home::Voice(id), "all") => {
+                let m = &mut p.voice_mut(id)?.mic;
+                *m = Mic { out: m.out, stream: m.stream, gain_db: m.gain_db, ..Mic::plain() };
+            }
+            (Home::Voice(id), k) => return catalog::reset(&VOICE, &mut p.voice_mut(id)?.mic, k).then_some(()),
             (Home::Mic, k) => return catalog::reset(&VOICE, &mut p.mic, k).then_some(()),
             (Home::Channel(id), k) => return catalog::reset(&STRIP, &mut p.channel_mut(id)?.strip, k).then_some(()),
         },
         Command::Band { id, n, on, kind, freq, gain, q } => {
             let eq = sound(id, p)?;
             let within = |v: f32, r: std::ops::RangeInclusive<f32>| v.is_finite().then(|| v.clamp(*r.start(), *r.end()));
-            *eq.bands.get_mut(n)? = Band { on, kind, freq: within(freq, range::FREQ)?, gain: within(gain, range::BAND)?, q: within(q, range::WIDTH)? };
+            let wide = eq.advanced;
+            *eq.active_mut().get_mut(n)? = Band { on, kind, freq: within(freq, if wide { range::WIDE_FREQ } else { range::FREQ })?, gain: within(gain, range::BAND)?, q: within(q, range::WIDTH)? };
             eq.preset = "Custom".into();
+        }
+        Command::Gains { id, v } => {
+            let eq = sound(id, p)?;
+            for (n, gain) in v.into_iter().take(WIDE) {
+                let b = eq.active_mut().get_mut(n).filter(|_| gain.is_finite())?;
+                if b.kind.has_gain() {
+                    (b.gain, b.on) = (gain.clamp(*range::BAND.start(), *range::BAND.end()), true);
+                }
+            }
+            (eq.preset, eq.on) = ("Custom".into(), true);
+        }
+        Command::Flat { id, v } => {
+            let eq = sound(id, p)?;
+            let usual = if eq.advanced { wide_flat().to_vec() } else { Eq::default().bands.to_vec() };
+            for n in v.into_iter().take(WIDE) {
+                *eq.active_mut().get_mut(n)? = *usual.get(n)?;
+            }
+            eq.preset = "Custom".into();
+        }
+        Command::Mode { id, v } => sound(id, p)?.choose(v),
+        Command::Widen { id } => sound(id, p).filter(|e| e.advanced)?.widen_again(),
+        Command::Addmic { from, changer } => {
+            let from = source(&from, status).filter(|s| !matches!(s, Source::Mic(id) if p.voice(*id).is_none()))?;
+            let name = if changer { "Voice" } else { "Mic 2" };
+            let Some(id) = p.add_voice(name, from) else {
+                *why = MOST_MICS;
+                return None;
+            };
+            let v = p.voice_mut(id)?;
+            v.changer = changer;
+            if changer {
+                v.icon = "mask".into();
+            }
+        }
+        Command::Feed { id: Home::Voice(id), from, v } => {
+            if v {
+                let s = source(&from, status)?;
+                if let Some(problem) = p.feed_problem(id, &s) {
+                    *why = problem;
+                    return None;
+                }
+                p.voice_mut(id)?.feeds.push(Feed::new(s));
+            } else {
+                p.voice_mut(id)?.feeds.retain(|f| feed_key(&f.from) != from);
+            }
+        }
+        Command::Feedlevel { id, from, v } => voice_of(id, p)?.feeds.iter_mut().find(|f| feed_key(&f.from) == from)?.level.level = v.clamp(0.0, 1.0),
+        Command::Feedmute { id, from, v } => voice_of(id, p)?.feeds.iter_mut().find(|f| feed_key(&f.from) == from)?.level.mute = v,
+        Command::Guide { id, v } => voice_of(id, p)?.changer = v,
+        Command::Quality { k, v } => {
+            let new = v.map(|(bits, rate)| Format { bits, rate });
+            match k {
+                Some(k) => {
+                    let key = card_key(&k, p)?;
+                    if new.is_some_and(|f| f != f.valid(key.records())) {
+                        return None;
+                    }
+                    c.cards.set_format(key, new);
+                }
+                None => c.cards.format = new.filter(|f| *f == f.valid(false))?,
+            }
         }
         Command::Save { id, v } => {
             let name = tidy(&v, 40)?;
             let kind = match id {
                 Home::App => return None,
-                Home::Mic => Kind::Mic,
+                Home::Mic | Home::Voice(_) => Kind::Mic,
                 Home::Channel(CHAT) => Kind::Chat,
                 Home::Channel(MEDIA) => Kind::Media,
                 Home::Channel(_) => Kind::Game,
@@ -259,17 +410,30 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
         Command::Forget { mic, v } => c.presets.retain(|p| p.kind.is_mic() != mic || p.name != v),
         Command::Add {} => {
             if p.add_channel().is_none() {
-                *why = "48 channels is the most there can be.";
+                *why = MOST_CHANNELS;
                 return None;
             }
         }
         Command::Copy { id: Home::Channel(id) } => {
             if p.duplicate(id).is_none() {
-                *why = "48 channels is the most there can be.";
+                *why = MOST_CHANNELS;
+                return None;
+            }
+        }
+        Command::Copy { id: Home::Voice(id) } => {
+            p.voice(id)?;
+            if p.duplicate_voice(id).is_none() {
+                *why = MOST_MICS;
                 return None;
             }
         }
         Command::Move { id: Home::Channel(id), to } => p.move_channel(id, to),
+        Command::Move { id: Home::Voice(id), to } => p.move_voice(id, to),
+        Command::Remove { id: Home::Voice(id) } => {
+            p.voice(id)?;
+            c.remove_voice(id);
+        }
+        Command::Name { id: Home::Voice(id), v } => p.voice_mut(id)?.name = tidy(&v, 32)?,
         Command::Remove { id: Home::Channel(id) } => {
             p.channel(id)?;
             c.remove_channel(id);
@@ -283,7 +447,7 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 _ => return None,
             }
         }
-        Command::Copy { .. } | Command::Move { .. } | Command::Remove { .. } | Command::Name { .. } | Command::Side { .. } => return None,
+        Command::Feed { .. } | Command::Copy { .. } | Command::Move { .. } | Command::Remove { .. } | Command::Name { .. } | Command::Side { .. } => return None,
         Command::Icon { id, v } => {
             if v.as_ref().is_some_and(|v| !icons::CHOICES.iter().any(|c| c.0 == v)) {
                 return None;
@@ -292,12 +456,14 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 Target::Mic => p.mic_mark.icon = v,
                 Target::Master => p.master_mark.icon = v,
                 Target::Channel(id) => p.channel_mut(id)?.icon = v?,
+                Target::Voice(id) => p.voice_mut(id)?.icon = v?,
             }
         }
         Command::Color { id, v } => match id.target {
             Target::Mic => p.mic_mark.color = v,
             Target::Master => p.master_mark.color = v,
             Target::Channel(id) => p.channel_mut(id)?.color = v?,
+            Target::Voice(id) => p.voice_mut(id)?.color = v?,
         },
         Command::App { exe, v } => {
             let exe = exe.to_lowercase();
@@ -350,8 +516,8 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
 
 fn effect(p: &mut Params, t: Target, k: Effect) -> Option<&mut bool> {
     Some(match t {
-        Target::Mic => {
-            let m = &mut p.mic;
+        Target::Mic | Target::Voice(_) => {
+            let m = if let Target::Voice(id) = t { &mut p.voice_mut(id)?.mic } else { &mut p.mic };
             match k {
                 Effect::Denoise => &mut m.denoise.on,
                 Effect::Gate => &mut m.gate.on,
@@ -387,11 +553,13 @@ pub struct Cache {
     /// in there, so these are only sent when one of them changes.
     parts: Vec<(String, Arc<str>)>,
     edits: Option<u32>,
+    /// Working out the curve of 32 bands takes a moment, so it is kept.
+    curves: Vec<(String, Eq, Value)>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { at: None, state: "".into(), meters: "".into(), parts: Vec::new(), edits: None }
+        Self { at: None, state: "".into(), meters: "".into(), parts: Vec::new(), edits: None, curves: Vec::new() }
     }
 }
 
@@ -417,8 +585,14 @@ impl Cache {
             }
             let mut parts = vec![("app".to_string(), about_app(&c, &status, state))];
             if edits != self.edits {
-                parts.push(("mic".into(), about_sound(catalog::values(&VOICE, &c.params.mic), &c.params.mic.eq)));
-                parts.extend(c.params.channels.iter().map(|ch| (format!("c{}", ch.id), about_sound(catalog::values(&STRIP, &ch.strip), &ch.strip.eq))));
+                let mics = [("mic".to_string(), &c.params.mic)].into_iter().chain(c.params.voices.iter().map(|v| (format!("v{}", v.id), &v.mic)));
+                let all: Vec<_> = mics.map(|(id, m)| (id, catalog::values(&VOICE, m), &m.eq))
+                    .chain(c.params.channels.iter().map(|ch| (format!("c{}", ch.id), catalog::values(&STRIP, &ch.strip), &ch.strip.eq))).collect();
+                self.curves.retain(|k| all.iter().any(|a| a.0 == k.0));
+                for (id, values, eq) in all {
+                    let curve = self.curve(&id, eq);
+                    parts.push((id, about_sound(values, eq, curve)));
+                }
                 self.parts.retain(|old| parts.iter().any(|new| new.0 == old.0));
                 self.edits = edits;
             }
@@ -434,6 +608,26 @@ impl Cache {
             self.at = Some(Instant::now());
         }
         News { state: self.state.clone(), meters: self.meters.clone(), parts: self.parts.clone() }
+    }
+}
+
+/// Points of the curve sent for 32 bands, evenly spread over their octaves.
+const POINTS: usize = 192;
+
+impl Cache {
+    fn curve(&mut self, id: &str, eq: &Eq) -> Value {
+        if !eq.advanced {
+            return Value::Null;
+        }
+        if let Some(k) = self.curves.iter().find(|k| k.0 == id && k.1 == *eq) {
+            return k.2.clone();
+        }
+        let c = Curve::new(eq);
+        let at = |i: usize| 16.0 * 2f32.powf(((i as f32 + 0.5) / POINTS as f32 * WIDE as f32 - 0.5) / 3.0);
+        let v = json!({ "db": (0..POINTS).map(|i| (c.db(at(i).min(23_000.0)) as f64 * 100.0).round() / 100.0).collect::<Vec<_>>(), "top": round(c.top), "room": round(c.room) });
+        self.curves.retain(|k| k.0 != id);
+        self.curves.push((id.into(), eq.clone(), v.clone()));
+        v
     }
 }
 
@@ -458,21 +652,35 @@ fn picture(c: &Config, status: &Status) -> Value {
             "fx": { "denoise": s.denoise.on, "gate": s.gate.on, "compressor": s.compressor.on, "smart": s.smart.on, "spatial": s.spatial.on },
         })
     }).collect();
-    let m = &p.mic;
-    let noise = Denoise::PRESETS.iter().find(|n| Denoise { on: true, ..m.denoise } == n.1).map_or("Custom", |n| n.0);
-    let apps: Vec<_> = status.mic_apps.iter().filter(|a| a.active).map(|a| plain(&a.exe)).collect();
-    let mine = |mic: bool| -> Vec<Value> { c.presets.iter().filter(|p| p.kind.is_mic() == mic).map(|p| json!({ "kind": p.kind, "name": p.name })).collect() };
-    json!({
-        "t": "state",
-        "channels": channels,
-        "mic": {
-            "icon": theme::look(Target::Mic, p).0, "color": p.mic_mark.color,
+    let mic = |m: &Mic, voice: Option<ChannelId>| {
+        let noise = Denoise::PRESETS.iter().find(|n| Denoise { on: true, ..m.denoise } == n.1).map_or("Custom", |n| n.0);
+        let apps: Vec<_> = status.mic_apps.iter().filter(|a| a.active && a.voice == voice).map(|a| plain(&a.exe)).collect();
+        json!({
             "f": fader(&m.out), "s": fader(&m.stream), "apps": apps, "preset": m.eq.preset, "noise": noise,
             "fx": {
                 "denoise": m.denoise.on, "gate": m.gate.on, "compressor": m.compressor.on, "smart": m.smart.on,
                 "background": m.background.on, "impact": m.impact.on, "sidetone": m.sidetone.on,
             },
-        },
+        })
+    };
+    let mut own = mic(&p.mic, None);
+    own["icon"] = theme::look(Target::Mic, p).0.into();
+    own["color"] = json!(p.mic_mark.color);
+    let mics: Vec<_> = p.voices.iter().map(|v| {
+        let mut m = mic(&v.mic, Some(v.id));
+        m["id"] = format!("v{}", v.id).into();
+        m["name"] = v.name.clone().into();
+        m["icon"] = icons::channel(&v.icon).into();
+        m["color"] = json!(v.color);
+        m["warn"] = status.loops.contains_key(&v.id).into();
+        m
+    }).collect();
+    let mine = |mic: bool| -> Vec<Value> { c.presets.iter().filter(|p| p.kind.is_mic() == mic).map(|p| json!({ "kind": p.kind, "name": p.name })).collect() };
+    json!({
+        "t": "state",
+        "channels": channels,
+        "mic": own,
+        "mics": mics,
         "master": { "icon": theme::look(Target::Master, p).0, "color": p.master_mark.color, "f": fader(&p.master), "s": fader(&p.stream_master) },
         "mix": round(p.chatmix),
         "stream": p.streamer_mode,
@@ -482,8 +690,10 @@ fn picture(c: &Config, status: &Status) -> Value {
     })
 }
 
-fn about_sound(mut v: Map<String, Value>, eq: &Eq) -> Value {
-    v.insert("bands".into(), eq.bands.iter().map(|b| json!([b.on, b.kind, round(b.freq), round(b.gain), round(b.q)])).collect());
+fn about_sound(mut v: Map<String, Value>, eq: &Eq, curve: Value) -> Value {
+    v.insert("wide".into(), eq.advanced.into());
+    v.insert("curve".into(), curve);
+    v.insert("bands".into(), eq.active().iter().map(|b| json!([b.on, b.kind, round(b.freq), round(b.gain), round(b.q)])).collect());
     v.into()
 }
 
@@ -495,12 +705,8 @@ fn about_app(c: &Config, status: &Status, state: &State) -> Value {
     let list = |l: &[DeviceRef]| l.iter().map(|d| json!([d.id, d.name])).collect::<Vec<_>>();
     let chosen = |d: &Option<DeviceRef>| d.as_ref().map(|d| json!([d.id, d.name]));
     let d = &c.devices;
-    let cards: Map<String, Value> = c.wanted_cards().into_iter().map(|(key, name)| {
-        let id = match key {
-            Key::Channel(id) => format!("c{id}"),
-            Key::Mic => "mic".into(),
-            Key::Stream => "stream".into(),
-        };
+    let cards: Map<String, Value> = c.wanted_cards().into_iter().map(|(key, name, _)| {
+        let id = card_name(key);
         let at = match status.cards.get(&key) {
             _ if !c.running => json!("off"),
             Some(CardState::On) => json!("on"),
@@ -517,7 +723,12 @@ fn about_app(c: &Config, status: &Status, state: &State) -> Value {
         "own": own, "cards_on": c.cards.on, "cards": cards, "driver": status.driver == DriverState::Ready, "left": status.defaults_left,
         "problem": c.device_problem(own),
         "apps": status.apps.iter().map(|a| json!({ "exe": a.exe, "name": plain(&a.exe), "to": place(a.channel), "on": a.playing, "stuck": a.stuck })).collect::<Vec<_>>(),
-        "listeners": status.mic_apps.iter().map(|a| json!({ "name": plain(&a.exe), "on": a.active, "direct": a.direct })).collect::<Vec<_>>(),
+        "listeners": status.mic_apps.iter().map(|a| json!({ "name": plain(&a.exe), "on": a.active, "direct": a.direct, "mic": a.voice.map(|v| format!("v{v}")) })).collect::<Vec<_>>(),
+        "quality": {
+            "all": c.cards.format, "own": c.cards.formats.iter().map(|(k, f)| (card_name(*k), json!(f))).collect::<Map<_, _>>(),
+            "names": Format::rates(true).map(|r| json!([r, Format::rate_name(r)])).collect::<Vec<_>>(), "bits": Format::BITS, "speech": Format::SPEECH,
+        },
+        "mics": c.params.voices.iter().map(|v| (format!("v{}", v.id), about_mic(c, status, v))).collect::<Map<_, _>>(),
         "rest": place(c.catch_all), "learned": c.rules.len(),
         "spot": if let Spot::At(x, y) = c.popup.spot { json!([x, y]) } else { json!(null) },
         "screen": c.popup.screen, "screens": status.screens, "autostart": status.autostart,
@@ -533,6 +744,25 @@ fn about_app(c: &Config, status: &Status, state: &State) -> Value {
     v.into()
 }
 
+/// What an added mic is made from, and what goes on with it.
+fn about_mic(c: &Config, status: &Status, v: &Voice) -> Value {
+    let feeds: Vec<_> = v.feeds.iter().map(|f| {
+        let gone = match &f.from {
+            Source::Device(d) => !status.inputs.is_empty() && !status.inputs.iter().any(|i| i.id == d.id),
+            Source::Raw => c.devices.mic.is_none(),
+            _ => false,
+        };
+        json!({ "key": feed_key(&f.from), "name": voices::source_name(&f.from, c), "glyph": voices::source_glyph(&f.from), "v": round(f.level.level), "m": f.level.mute, "gone": gone })
+    }).collect();
+    let more: Vec<_> = voices::choices(c, status, v.id).into_iter()
+        .map(|(s, why)| json!([feed_key(&s), voices::source_name(&s, c), voices::source_glyph(&s), why])).collect();
+    json!({
+        "feeds": feeds, "more": more, "guide": v.changer, "own": v.has_own(), "treated": !v.feeds.is_empty() && v.feeds.iter().all(|f| f.from.treated()),
+        "loop": status.loops.get(&v.id).map(|e| voices::loop_text(e, &format!("SiR {}", v.name))),
+        "players": status.voice_players.get(&v.id).map(|p| p.iter().map(|e| plain(e)).collect::<Vec<_>>()),
+    })
+}
+
 fn plain(exe: &str) -> &str {
     if exe.to_lowercase().ends_with(".exe") { &exe[..exe.len() - 4] } else { exe }
 }
@@ -546,6 +776,9 @@ fn meters(p: &Params, state: &State) -> Value {
     };
     for (i, c) in p.channels.iter().enumerate() {
         put(format!("c{}", c.id), i);
+    }
+    for (i, v) in p.voices.iter().enumerate() {
+        put(format!("v{}", v.id), VOICE_METER + i);
     }
     put("mic".into(), MIC_METER);
     put("master".into(), MASTER_METER);
@@ -589,13 +822,14 @@ pub fn hello(d: &super::Device) -> Value {
         ("send", icons::SEND), ("card", icons::CARD), ("style", icons::STYLE), ("icons", icons::ICONS), ("update", icons::UPDATE), ("screen", icons::SCREEN),
         ("play", icons::PLAY), ("app", icons::APP), ("out", icons::LEFT_OUT), ("drop", icons::DROP), ("spare", icons::SPARE), ("phone", icons::PHONE),
         ("devices", icons::DEVICES), ("preset", icons::PRESET),
+        ("changer", icons::CHANGER), ("voice", icons::VOICE), ("quality", icons::QUALITY), ("loop", icons::LOOP), ("draw", icons::DRAW), ("select", icons::SELECT),
     ].into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
     json!({
         "t": "hello", "name": d.name, "view": d.view_only, "layout": d.layout, "version": env!("CARGO_PKG_VERSION"),
         "themes": themes, "styles": styles, "sets": sets, "bars": bars, "presets": kinds,
         "noise": Denoise::PRESETS.map(|n| n.0), "glyphs": glyphs,
         "strip": catalog::describe(&STRIP), "voice": catalog::describe(&VOICE), "app": catalog::describe(&APP),
-        "colors": COLORS, "choices": &icons::CHOICES[..],
+        "colors": COLORS, "most_mics": MAX_MICS, "choices": &icons::CHOICES[..],
         "bands": BandKind::ALL.map(|k| json!({ "id": k, "label": k.label(), "gain": k.has_gain() })),
     })
 }

@@ -148,6 +148,60 @@ struct TextValue {
     more: usize,
 }
 
+/// The quality Windows uses for a device: bits and rate.
+pub fn device_format(id: &str) -> Option<crate::format::Format> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVEFORMATEXTENSIBLE};
+    const GET_FORMAT_SLOT: usize = 4;
+    let id = HSTRING::from(id);
+    unsafe {
+        let (config, slots) = policy_config().ok()?;
+        let get: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut *mut WAVEFORMATEX) -> HRESULT = std::mem::transmute(*slots.add(GET_FORMAT_SLOT));
+        let mut found: *mut WAVEFORMATEX = std::ptr::null_mut();
+        get(config.as_raw(), PCWSTR(id.as_ptr()), 0, &mut found).ok().ok()?;
+        if found.is_null() {
+            return None;
+        }
+        let w = std::ptr::read_unaligned(found);
+        let bits = if w.wFormatTag == EXTENSIBLE && w.cbSize >= 22 { std::ptr::read_unaligned(found as *const WAVEFORMATEXTENSIBLE).Samples.wValidBitsPerSample } else { w.wBitsPerSample };
+        windows::Win32::System::Com::CoTaskMemFree(Some(found as *const c_void));
+        Some(crate::format::Format { bits: bits as u8, rate: w.nSamplesPerSec })
+    }
+}
+
+const EXTENSIBLE: u16 = 0xFFFE;
+
+/// Sets it, as the Advanced tab in the Sound window does. Only for our own
+/// devices, when Windows held on to a quality that they no longer have.
+pub fn set_device_format(id: &str, format: crate::format::Format) -> windows::core::Result<()> {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0};
+    const SET_FORMAT_SLOT: usize = 6;
+    const PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
+    const FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+    let wave = |container: u16, valid: u16, kind: GUID| WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: EXTENSIBLE,
+            nChannels: 2,
+            nSamplesPerSec: format.rate,
+            nAvgBytesPerSec: format.rate * 2 * container as u32 / 8,
+            nBlockAlign: 2 * container / 8,
+            wBitsPerSample: container,
+            cbSize: 22,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: valid },
+        dwChannelMask: 3,
+        SubFormat: kind,
+    };
+    let (device, mix) = (wave(if format.bits == 16 { 16 } else { 32 }, format.bits as u16, PCM), wave(32, 32, FLOAT));
+    let id = HSTRING::from(id);
+    unsafe {
+        let (config, slots) = policy_config()?;
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, *const WAVEFORMATEXTENSIBLE, *const WAVEFORMATEXTENSIBLE) -> HRESULT = std::mem::transmute(*slots.add(SET_FORMAT_SLOT));
+        set(config.as_raw(), PCWSTR(id.as_ptr()), &device, &mix).ok()
+    }
+}
+
 /// Renames a device, as its Properties page in the Sound window does. Only for
 /// our own devices.
 pub fn set_name(id: &str, name: &str) -> windows::core::Result<()> {

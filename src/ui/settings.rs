@@ -118,11 +118,23 @@ impl App {
                 });
             }
             ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_height(34.0);
+                ui.label(RichText::new("Quality").font(strong(14.5)));
+                super::channel::format_pick(ui, c, None, 230.0);
+                ui.label(RichText::new("For all that have none of their own below.").size(13.0).color(pal().dim));
+            });
+            caption(ui, "24-bit and 48 kHz is best for nearly everything. The mixer and the AI noise cancellation work at 48 kHz, so a higher rate is converted and adds no detail; it is there for programs that insist on one. The same goes for 32-bit. Lower ones save a little work. After a change, that device is gone from Windows for a moment, and an app that was using it may need a restart.");
+            ui.add_space(4.0);
             let channels = c.params.channels.iter().map(|ch| (CardKey::Channel(ch.id), icons::channel(&ch.icon), rgb(ch.color), ch.name.clone()));
             let rows: Vec<_> = channels.chain([{
                 let (glyph, color) = look(Target::Mic, &c.params);
                 (CardKey::Mic, glyph, color, "Mic".into())
-            }, (CardKey::Stream, icons::STREAM, pal().accent, "Stream mix".into())]).collect();
+            }, (CardKey::Stream, icons::STREAM, pal().accent, "Stream mix".into())]).chain(c.params.voices.iter().flat_map(|v| {
+                let (glyph, color) = look(Target::Voice(v.id), &c.params);
+                let own = v.has_own().then(|| (CardKey::Return(v.id), icons::CHANGER, color, format!("To {}", v.name)));
+                [Some((CardKey::Voice(v.id), glyph, color, v.name.clone())), own].into_iter().flatten()
+            })).collect();
             ui.spacing_mut().item_spacing.y = 2.0;
             for (key, glyph, color, name) in rows {
                 ui.horizontal(|ui| {
@@ -132,12 +144,16 @@ impl App {
                     let mut on = card_wanted(c, key);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Channels can't work without theirs.
-                        if key.records() {
+                        if matches!(key, CardKey::Mic | CardKey::Stream) {
                             switch(ui, &mut on, color, &format!("Sound device for {name}"));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             if on {
-                                card_line(ui, c, status, key);
+                                let w = (ui.available_width() * 0.45).clamp(120.0, 240.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    super::channel::format_pick(ui, c, Some(key), w);
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| card_line(ui, c, status, key));
+                                });
                             }
                         });
                     });
@@ -171,7 +187,7 @@ impl App {
                 line(ui.painter(), Rect::from_min_max(rect.min + vec2(32.0, 0.0), rect.max), Align::Min, text, plain(14.5), pal().text);
             };
             head(ui, ["", "Mute", "Volume up", "Volume down"]);
-            let targets: Vec<_> = [Target::Master, Target::Mic].into_iter().chain(c.params.channels.iter().map(|ch| Target::Channel(ch.id))).collect();
+            let targets: Vec<_> = [Target::Master, Target::Mic].into_iter().chain(c.params.channels.iter().map(|ch| Target::Channel(ch.id))).chain(c.params.voices.iter().map(|v| Target::Voice(v.id))).collect();
             for t in targets {
                 ui.horizontal(|ui| {
                     let (glyph, color) = look(t, &c.params);

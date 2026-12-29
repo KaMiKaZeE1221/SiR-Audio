@@ -66,6 +66,27 @@ pub fn config(channels: usize, long_names: bool) -> Config {
     c
 }
 
+/// Up to four added mics: one for a voice changer, a copy, one that is plugged
+/// in, and a mix. The first is what you get.
+pub fn add_mics(p: &mut Params, count: usize) -> ChannelId {
+    let webcam = DeviceRef { id: INPUTS[1].into(), name: INPUTS[1].into() };
+    let mut first = MIC;
+    for (name, icon, from) in [("Voice", "mask", Source::Own), ("Recording", "stage", Source::Sir), ("Webcam", "tv", Source::Device(webcam)), ("Podcast", "users", Source::Raw)].into_iter().take(count) {
+        let Some(id) = p.add_voice(name, from) else { break };
+        if first == MIC {
+            first = id;
+        }
+        let v = p.voice_mut(id).unwrap();
+        (v.icon, v.changer) = (icon.into(), name == "Voice");
+        v.mic.out.level = 0.8;
+        if name == "Podcast" {
+            v.feeds.push(Feed::new(Source::Mic(first)));
+            v.mic.denoise.on = true;
+        }
+    }
+    first
+}
+
 const OUTPUTS: [&str; 4] =
     ["Headphones (USB Audio Device)", "Monitor (High Definition Audio)", "CABLE Input (VB-Audio Virtual Cable)", "CABLE-A Input (VB-Audio Cable A)"];
 const INPUTS: [&str; 2] = ["Microphone (USB Microphone)", "Webcam (HD Camera)"];
@@ -89,8 +110,13 @@ pub fn fill_status(state: &State) {
     ]
     .map(app)
     .to_vec();
-    let user = |exe: &str, active, direct| MicApp { exe: exe.into(), active, direct };
+    let user = |exe: &str, active, direct| MicApp { exe: exe.into(), active, direct, voice: None };
     s.mic_apps = vec![user("Discord.exe", true, false), user("obs64.exe", true, true)];
+    s.voice_players.clear();
+    if let Some(v) = config.params.voices.iter().find(|v| v.has_own()) {
+        s.mic_apps.push(MicApp { voice: Some(v.id), ..user("Discord.exe", true, false) });
+        s.voice_players.insert(v.id, ["Voicemod.exe".to_string()].into());
+    }
     s.live = config.running;
     s.screens = vec![("one".into(), "Screen 1: 2560 × 1440, main".into()), ("two".into(), "Screen 2: 1920 × 1080".into())];
     for ask in std::mem::take(&mut *state.asks.lock().unwrap()) {
@@ -99,6 +125,7 @@ pub fn fill_status(state: &State) {
         }
     }
     let cards = if config.running && s.driver == DriverState::Ready { config.wanted_cards() } else { Vec::new() };
+    s.formats = cards.iter().map(|w| (w.0, w.2)).collect();
     s.card_ids = cards.iter().map(|w| (w.0, w.1.clone())).collect();
     s.cards = cards.into_iter().map(|w| (w.0, CardState::On)).collect();
     #[cfg(windows)]
@@ -129,6 +156,11 @@ fn icons() -> std::collections::HashMap<String, Option<Arc<AppIcon>>> {
     .collect()
 }
 
+/// What has to be brought to the engine from outside.
+pub fn feeds(voices: &[Voice]) -> Vec<(ChannelId, u64)> {
+    voices.iter().flat_map(|v| v.feeds.iter().map(|f| (v.id, &f.from))).filter(|(_, s)| !matches!(s, Source::Sir | Source::Mic(_))).map(|(id, s)| (id, s.key())).collect()
+}
+
 pub struct Synth {
     seed: u32,
     n: u64,
@@ -143,7 +175,7 @@ impl Default for Synth {
 
 impl Synth {
     /// Fills every channel and the mic with something that sounds alive.
-    pub fn fill(&mut self, engine: &mut Engine, ids: &[ChannelId], frames: usize) {
+    pub fn fill(&mut self, engine: &mut Engine, ids: &[ChannelId], feeds: &[(ChannelId, u64)], frames: usize) {
         engine.begin(frames);
         for (c, id) in ids.iter().map(Some).chain([None]).enumerate() {
             let buf = match id {
@@ -161,6 +193,10 @@ impl Synth {
                 buf[i * 2] = v;
                 buf[i * 2 + 1] = v * 0.9;
             }
+        }
+        for (id, key) in feeds {
+            let sound = engine.mic.clone();
+            engine.feed(*id, *key, |b| b.iter_mut().zip(&sound).for_each(|(b, s)| *b = *s));
         }
         self.n += frames as u64;
         engine.process();
@@ -182,8 +218,9 @@ pub fn start(state: Arc<State>) {
         loop {
             fill_status(&state);
             let ids: Vec<_> = state.peek(|c| c.params.channels.iter().map(|c| c.id).collect());
+            let feeds = feeds(&state.peek(|c| c.params.voices.clone()));
             while (done as f32) < start.elapsed().as_secs_f32() * 48_000.0 {
-                synth.fill(&mut engine, &ids, 480);
+                synth.fill(&mut engine, &ids, &feeds, 480);
                 done += 480;
             }
             std::thread::sleep(Duration::from_millis(10));

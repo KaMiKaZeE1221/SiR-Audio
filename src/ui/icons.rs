@@ -60,10 +60,16 @@ pub const DEVICES: &str = p::DEVICES;
 pub const MOVE: &str = p::ARROWS_OUT_CARDINAL;
 pub const RESIZE: &str = p::ARROW_DOWN_RIGHT;
 pub const PASTE: &str = p::CLIPBOARD_TEXT;
+pub const VOICE: &str = p::USER_SOUND;
+pub const CHANGER: &str = p::MASK_HAPPY;
+pub const LOOP: &str = p::REPEAT;
+pub const QUALITY: &str = p::WAVE_SINE;
+pub const DRAW: &str = p::PENCIL_LINE;
+pub const SELECT: &str = p::SELECTION;
 
 /// Offered for channels: the name saved in the settings, what it shows, and
 /// the icon itself.
-pub const CHOICES: [(&str, &str, &str); 36] = [
+pub const CHOICES: [(&str, &str, &str); 42] = [
     ("game", "Game controller", p::GAME_CONTROLLER),
     ("chat", "Speech bubbles", p::CHATS_CIRCLE),
     ("music", "Music notes", p::MUSIC_NOTES),
@@ -100,6 +106,12 @@ pub const CHOICES: [(&str, &str, &str); 36] = [
     ("home", "House", p::HOUSE),
     ("moon", "Moon", p::MOON),
     ("cat", "Cat", p::CAT),
+    ("mask", "Mask", p::MASK_HAPPY),
+    ("robot", "Robot", p::ROBOT),
+    ("ghost", "Ghost", p::GHOST),
+    ("alien", "Alien", p::ALIEN),
+    ("skull", "Skull", p::SKULL),
+    ("fire", "Fire", p::FIRE),
 ];
 
 pub fn channel(key: &str) -> &'static str {

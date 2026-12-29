@@ -4,7 +4,10 @@
 //! the part of the USB port, on 127.0.0.1; the separately installed usbip-win2
 //! driver plugs the cards into Windows, which then uses its own USB sound
 //! driver for them. Without that driver nothing here runs.
+use crate::dsp::resample::Resampler;
 use crate::dsp::ring::{self, Reader, Writer};
+pub use crate::format::Format;
+use crate::format::Shaped;
 use crate::params::ChannelId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -76,17 +79,24 @@ const BUFFER: usize = 960;
 const RETRY: Duration = Duration::from_secs(30);
 
 /// What a card is for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Key {
     Channel(ChannelId),
     Mic,
     Stream,
+    /// An added mic.
+    Voice(ChannelId),
+    /// The output that goes into it.
+    Return(ChannelId),
 }
+
+/// A card as it should be: what for, its name and its quality.
+pub type Wanted = (Key, String, Format);
 
 impl Key {
     /// Windows records from these and plays to the others.
     pub fn records(self) -> bool {
-        !matches!(self, Self::Channel(_))
+        !matches!(self, Self::Channel(_) | Self::Return(_))
     }
 
     /// Windows keeps a device's settings, and its name, by serial number. The
@@ -96,6 +106,8 @@ impl Key {
     /// It says nothing about the PC or its user, so two PCs can have the same
     /// ones: the cards never leave the PC they are on.
     ///
+    /// The quality isn't part of it: changing that must not make a new device.
+    ///
     /// The leading "2" belongs to the names: up to 0.3.1 the main name was
     /// "Speakers", and Windows would have kept it under the old serial numbers.
     fn serial(self, name: &str) -> String {
@@ -104,6 +116,8 @@ impl Key {
             Self::Channel(id) => ('C', id),
             Self::Mic => ('M', 0),
             Self::Stream => ('S', 0),
+            Self::Voice(id) => ('V', id),
+            Self::Return(id) => ('R', id),
         };
         format!("{OWNER}SIR{kind}{id:08X}{hash:08X}")
     }
@@ -118,6 +132,8 @@ impl Key {
             "SIRC" => Some(Self::Channel(number)),
             "SIRM" => Some(Self::Mic),
             "SIRS" => Some(Self::Stream),
+            "SIRV" => Some(Self::Voice(number)),
+            "SIRR" => Some(Self::Return(number)),
             _ => None,
         }
     }
@@ -130,6 +146,32 @@ pub struct Line {
     to_mixer: Mutex<Option<Writer>>,
     from_mixer: Mutex<Option<(Reader, Vec<f32>)>>,
 }
+
+/// One card's end of a line. Everything beyond it runs at 48 kHz.
+struct Plug {
+    line: Arc<Line>,
+    bits: u8,
+    /// Not needed at 48 kHz.
+    into: Option<Mutex<Resampler>>,
+    out_of: Option<Mutex<(Resampler, Vec<f32>)>>,
+    dither: Mutex<u32>,
+}
+
+impl Plug {
+    fn new(line: Arc<Line>, key: Key, format: Format) -> Self {
+        let other = format.rate != RATE;
+        Self {
+            line,
+            bits: format.bits,
+            into: (other && !key.records()).then(|| Mutex::new(Resampler::new(format.rate, RATE))),
+            out_of: (other && key.records()).then(|| Mutex::new((Resampler::new(RATE, format.rate), Vec::with_capacity(9600)))),
+            dither: Mutex::new(1),
+        }
+    }
+}
+
+/// What the mixer runs at.
+const RATE: u32 = 48_000;
 
 impl Line {
     /// What Windows plays into the card, for the mixer to read.
@@ -153,25 +195,56 @@ impl Line {
     }
 }
 
-/// The cards carry 24-bit samples in the top of 32 bits.
-impl Uac2Streams for Line {
+/// The cards carry samples of any size in the top of 32 bits.
+impl Uac2Streams for Plug {
     fn playback(&self, _frame: u64, samples: &[i32]) {
-        if let Some(w) = &mut *self.to_mixer.lock().unwrap() {
+        if let Some(w) = &mut *self.line.to_mixer.lock().unwrap() {
             const SCALE: f32 = 1.0 / 2_147_483_648.0;
-            for f in samples.chunks_exact(2) {
-                w.push(&[f[0] as f32 * SCALE, f[1] as f32 * SCALE]);
+            let frames = samples.chunks_exact(2).map(|f| [f[0] as f32 * SCALE, f[1] as f32 * SCALE]);
+            match &self.into {
+                None => frames.for_each(|f| w.push(&f)),
+                Some(r) => {
+                    let mut r = r.lock().unwrap();
+                    frames.for_each(|f| r.push(&f));
+                    r.drain(|f| w.push(&f));
+                }
             }
         }
     }
 
     fn capture(&self, _frame: u64, samples: &mut [i32]) {
         samples.fill(0);
-        if let Some((r, buf)) = &mut *self.from_mixer.lock().unwrap() {
+        if let Some((r, buf)) = &mut *self.line.from_mixer.lock().unwrap() {
             buf.clear();
             buf.resize(samples.len(), 0.0);
-            r.add_to(buf);
-            for (s, f) in samples.iter_mut().zip(buf) {
-                *s = ((f.clamp(-1.0, 1.0) * 8_388_607.0) as i32) << 8;
+            match &self.out_of {
+                None => r.add_to(buf),
+                Some(c) => {
+                    let (c, raw) = &mut *c.lock().unwrap();
+                    raw.clear();
+                    raw.resize(c.needs(samples.len() / 2) * 2, 0.0);
+                    r.add_to(raw);
+                    c.push(raw);
+                    c.fill(buf);
+                }
+            }
+            if self.bits == 16 {
+                // Two random numbers of up to half a step each: rounding then
+                // sounds like very faint hiss instead of distortion.
+                let mut seed = self.dither.lock().unwrap();
+                let mut random = || {
+                    *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (*seed >> 16) as f32 / 65_536.0 - 0.5
+                };
+                for (s, f) in samples.iter_mut().zip(buf) {
+                    // Real silence stays silent.
+                    let noise = if *f == 0.0 { 0.0 } else { random() + random() };
+                    *s = ((f.clamp(-1.0, 1.0) * 32_767.0 + noise).round().clamp(-32_768.0, 32_767.0) as i32) << 16;
+                }
+            } else {
+                for (s, f) in samples.iter_mut().zip(buf) {
+                    *s = ((f.clamp(-1.0, 1.0) * 8_388_607.0) as i32) << 8;
+                }
             }
         }
     }
@@ -205,6 +278,7 @@ pub enum CardState {
 
 struct Card {
     name: String,
+    format: Format,
     bus: String,
     port: u32,
 }
@@ -215,7 +289,7 @@ pub struct Cards {
     driver: Box<dyn Driver>,
     lines: Lines,
     plugged: BTreeMap<Key, Card>,
-    failed: BTreeMap<Key, (String, String, Instant)>,
+    failed: BTreeMap<Key, (String, Format, String, Instant)>,
     next: u32,
     /// Told after every change, before anything else happens.
     note: Box<dyn Fn(Vec<Plugged>) + Send>,
@@ -242,23 +316,23 @@ impl Cards {
 
     /// Does at most one slow thing per call, so the caller can stop in between.
     /// True if there is more to do.
-    pub fn step(&mut self, wanted: &[(Key, String)]) -> bool {
-        let name_of = |key: &Key| wanted.iter().find(|w| w.0 == *key).map(|w| &w.1);
-        self.failed.retain(|key, f| name_of(key) == Some(&f.0) && f.2.elapsed() < RETRY);
-        let stale = self.plugged.iter().find(|(key, card)| name_of(key) != Some(&card.name)).map(|(key, _)| *key);
+    pub fn step(&mut self, wanted: &[Wanted]) -> bool {
+        let look = |key: &Key| wanted.iter().find(|w| w.0 == *key).map(|w| (&w.1, w.2));
+        self.failed.retain(|key, f| look(key) == Some((&f.0, f.1)) && f.3.elapsed() < RETRY);
+        let stale = self.plugged.iter().find(|(key, card)| look(key) != Some((&card.name, card.format))).map(|(key, _)| *key);
         if let Some(key) = stale {
             self.unplug(key);
             return true;
         }
         let missing = wanted.iter().find(|w| !self.plugged.contains_key(&w.0) && !self.failed.contains_key(&w.0));
-        let Some((key, name)) = missing else { return false };
-        if let Err(why) = self.plug(*key, name) {
-            self.failed.insert(*key, (name.clone(), why, Instant::now()));
+        let Some((key, name, format)) = missing else { return false };
+        if let Err(why) = self.plug(*key, name, *format) {
+            self.failed.insert(*key, (name.clone(), *format, why, Instant::now()));
         }
         true
     }
 
-    fn plug(&mut self, key: Key, name: &str) -> Result<(), String> {
+    fn plug(&mut self, key: Key, name: &str, format: Format) -> Result<(), String> {
         let channels = |yes: bool| if yes { 2 } else { 0 };
         let config = Uac2Config {
             vendor_id: USB_ID.0,
@@ -267,7 +341,7 @@ impl Cards {
             manufacturer: "SiR Audio".into(),
             product: name.into(),
             serial: key.serial(name),
-            sample_rate: 48_000,
+            sample_rate: format.rate,
             playback_channels: channels(!key.records()),
             capture_channels: channels(key.records()),
             // What Windows shows as the main name.
@@ -278,11 +352,11 @@ impl Cards {
         };
         let bus = format!("1-{}", self.next);
         self.next += 1;
-        self.server.add(&bus, Arc::new(Uac2Device::new(config, self.lines.get(key))?));
+        self.server.add(&bus, Arc::new(Shaped::new(Uac2Device::new(config, Plug::new(self.lines.get(key), key, format))?, format.bits)));
         match self.driver.attach(self.server.port(), &bus) {
             Ok(port) => {
-                note!("Sound device added: {name}");
-                self.plugged.insert(key, Card { name: name.into(), bus, port });
+                note!("Sound device added: {name}, {}", format.name());
+                self.plugged.insert(key, Card { name: name.into(), format, bus, port });
                 self.tell();
                 Ok(())
             }
@@ -310,12 +384,12 @@ impl Cards {
         (self.note)(self.plugged.values().map(|c| Plugged { port: c.port, tcp, bus: c.bus.clone() }).collect());
     }
 
-    pub fn states(&self, wanted: &[(Key, String)]) -> BTreeMap<Key, CardState> {
-        wanted.iter().map(|(key, name)| {
-            let state = if self.plugged.get(key).is_some_and(|c| c.name == *name) {
+    pub fn states(&self, wanted: &[Wanted]) -> BTreeMap<Key, CardState> {
+        wanted.iter().map(|(key, name, format)| {
+            let state = if self.plugged.get(key).is_some_and(|c| c.name == *name && c.format == *format) {
                 CardState::On
             } else if let Some(f) = self.failed.get(key) {
-                CardState::Failed(f.1.clone())
+                CardState::Failed(f.2.clone())
             } else {
                 CardState::Starting
             };
@@ -341,7 +415,7 @@ pub fn unplug_left_behind(driver: &dyn Driver, left: &[Plugged]) {
     }
 }
 
-type Report = Arc<Mutex<(Vec<(Key, String)>, BTreeMap<Key, CardState>)>>;
+type Report = Arc<Mutex<(Vec<Wanted>, BTreeMap<Key, CardState>)>>;
 
 /// Runs `Cards` on its own thread, because the driver can take seconds.
 pub struct Keeper {
@@ -372,7 +446,7 @@ impl Keeper {
         Self { stop, report, thread: Some(thread) }
     }
 
-    pub fn want(&self, cards: Vec<(Key, String)>) {
+    pub fn want(&self, cards: Vec<Wanted>) {
         self.report.lock().unwrap().0 = cards;
     }
 
@@ -504,6 +578,21 @@ mod tests {
             self.read(at(&h, 32) as usize * 16);
         }
 
+        /// One transfer with packets of different sizes.
+        fn packets(&mut self, input: bool, ep: u32, sizes: &[usize], data: &[u8]) {
+            self.seq += 1;
+            let total: usize = sizes.iter().sum();
+            let mut b = be(&[1, self.seq, 0x10001, input as u32, ep, 0, total as u32, 0, sizes.len() as u32, 0]);
+            b.extend([0; 8]);
+            b.extend(data);
+            let mut at = 0;
+            for s in sizes {
+                b.extend(be(&[at, *s as u32, 0, 0]));
+                at += *s as u32;
+            }
+            self.s.write_all(&b).unwrap();
+        }
+
         fn record(&mut self) {
             self.submit(true, 2, 80 * 48, 80, [0; 8], &[]);
         }
@@ -545,11 +634,11 @@ mod tests {
         }
     }
 
-    fn all(list: &[(Key, &str)]) -> Vec<(Key, String)> {
-        list.iter().map(|(k, n)| (*k, n.to_string())).collect()
+    fn all(list: &[(Key, &str)]) -> Vec<Wanted> {
+        list.iter().map(|(k, n)| (*k, n.to_string(), Format::default())).collect()
     }
 
-    fn cards(f: &Fake, lines: &Lines, wanted: &[(Key, String)]) -> Cards {
+    fn cards(f: &Fake, lines: &Lines, wanted: &[Wanted]) -> Cards {
         let mut c = Cards::new(Box::new(f.clone()), lines.clone(), &[], Box::new(|_| {})).unwrap();
         while c.step(wanted) {}
         c
@@ -629,12 +718,266 @@ mod tests {
         assert!(tone(steady, 1700.0).0 < 0.005, "the muted channel is heard");
     }
 
+    /// Frames in each of the 80 packets of 10 ms.
+    fn shares(rate: u32) -> Vec<usize> {
+        (0..80).map(|k| ((k + 1) * rate / 8000 - k * rate / 8000) as usize).collect()
+    }
+
+    fn tone_at(sound: &[f32], hz: f32, rate: u32) -> (f32, f32) {
+        sound.chunks_exact(rate as usize / 100 * 2).map(|c| {
+            let left: Vec<f32> = c.chunks(2).map(|f| f[0]).collect();
+            let n = left.len() as f32;
+            let w = |i: usize| (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin_cos();
+            let (a, b) = left.iter().enumerate().fold((0.0, 0.0), |(a, b), (i, s)| (a + s * w(i).0 * 2.0 / n, b + s * w(i).1 * 2.0 / n));
+            let rest = left.iter().enumerate().map(|(i, s)| (s - a * w(i).0 - b * w(i).1).powi(2)).sum::<f32>() / n;
+            (a.hypot(b), rest.sqrt())
+        }).fold((9.0, 0.0), |a, b| (b.0.min(a.0), b.1.max(a.1)))
+    }
+
+    /// Real time, as Windows' driver would: every bit depth with every rate, to
+    /// the mixer and from it, all at the same time.
+    #[test]
+    fn every_format_works_both_ways() {
+        let (f, lines) = (Fake::default(), Lines::default());
+        let mut wanted: Vec<Wanted> = Vec::new();
+        for bits in Format::BITS {
+            for records in [false, true] {
+                for rate in Format::rates(records) {
+                    let id = wanted.len() as u32;
+                    wanted.push((if records { Key::Voice(id) } else { Key::Return(id) }, format!("SiR {id}"), Format { bits, rate }));
+                }
+            }
+        }
+        assert_eq!(wanted.len(), 27);
+        let _c = cards(&f, &lines, &wanted);
+        enum End {
+            Out(Reader),
+            In(Writer),
+        }
+        let mut all: Vec<_> = wanted.iter().enumerate().map(|(i, w)| {
+            let mut u = connect(&f, i);
+            // What Windows goes by.
+            let d = u.control([0x80, 6, 0, 2, 0, 0, 255, 0]);
+            let mut at = 0;
+            let (mut stream, mut seen) = (false, None);
+            while at + 2 < d.len() {
+                match d[at + 1] {
+                    4 => stream = d[at + 6] == 2,
+                    0x24 if stream && d[at + 2] == 2 => seen = Some((d[at + 4], d[at + 5])),
+                    _ => {}
+                }
+                at += d[at] as usize;
+            }
+            assert_eq!(seen, Some((if w.2.bits == 16 { 2 } else { 4 }, w.2.bits)));
+            assert_eq!(u.control([0xA1, 1, 0, 1, 0, clock(&d), 4, 0]), w.2.rate.to_le_bytes(), "{}", w.2.name());
+            let line = lines.get(w.0);
+            (u, if w.0.records() { End::In(line.recorded()) } else { End::Out(line.played()) }, w.2, Vec::new())
+        }).collect();
+        let start = Instant::now();
+        for block in 0..300usize {
+            for (u, end, format, got) in &mut all {
+                let (rate, size) = (format.rate, if format.bits == 16 { 2 } else { 4 });
+                let sizes: Vec<usize> = shares(rate).iter().map(|n| n * 2 * size).collect();
+                match end {
+                    End::Out(r) => {
+                        let n = rate as usize / 100;
+                        let data: Vec<u8> = (0..n).flat_map(|i| {
+                            let v = (std::f64::consts::TAU * 500.0 * (block * n + i) as f64 / rate as f64).sin() * 0.25;
+                            let s = if size == 2 { ((v * 32_767.0) as i16).to_le_bytes().to_vec() } else { ((v * 2_147_483_647.0) as i32).to_le_bytes().to_vec() };
+                            [s.clone(), s].concat()
+                        }).collect();
+                        u.packets(false, 1, &sizes, &data);
+                        if block >= 2 {
+                            u.played();
+                        }
+                        let at = got.len();
+                        got.resize(at + 960, 0.0);
+                        r.add_to(&mut got[at..]);
+                    }
+                    End::In(w) => {
+                        w.push(&sine(500.0, block, 0.25));
+                        let most = rate.div_ceil(8000) as usize * 2 * size;
+                        u.packets(true, 2, &[most; 80], &[]);
+                        if block >= 2 {
+                            let h = u.read(48);
+                            let data = u.read(at(&h, 24) as usize);
+                            u.read(at(&h, 32) as usize * 16);
+                            got.extend(data.chunks(size).map(|b| if size == 2 { i16::from_le_bytes(b.try_into().unwrap()) as f32 / 32_768.0 } else { i32::from_le_bytes(b.try_into().unwrap()) as f32 / 2_147_483_648.0 }));
+                        }
+                    }
+                }
+            }
+            std::thread::sleep((start + Duration::from_millis(10) * (block as u32 + 1)).saturating_duration_since(Instant::now()));
+        }
+        for (_, end, format, got) in &all {
+            let rate = if let End::In(_) = end { format.rate } else { RATE };
+            // The last second and a half.
+            let (level, rest) = tone_at(&got[got.len() - rate as usize * 3..], 500.0, rate);
+            let way = if let End::In(_) = end { "recorded" } else { "played" };
+            assert!((level - 0.25).abs() < 0.005 && rest < 0.006, "{} {way}: level {level}, anything else {rest}", format.name());
+        }
+    }
+
+    /// The id of the clock in a configuration.
+    fn clock(d: &[u8]) -> u8 {
+        let mut at = 0;
+        while at + 3 < d.len() {
+            if d[at + 1] == 0x24 && d[at + 2] == 0x0A {
+                return d[at + 3];
+            }
+            at += d[at] as usize;
+        }
+        panic!("no clock");
+    }
+
+    /// A device whose clock is off by `ppm`, for that long. Faster than real
+    /// time. Returns the greatest error against a clean tone in any 10 ms, and
+    /// how far off the pitch is, in millionths.
+    fn drift(rate: u32, records: bool, ppm: f64, minutes: usize) -> (f32, f64) {
+        let line = Arc::new(Line::default());
+        let plug = Plug::new(line.clone(), if records { Key::Voice(0) } else { Key::Return(0) }, Format { bits: 24, rate });
+        let device = rate as f64 * (1.0 + ppm / 1e6);
+        let seen_at = if records { rate } else { RATE };
+        let (mut w, mut r) = (records.then(|| line.recorded()), (!records).then(|| line.played()));
+        let (mut done, mut fed) = (0u64, 0u64);
+        let (mut worst, mut last, mut ups, mut frames, mut first_up) = (0.0f32, 0.0f32, 0u64, 0u64, 0u64);
+        let mut last_up = 0;
+        let wave = |n: u64, rate: u32| (std::f64::consts::TAU * ((n * 500) % rate as u64) as f64 / rate as f64).sin() * 0.25;
+        let mut out = vec![0.0f32; 960];
+        for step in 0..minutes * 6000 {
+            if let Some(w) = &mut w {
+                let b: Vec<f32> = (0..480).flat_map(|i| [wave(fed + i, RATE) as f32; 2]).collect();
+                fed += 480;
+                w.push(&b);
+            }
+            let until = ((step + 1) as f64 * device / 100.0) as u64;
+            let mut heard = Vec::new();
+            // Four lumps, as they come in.
+            for part in 1..=4 {
+                let to = done.max(until - (until - done) * (4 - part) / 4);
+                let n = (to - done) as usize;
+                if records {
+                    let mut s = vec![0i32; n * 2];
+                    plug.capture(0, &mut s);
+                    heard.extend(s.iter().map(|v| *v as f32 / 2_147_483_648.0));
+                } else {
+                    let s: Vec<i32> = (0..n as u64).flat_map(|i| [(wave(done + i, rate) * 2_147_483_647.0) as i32; 2]).collect();
+                    plug.playback(0, &s);
+                }
+                done = to;
+            }
+            if let Some(r) = &mut r {
+                out.fill(0.0);
+                r.add_to(&mut out);
+                heard.extend_from_slice(&out);
+            }
+            // Once it plays.
+            if step < 200 {
+                continue;
+            }
+            // The right speed takes half a minute to find.
+            for f in heard.chunks_exact(2).filter(|_| step >= 3000) {
+                frames += 1;
+                if last < 0.0 && f[0] >= 0.0 {
+                    first_up = if ups == 0 { frames } else { first_up };
+                    last_up = frames;
+                    ups += 1;
+                }
+                last = f[0];
+            }
+            let whole = seen_at as usize / 100 * 2;
+            if heard.len() >= whole {
+                worst = worst.max(tone_at(&heard[..whole], 500.0, seen_at).1);
+                worst = worst.max((tone_at(&heard[..whole], 500.0, seen_at).0 - 0.25).abs());
+            }
+        }
+        let hz = (ups - 1) as f64 * seen_at as f64 / (last_up - first_up) as f64;
+        (worst, (hz / 500.0 - 1.0) * 1e6)
+    }
+
+    fn drifts(minutes: usize) {
+        let mut jobs: Vec<_> = Vec::new();
+        for records in [false, true] {
+            for rate in Format::rates(records) {
+                jobs.extend([-300.0, 300.0].map(|ppm| (rate, records, ppm)));
+            }
+        }
+        let jobs = Mutex::new(jobs);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| loop {
+                    let Some((rate, records, ppm)) = jobs.lock().unwrap().pop() else { return };
+                    let (worst, off) = drift(rate, records, ppm, minutes);
+                    // The mixer hears a fast device's tone higher, and a fast device
+                    // hears the mixer's lower. Nobody else's clock is to blame.
+                    let want = if records { -ppm } else { ppm };
+                    println!("{rate} Hz, {ppm:+} ppm, {}: worst {worst:.4}, pitch off by {off:+.0} ppm", if records { "recorded" } else { "played" });
+                    assert!(worst < 0.006, "{rate} {records} {ppm}: {worst}");
+                    assert!((off - want).abs() < if minutes > 10 { 5.0 } else { 30.0 }, "{rate} {records} {ppm}: pitch {off}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn clocks_that_differ_never_cause_a_gap() {
+        drifts(1);
+    }
+
+    /// An hour for each rate: `cargo test --release an_hour -- --ignored`.
+    #[test]
+    #[ignore = "takes a few minutes"]
+    fn an_hour_with_clocks_that_differ() {
+        drifts(60);
+    }
+
+    #[test]
+    fn eight_devices_at_192_khz_are_affordable() {
+        for (rate, bits) in [(48_000, 24), (192_000, 32)] {
+            let make = |key| {
+                let line = Arc::new(Line::default());
+                (Plug::new(line.clone(), key, Format { bits, rate }), line)
+            };
+            let outs: Vec<_> = (0..4).map(|i| make(Key::Return(i))).map(|(p, l)| (p, l.played())).collect();
+            let ins: Vec<_> = (0..4).map(|i| make(Key::Voice(i))).map(|(p, l)| (p, l.recorded())).collect();
+            let (mut outs, mut ins) = (outs, ins);
+            let mut s = vec![1 << 20; rate as usize / 100 * 2];
+            let mut b = vec![0.0; 960];
+            let t = Instant::now();
+            for _ in 0..300 {
+                for (p, r) in &mut outs {
+                    p.playback(0, &s);
+                    r.add_to(&mut b);
+                }
+                for (p, w) in &mut ins {
+                    w.push(&b);
+                    p.capture(0, &mut s);
+                }
+            }
+            println!("8 devices at {rate} Hz: {:.1}% of one core", t.elapsed().as_secs_f32() / 3.0 * 100.0);
+        }
+    }
+
+    /// A new format is a new plug, but still the same device to Windows.
+    #[test]
+    fn a_new_format_replugs_one_card_and_keeps_its_serial() {
+        let (f, lines) = (Fake::default(), Lines::default());
+        let mut wanted = all(&[(Key::Channel(GAME), "SiR Game"), (Key::Mic, "SiR Mic")]);
+        let mut c = cards(&f, &lines, &wanted);
+        let serial = connect(&f, 1).text(3);
+        f.log.lock().unwrap().clear();
+        wanted[1].2 = Format { bits: 16, rate: 44_100 };
+        while c.step(&wanted) {}
+        assert_eq!(*f.log.lock().unwrap(), ["detach 2", "attach 2"]);
+        assert_eq!(connect(&f, 1).text(3), serial);
+    }
+
     /// Real time, all kinds at once, with more cards than most people will have.
     #[test]
     fn many_cards_record_and_play_together_without_dropouts() {
         let (f, lines) = (Fake::default(), Lines::default());
         let mut wanted = all(&[(Key::Mic, "SiR Mic"), (Key::Stream, "SiR Stream")]);
-        wanted.extend((0..12).map(|i| (Key::Channel(i), format!("SiR {i}"))));
+        wanted.extend((0..12).map(|i| (Key::Channel(i), format!("SiR {i}"), Format::default())));
         let _c = cards(&f, &lines, &wanted);
         let mut usb: Vec<Usb> = (0..14).map(|i| connect(&f, i)).collect();
         let mut to = [lines.get(Key::Mic).recorded(), lines.get(Key::Stream).recorded()];
@@ -727,7 +1070,7 @@ mod tests {
     #[test]
     fn no_two_cards_share_a_serial() {
         let mut all: Vec<String> = (0..2000).map(|i| Key::Channel(i).serial(&format!("SiR {i}"))).collect();
-        all.extend([Key::Mic.serial("SiR Mic"), Key::Stream.serial("SiR Mic"), Key::Channel(0).serial("SiR Mic")]);
+        all.extend([Key::Mic.serial("SiR Mic"), Key::Stream.serial("SiR Mic"), Key::Channel(0).serial("SiR Mic"), Key::Voice(0).serial("SiR Mic"), Key::Return(0).serial("SiR Mic")]);
         let n = all.len();
         all.sort();
         all.dedup();

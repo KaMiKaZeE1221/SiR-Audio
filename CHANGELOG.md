@@ -6,6 +6,22 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
+## [0.9.0] - 2026-12-29
+
+### Added
+- **More microphones of your own**, up to eight besides SiR Mic. Each shows up in Windows under its own name, such as "SiR Voice", and has its own icon, colour, volume, mute, shortcuts, level meter, equalizer and effects, and a list of the apps that use it. It can be made from SiR Mic, your microphone without any processing, another mic that is plugged in, another of your added mics, or a mix of up to six of them. SiR Mic stays the default microphone.
+- **A guide for voice changers.** Add a mic for one and SiR Audio also adds an output, "To SiR Voice", that only the voice changer plays into. The guide says what to choose in the voice changer and in Discord, and ticks off what it sees. Voice changers that bring a microphone of their own work too. You don't hear the result yourself unless you turn on "Hear yourself".
+- **Loops are blocked.** A mic can't be made from itself, not even by way of another one. If an app plays into a mic that it also records, that mic takes nothing from it and the app says why.
+- **The quality of each sound device**: 16, 24 or 32-bit at 44.1, 48, 96 or 192 kHz, and 16 kHz for microphones. One setting for all, and one of its own for any device that needs it. It stays at 24-bit and 48 kHz unless you change it. The mixer works at 48 kHz, so a higher rate adds no detail; it is there for programs that insist on one.
+- **An equalizer with 32 bands**, a third of an octave apart from 16 Hz to 20 kHz, for every channel and mic. Choose Advanced above the graph. Draw a curve across it, select a group and move it, type exact values, or use the arrow keys. The bands are worked out together, so what you hear is the curve you see. It starts out sounding like your Basic bands, and both are kept when you switch.
+- **Make room**, next to a warning when raised bands could make loud sounds distort: it turns the channel down by just as much as the curve needs.
+- All of this is on the dashboard too, in Advanced, with an equalizer made for fingers. Added mics can be tiles, and are in Basic while everything still fits.
+- Six more icons: mask, robot, ghost, alien, skull and fire.
+
+### Changed
+- Presets remember whether they were made in Basic or Advanced. Presets and settings from before are Basic and sound the same.
+- The sidebar lists microphones apart from channels.
+
 ## [0.8.0] - 2026-12-29
 
 ### Added

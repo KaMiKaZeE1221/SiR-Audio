@@ -1,5 +1,5 @@
 //! Saved settings, and the live copy every part of the app shares.
-use crate::cards::{CardState, Key, Plugged};
+use crate::cards::{CardState, Format, Key, Plugged, Wanted};
 use crate::engine::Shared;
 use crate::log::Level;
 use crate::looks::Looks;
@@ -37,6 +37,8 @@ pub enum Target {
     Master,
     Mic,
     Channel(ChannelId),
+    /// A mic that was added.
+    Voice(ChannelId),
 }
 
 /// "Speakers (2- USB Mic)" without the number, which Windows adds by itself
@@ -55,19 +57,22 @@ fn plain_name(name: &str) -> String {
 impl Devices {
     /// Finds devices again that Windows gave a new id, as it does for a USB
     /// device in another port. Only when there can be no doubt which one it is.
-    pub fn relink(&mut self, outputs: &[DeviceRef], inputs: &[DeviceRef]) -> bool {
+    /// `more` are inputs that added mics use.
+    pub fn relink<'a>(&'a mut self, outputs: &'a [DeviceRef], inputs: &'a [DeviceRef], more: Vec<&'a mut DeviceRef>) -> bool {
         let mut used: Vec<String> = [&self.output, &self.mic, &self.mic_out, &self.stream_out, &self.spare].into_iter().flatten().map(|d| d.id.clone()).collect();
+        
         let mut changed = false;
         let slots = [(&mut self.output, outputs), (&mut self.spare, outputs), (&mut self.mic_out, outputs), (&mut self.stream_out, outputs), (&mut self.mic, inputs)];
-        for (slot, list) in slots {
-            let Some(d) = slot else { continue };
+        let slots = slots.into_iter().filter_map(|(slot, list)| Some((slot.as_mut()?, list, false)));
+        for (d, list, shared) in slots.chain(more.into_iter().map(|d| (d, inputs, true))) {
             if list.iter().any(|l| l.id == d.id) {
                 continue;
             }
             let name = plain_name(&d.name);
             let mut same = list.iter().filter(|l| plain_name(&l.name) == name);
             if let (Some(found), None) = (same.next(), same.next()) {
-                if !used.contains(&found.id) {
+                // Several mics may use the same input.
+                if shared || !used.contains(&found.id) {
                     used.push(found.id.clone());
                     *d = found.clone();
                     changed = true;
@@ -94,6 +99,7 @@ impl Target {
             Self::Master => "Master".into(),
             Self::Mic => "Mic".into(),
             Self::Channel(id) => p.channel(id).map_or("Removed channel".into(), |c| c.name.clone()),
+            Self::Voice(id) => p.voice(id).map_or("Removed mic".into(), |v| v.name.clone()),
         }
     }
 
@@ -102,6 +108,7 @@ impl Target {
             Self::Master => Some(&mut p.master),
             Self::Mic => Some(&mut p.mic.out),
             Self::Channel(id) => p.channel_mut(id).map(|c| &mut c.strip.monitor),
+            Self::Voice(id) => p.voice_mut(id).map(|v| &mut v.mic.out),
         }
     }
 }
@@ -207,11 +214,26 @@ pub struct CardSettings {
     pub take_defaults: bool,
     /// Ours that the user made the Windows default with a button in here.
     pub chosen: BTreeSet<String>,
+    /// What all of them offer Windows, and those that differ.
+    pub format: Format,
+    pub formats: Vec<(Key, Format)>,
+}
+
+impl CardSettings {
+    pub fn format_of(&self, key: Key) -> Format {
+        self.formats.iter().find(|f| f.0 == key).map_or(self.format, |f| f.1)
+    }
+
+    /// `None` follows the setting for all.
+    pub fn set_format(&mut self, key: Key, format: Option<Format>) {
+        self.formats.retain(|f| f.0 != key);
+        self.formats.extend(format.map(|f| (key, f)));
+    }
 }
 
 impl Default for CardSettings {
     fn default() -> Self {
-        Self { on: true, mic: true, stream: true, plugged: Vec::new(), defaults: None, take_defaults: true, chosen: BTreeSet::new() }
+        Self { on: true, mic: true, stream: true, plugged: Vec::new(), defaults: None, take_defaults: true, chosen: BTreeSet::new(), format: Format::default(), formats: Vec::new() }
     }
 }
 
@@ -368,17 +390,39 @@ impl Config {
         }
         self.rules.retain(|_, r| *r != Some(id));
         self.hotkeys.retain(|(a, _)| a.target() != Some(Target::Channel(id)));
+        self.cards.set_format(Key::Channel(id), None);
+    }
+
+    /// The same for an added mic. Others that were mixed from it go on without.
+    pub fn remove_voice(&mut self, id: ChannelId) {
+        self.params.remove_voice(id);
+        self.hotkeys.retain(|(a, _)| a.target() != Some(Target::Voice(id)));
+        self.cards.set_format(Key::Voice(id), None);
+        self.cards.set_format(Key::Return(id), None);
     }
 
     /// The sound devices Windows should have while the mixer is on.
-    pub fn wanted_cards(&self) -> Vec<(Key, String)> {
+    pub fn wanted_cards(&self) -> Vec<Wanted> {
         let s = &self.cards;
         if !s.on {
             return Vec::new();
         }
         let extra = [(s.mic, Key::Mic, "SiR Mic"), (s.stream, Key::Stream, "SiR Stream")];
-        let channels = self.params.channels.iter().map(|c| (Key::Channel(c.id), format!("SiR {}", c.name.trim().chars().take(60).collect::<String>())));
-        channels.chain(extra.into_iter().filter(|e| e.0).map(|e| (e.1, e.2.to_string()))).collect()
+        let short = |n: &str| n.trim().chars().take(60).collect::<String>();
+        let mut all: Vec<Wanted> = self.params.channels.iter().map(|c| (Key::Channel(c.id), format!("SiR {}", short(&c.name))))
+            .chain(extra.into_iter().filter(|e| e.0).map(|e| (e.1, e.2.to_string())))
+            .map(|(key, name)| (key, name, s.format_of(key))).collect();
+        for v in &self.params.voices {
+            // Two mics with the same name couldn't be told apart in Discord.
+            let plain = format!("SiR {}", short(&v.name));
+            let taken = |n: &str| all.iter().any(|w| w.1.eq_ignore_ascii_case(n));
+            let name = if !taken(&plain) { plain } else { (2..).map(|n| format!("{plain} {n}")).find(|n| !taken(n)).unwrap_or_default() };
+            if v.has_own() {
+                all.push((Key::Return(v.id), format!("To {name}"), s.format_of(Key::Return(v.id))));
+            }
+            all.push((Key::Voice(v.id), name, s.format_of(Key::Voice(v.id))));
+        }
+        all
     }
 
     /// Switches the device for the mic or the stream mix on or off. Channels
@@ -387,7 +431,7 @@ impl Config {
         match key {
             Key::Mic => self.cards.mic = on,
             Key::Stream => self.cards.stream = on,
-            Key::Channel(_) => {}
+            Key::Channel(_) | Key::Voice(_) | Key::Return(_) => {}
         }
     }
 
@@ -417,7 +461,7 @@ impl Config {
         }
         untouched!(
             devices, guessed, running, rules, catch_all, presets, hotkeys, show_volume, popup, check_updates, close_to_tray, minimize_to_tray,
-            start_minimized, cards.on, cards.mic, cards.stream, cards.take_defaults, cards.chosen, logging, lost_keys, looks, dashboard,
+            start_minimized, cards.on, cards.mic, cards.stream, cards.take_defaults, cards.chosen, cards.format, cards.formats, logging, lost_keys, looks, dashboard,
         );
         *self = window;
     }
@@ -449,6 +493,9 @@ impl Config {
         // A typing key on its own would be useless for typing.
         let (good, bad): (Vec<_>, Vec<_>) = c.hotkeys.into_iter().partition(|h| h.1.allowed());
         c.hotkeys = good;
+        c.params.tidy();
+        c.cards.format = c.cards.format.valid(false);
+        c.cards.formats.iter_mut().for_each(|(key, f)| *f = f.valid(key.records()));
         c.lost_keys.extend(bad.into_iter().map(|h| h.0));
         Ok((c, old))
     }
@@ -575,6 +622,8 @@ pub struct MicApp {
     pub active: bool,
     /// Straight from the mic, so without any of our processing.
     pub direct: bool,
+    /// The added mic it uses, or none for SiR Mic and the mic itself.
+    pub voice: Option<ChannelId>,
 }
 
 /// What the audio side reports back to the window.
@@ -597,6 +646,12 @@ pub struct Status {
     /// The Windows device ids of those that are there.
     pub card_ids: BTreeMap<Key, String>,
     pub default_input: Option<String>,
+    /// Added mics whose own output is shut, with the app that would hear itself.
+    pub loops: BTreeMap<ChannelId, String>,
+    /// Apps that play into an added mic's own output.
+    pub voice_players: BTreeMap<ChannelId, BTreeSet<String>>,
+    /// What Windows really uses for each of our devices.
+    pub formats: BTreeMap<Key, Format>,
     /// The user has made something else the default in Windows meanwhile.
     pub defaults_left: bool,
     /// Keys pressed while a shortcut is being chosen, if Windows tells us
@@ -827,17 +882,19 @@ mod tests {
             ..Default::default()
         };
         let mut d = start.clone();
-        assert!(d.relink(&[dev("a", "Speakers (Card)"), dev("new", "Speakers (USB Mic)")], &[dev("m", "Microphone (3- USB Mic)")]));
+        let mut other = dev("old mic", "Microphone (USB Mic)");
+        assert!(d.relink(&[dev("a", "Speakers (Card)"), dev("new", "Speakers (USB Mic)")], &[dev("m", "Microphone (3- USB Mic)")], vec![&mut other]));
+        assert_eq!(other.id, "m", "an added mic that uses it too");
         assert_eq!((d.output.unwrap().id, d.spare.unwrap().id, d.mic.unwrap().id), ("a".into(), "new".into(), "m".into()));
         // Two that fit, something else, or nothing: left alone.
         for outs in [vec![dev("x", "Speakers (USB Mic)"), dev("y", "Speakers (3- USB Mic)")], vec![dev("x", "Headphones (USB Mic)")], vec![]] {
             let mut d = start.clone();
-            assert!(!d.relink(&outs, &[]));
+            assert!(!d.relink(&outs, &[], vec![]));
             assert_eq!(d, start);
         }
         // Never the one already in use for something else.
         let mut d = Devices { output: Some(dev("x", "Speakers (USB Mic)")), spare: Some(dev("gone", "Speakers (2- USB Mic)")), ..Default::default() };
-        assert!(!d.relink(&[dev("x", "Speakers (USB Mic)")], &[]));
+        assert!(!d.relink(&[dev("x", "Speakers (USB Mic)")], &[], vec![]));
         assert_eq!(plain_name("Speakers (7.1 Headset)"), "Speakers (7.1 Headset)");
     }
 
@@ -898,6 +955,7 @@ mod tests {
     fn keeps(new: &Value, old: &Value) -> bool {
         match (new, old) {
             (Value::Object(new), Value::Object(old)) => old.iter().all(|(k, v)| new.get(k).is_some_and(|n| keeps(n, v))),
+            (Value::Array(new), Value::Array(old)) => new.len() == old.len() && new.iter().zip(old).all(|(n, o)| keeps(n, o)),
             _ => same(new, old),
         }
     }
@@ -921,7 +979,7 @@ mod tests {
             assert!(keeps(&new["params"]["mic"][key], value), "mic {key}");
         }
         for key in ["devices", "running", "rules", "catch_all", "presets", "close_to_tray", "undo", "moved"] {
-            assert!(same(&new[key], &old[key]), "{key}");
+            assert!(keeps(&new[key], &old[key]), "{key}");
         }
         // The setting for the whine filter, now gone, is no problem either.
         let mut later = new.clone();
@@ -931,6 +989,48 @@ mod tests {
         assert_eq!(c.hotkey(Action::Mute(Target::Mic)), Some(KEYS));
         assert_eq!(c.hotkey(Action::MixRight).unwrap().key, 0x27);
         assert_eq!(c.channel_for("spotify.exe"), Some(AUX));
+    }
+
+    /// A file as 0.8.0 wrote it: all of it stays, and what is new is off.
+    #[test]
+    fn settings_from_0_8_0_lose_nothing() {
+        let text = include_str!("../tests/config-0.8.0.json");
+        let old: Value = serde_json::from_str(text).unwrap();
+        let (c, converted) = Config::read(text).unwrap();
+        assert!(!converted);
+        assert!(keeps(&serde_json::to_value(&c).unwrap(), &old));
+        assert!(c.params.voices.is_empty() && c.cards.format == Format::default() && c.cards.formats.is_empty());
+        let eqs: Vec<_> = c.params.channels.iter().map(|ch| &ch.strip.eq).chain([&c.params.mic.eq]).collect();
+        assert!(eqs.iter().all(|e| !e.advanced && !e.room && e.wide.is_none()));
+        assert!(c.presets.iter().all(|p| !p.eq.advanced));
+        // Windows sees the same devices, in the same quality.
+        let wanted = c.wanted_cards();
+        assert_eq!(wanted.len(), 8);
+        assert!(wanted.iter().all(|w| w.2 == Format::default() && matches!(w.0, Key::Channel(_) | Key::Mic | Key::Stream)));
+        // And back into a file and out of it again.
+        assert_eq!(Config::read(&serde_json::to_string(&c).unwrap()).unwrap().0, c);
+    }
+
+    #[test]
+    fn a_mic_brings_its_devices_and_takes_everything_along() {
+        let mut c = Config::default();
+        let usual = c.wanted_cards();
+        let id = c.params.add_voice("Voice", Source::Own).unwrap();
+        c.cards.set_format(Key::Voice(id), Some(Format { bits: 16, rate: 16_000 }));
+        c.bind(Action::Mute(Target::Voice(id)), Some(KEYS));
+        let all = c.wanted_cards();
+        assert_eq!(all[..usual.len()], usual[..]);
+        assert_eq!(all[usual.len()..], [(Key::Return(id), "To SiR Voice".into(), Format::default()), (Key::Voice(id), "SiR Voice".into(), Format { bits: 16, rate: 16_000 })]);
+        // Named like a channel, it still can be told apart.
+        c.params.voice_mut(id).unwrap().name = "game".into();
+        assert_eq!(c.wanted_cards().last().unwrap().1, "SiR game 2");
+        let (back, _) = Config::read(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        c.remove_voice(id);
+        assert_eq!(c.wanted_cards(), usual);
+        // Only the number stays taken, so that nothing old is mistaken for new.
+        c.params.next_id = Config::default().params.next_id;
+        assert_eq!(c, Config::default());
     }
 
     #[test]

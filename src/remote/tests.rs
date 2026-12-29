@@ -1,5 +1,6 @@
 //! Over a real connection to 127.0.0.1, as a phone would come in.
 use super::*;
+use crate::cards::{Format, Key};
 use crate::config::{Config, State};
 use crate::params::*;
 use std::io::{Read, Write};
@@ -554,4 +555,84 @@ fn new_devices_start_simple_and_older_ones_keep_what_they_had() {
     assert_eq!(layouts(&r), [Value::Null, serde_json::json!({ "mode": "basic" })]);
     assert_eq!(layouts(&Remote::new(Some(file.clone()))), layouts(&r));
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn mics_quality_and_32_bands_from_the_page() {
+    let state = crate::demo::state();
+    known(&state);
+    let ok = |t: &str| assert_eq!(put(&state, t), Ok(()), "{t}");
+    ok(r#"{"t":"addmic","from":"own","changer":true}"#);
+    ok(r#"{"t":"addmic","from":"sir","changer":false}"#);
+    let (a, b) = state.peek(|c| (c.params.voices[0].id, c.params.voices[1].id));
+    let say = |t: &str| put(&state, &t.replace("$a", &format!("v{a}")).replace("$b", &format!("v{b}")));
+    for t in [
+        r#"{"t":"feed","id":"$b","from":"$a","v":true}"#,
+        r#"{"t":"feed","id":"$a","from":"d:Webcam (HD Camera)","v":true}"#,
+        r#"{"t":"feedlevel","id":"$b","from":"$a","v":0.25}"#,
+        r#"{"t":"feedmute","id":"$b","from":"sir","v":true}"#,
+        r#"{"t":"feed","id":"$a","from":"own","v":false}"#,
+        r#"{"t":"level","id":"$a","v":0.5}"#,
+        r#"{"t":"mute","id":"s:$a","v":false}"#,
+        r#"{"t":"fx","id":"$a","k":"gate","v":true}"#,
+        r#"{"t":"set","id":"$a","k":"gain","v":3}"#,
+        r#"{"t":"noise","id":"$a","v":"Light"}"#,
+        r#"{"t":"name","id":"$a","v":"Robot"}"#,
+        r#"{"t":"icon","id":"$a","v":"robot"}"#,
+        r#"{"t":"color","id":"$a","v":[1,2,3]}"#,
+        r#"{"t":"guide","id":"$a","v":false}"#,
+        r#"{"t":"preset","id":"$a","kind":"Mic","mine":false,"v":"Flat"}"#,
+        r#"{"t":"quality","k":"$a","v":[16,16000]}"#,
+        r#"{"t":"quality","k":null,"v":[32,96000]}"#,
+        r#"{"t":"mode","id":"c0","v":true}"#,
+        r#"{"t":"gains","id":"c0","v":[[3,4.5],[4,99]]}"#,
+        r#"{"t":"band","id":"c0","n":31,"on":true,"kind":"Peak","freq":16,"gain":1,"q":2}"#,
+        r#"{"t":"move","id":"$b","to":0}"#,
+    ] {
+        assert_eq!(say(t), Ok(()), "{t}");
+    }
+    let c = state.get();
+    let v = c.params.voice(a).unwrap();
+    assert!(v.feeds.len() == 1 && matches!(&v.feeds[0].from, Source::Device(d) if d.name.starts_with("Webcam")) && !v.changer);
+    assert!(v.name == "Robot" && v.icon == "robot" && v.color == [1, 2, 3] && v.mic.out.level == 0.5 && !v.mic.stream.mute && v.mic.gate.on && v.mic.gain_db == 3.0 && v.mic.denoise.on);
+    let w = c.params.voice(b).unwrap();
+    assert!(w.feeds[0].level.mute && w.feeds[1].level.level == 0.25 && c.params.voices[0].id == b);
+    assert!(c.cards.format == Format { bits: 32, rate: 96_000 } && c.cards.format_of(Key::Voice(a)) == Format { bits: 16, rate: 16_000 });
+    let eq = &c.params.channel(0).unwrap().strip.eq;
+    let wide = eq.wide.as_ref().unwrap();
+    assert!(eq.advanced && wide[3].gain == 4.5 && wide[4].gain == *range::BAND.end() && wide[31].freq == 16.0 && eq.preset == "Custom");
+    // None of these may do anything.
+    for t in [
+        r#"{"t":"feed","id":"$a","from":"$b","v":true}"#,
+        r#"{"t":"feed","id":"$b","from":"$b","v":true}"#,
+        r#"{"t":"feed","id":"$a","from":"d:made up","v":true}"#,
+        r#"{"t":"feed","id":"c0","from":"sir","v":true}"#,
+        r#"{"t":"addmic","from":"v999","changer":false}"#,
+        r#"{"t":"quality","k":"c0","v":[16,16000]}"#,
+        r#"{"t":"quality","k":"v999","v":[16,48000]}"#,
+        r#"{"t":"quality","k":null,"v":[20,48000]}"#,
+        r#"{"t":"quality","k":null,"v":null}"#,
+        r#"{"t":"gains","id":"c0","v":[[32,1]]}"#,
+        r#"{"t":"flat","id":"c1","v":[10]}"#,
+        r#"{"t":"widen","id":"c1"}"#,
+        r#"{"t":"preset","id":"$a","kind":"Game","mine":false,"v":"Flat"}"#,
+        r#"{"t":"level","id":"v999","v":0.5}"#,
+        r#"{"t":"remove","id":"v999"}"#,
+    ] {
+        assert!(say(t).is_err(), "{t}");
+        assert!(state.get() == c, "{t}");
+    }
+    assert!(say(r#"{"t":"feed","id":"$a","from":"$b","v":true}"#).unwrap_err().contains("loop"));
+    while state.peek(|c| c.params.voices.len()) < MAX_MICS {
+        ok(r#"{"t":"addmic","from":"sir","changer":false}"#);
+    }
+    assert!(say(r#"{"t":"copy","id":"$a"}"#).unwrap_err().contains("most"));
+    assert_eq!(say(r#"{"t":"flat","id":"c0","v":[3,4,31]}"#), Ok(()));
+    assert_eq!(say(r#"{"t":"remove","id":"$a"}"#), Ok(()));
+    assert_eq!(say(r#"{"t":"quality","k":"c0","v":[16,44100]}"#), Ok(()));
+    assert_eq!(say(r#"{"t":"quality","k":"c0","v":null}"#), Ok(()));
+    state.peek(|c| {
+        assert!(c.params.voice(a).is_none() && c.cards.formats.is_empty());
+        assert!(c.params.channel(0).unwrap().strip.eq.wide.as_ref().unwrap()[31] == wide_flat()[31]);
+    });
 }

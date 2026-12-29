@@ -47,6 +47,13 @@ impl Writer {
 }
 
 impl Reader {
+    /// Everything there is, just as it was written.
+    pub fn take_all(&mut self, out: &mut Vec<f32>) {
+        while let Ok(f) = self.ring.pop() {
+            out.extend(f);
+        }
+    }
+
     /// Mix the next frames into `out` (interleaved stereo).
     pub fn add_to(&mut self, out: &mut [f32]) {
         let frames = out.len() / 2;

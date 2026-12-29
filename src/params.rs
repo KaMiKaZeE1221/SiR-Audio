@@ -1,5 +1,6 @@
 //! Every setting the user can change. This is what gets saved to disk and what
 //! the audio engine reads.
+use crate::config::DeviceRef;
 use serde::{Deserialize, Serialize};
 
 pub const BANDS: usize = 10;
@@ -14,6 +15,9 @@ pub const AUX: ChannelId = 3;
 /// Stands for the mic where a channel id is expected.
 pub const MIC: ChannelId = u32::MAX;
 pub const MAX_CHANNELS: usize = 48;
+/// Microphones besides SiR Mic, and what one of them can be mixed from.
+pub const MAX_MICS: usize = 8;
+pub const MAX_FEEDS: usize = 6;
 
 /// How far each setting goes, in the window and on the dashboard.
 pub mod range {
@@ -21,6 +25,8 @@ pub mod range {
     type R = RangeInclusive<f32>;
     pub const PART: R = 0.0..=1.0;
     pub const FREQ: R = 20.0..=20_000.0;
+    /// The same with 32 bands.
+    pub const WIDE_FREQ: R = 16.0..=20_000.0;
     /// Of one band, up and down.
     pub const BAND: R = -18.0..=18.0;
     pub const WIDTH: R = 0.2..=12.0;
@@ -84,7 +90,99 @@ pub struct Eq {
     pub bass: f32,
     pub voice: f32,
     pub treble: f32,
+    /// Of the mode in use.
     pub preset: String,
+    /// 32 bands instead of the ten above. Each mode keeps its own curve.
+    pub advanced: bool,
+    /// Made from the ten when they are first asked for.
+    pub wide: Option<Box<[Band; WIDE]>>,
+    /// The preset of the mode that isn't in use.
+    pub other_preset: String,
+    /// Turns everything down by as much as the highest point is up.
+    pub room: bool,
+}
+
+/// Bands in the advanced equalizer: the usual third octaves, 16 Hz to 20 kHz.
+pub const WIDE: usize = 32;
+pub const WIDE_FREQS: [f32; WIDE] = [
+    16.0, 20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0,
+    630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10_000.0, 12_500.0, 16_000.0, 20_000.0,
+];
+pub const WIDE_Q: f32 = 2.6;
+
+pub fn wide_flat() -> Box<[Band; WIDE]> {
+    let mut w = WIDE_FREQS.map(|freq| Band { on: true, kind: BandKind::Peak, freq, gain: 0.0, q: WIDE_Q });
+    // Everything above the last one goes along with it.
+    (w[WIDE - 1].kind, w[WIDE - 1].q) = (BandKind::HighShelf, 0.7);
+    Box::new(w)
+}
+
+impl Eq {
+    /// The bands of the mode in use.
+    pub fn active(&self) -> &[Band] {
+        match &self.wide {
+            Some(w) if self.advanced => &w[..],
+            _ => &self.bands,
+        }
+    }
+
+    pub fn active_mut(&mut self) -> &mut [Band] {
+        match &mut self.wide {
+            Some(w) if self.advanced => &mut w[..],
+            _ => &mut self.bands,
+        }
+    }
+
+    /// Changes the mode. The first time, the 32 bands take over the sound of the
+    /// ten; after that each has its own curve.
+    pub fn choose(&mut self, advanced: bool) {
+        if self.advanced == advanced {
+            return;
+        }
+        if advanced && self.wide.is_none() {
+            self.wide = Some(crate::dsp::eq::widened(self));
+            self.other_preset = self.preset.clone();
+        } else {
+            std::mem::swap(&mut self.preset, &mut self.other_preset);
+        }
+        self.advanced = advanced;
+    }
+
+    /// The 32 bands once more from the ten.
+    pub fn widen_again(&mut self) {
+        self.wide = Some(crate::dsp::eq::widened(self));
+        self.preset = self.other_preset.clone();
+    }
+
+    /// Takes over a preset, in the mode it was made in. The curve of the other
+    /// mode stays, and so does making room.
+    pub fn load(&mut self, from: Eq) {
+        if self.advanced != from.advanced {
+            std::mem::swap(&mut self.preset, &mut self.other_preset);
+        }
+        (self.on, self.preset, self.advanced) = (from.on, from.preset, from.advanced);
+        if from.advanced {
+            self.wide = Some(from.wide.unwrap_or_else(wide_flat));
+        } else {
+            (self.bands, self.bass, self.voice, self.treble) = (from.bands, from.bass, from.voice, from.treble);
+        }
+    }
+
+    /// Flattens the mode in use.
+    pub fn flatten(&mut self) {
+        if self.advanced {
+            self.wide = Some(wide_flat());
+        } else {
+            let usual = Eq::default();
+            (self.bands, self.bass, self.voice, self.treble) = (usual.bands, 0.0, 0.0, 0.0);
+        }
+        self.preset = "Flat".into();
+    }
+
+    fn tidy(&mut self) {
+        let good = |b: &Band| b.freq.is_finite() && b.gain.is_finite() && b.q.is_finite();
+        self.advanced &= self.wide.as_ref().is_some_and(|w| w.iter().all(good));
+    }
 }
 
 pub const DEFAULT_FREQS: [f32; BANDS] =
@@ -98,7 +196,7 @@ impl Default for Eq {
         bands[0].q = 0.7;
         bands[BANDS - 1].kind = BandKind::HighShelf;
         bands[BANDS - 1].q = 0.7;
-        Self { on: true, bands, bass: 0.0, voice: 0.0, treble: 0.0, preset: "Flat".into() }
+        Self { on: true, bands, bass: 0.0, voice: 0.0, treble: 0.0, preset: "Flat".into(), advanced: false, wide: None, other_preset: "Flat".into(), room: false }
     }
 }
 
@@ -301,6 +399,86 @@ impl Default for Mic {
     }
 }
 
+/// Where an added mic gets sound from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    /// SiR Mic, just as apps hear it.
+    Sir,
+    /// The microphone you speak into, untouched.
+    Raw,
+    /// What apps play into this mic's own output: a voice changer, usually.
+    Own,
+    /// Another added mic, as apps hear it.
+    Mic(ChannelId),
+    /// Any other microphone, or a voice changer's own.
+    Device(DeviceRef),
+}
+
+impl Source {
+    /// A number that stands for it where comparing names would take too long.
+    pub fn key(&self) -> u64 {
+        match self {
+            Self::Sir => 0,
+            Self::Raw => 1,
+            Self::Own => 2,
+            Self::Mic(id) => 1 << 32 | *id as u64,
+            Self::Device(d) => d.id.bytes().fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3)) | 1 << 63,
+        }
+    }
+
+    /// Comes with noise cancellation of its own, so it is never done twice.
+    pub fn treated(&self) -> bool {
+        matches!(self, Self::Sir | Self::Mic(_))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Feed {
+    pub from: Source,
+    #[serde(default)]
+    pub level: Fader,
+}
+
+impl Feed {
+    pub fn new(from: Source) -> Self {
+        Self { from, level: Fader::default() }
+    }
+}
+
+/// A microphone that was added: "SiR" and its name in Windows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Voice {
+    /// Counted together with the channels, so no two things share one.
+    pub id: ChannelId,
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub color: [u8; 3],
+    #[serde(default)]
+    pub feeds: Vec<Feed>,
+    /// The same effects as SiR Mic has.
+    #[serde(default)]
+    pub mic: Mic,
+    /// Made for a voice changer, so its page says how to set that up.
+    #[serde(default)]
+    pub changer: bool,
+}
+
+impl Voice {
+    /// Has an output in Windows for a voice changer to play into.
+    pub fn has_own(&self) -> bool {
+        self.feeds.iter().any(|f| f.from == Source::Own)
+    }
+}
+
+impl Mic {
+    /// Everything off, and not in the stream mix: SiR Mic is there already.
+    pub fn plain() -> Self {
+        Self { denoise: Denoise { on: false, ..Default::default() }, stream: Fader { mute: true, ..Default::default() }, ..Default::default() }
+    }
+}
+
 /// Which end of ChatMix a channel belongs to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -361,6 +539,8 @@ pub struct Params {
     /// -1 = only the left side, 0 = both, 1 = only the right side
     pub chatmix: f32,
     pub channels: Vec<Channel>,
+    /// Added mics.
+    pub voices: Vec<Voice>,
     pub next_id: ChannelId,
     pub mic: Mic,
     pub mic_mark: Mark,
@@ -380,6 +560,7 @@ impl Default for Params {
                 Channel::new(MEDIA, "Media", "music", COLORS[2], Side::None),
                 Channel::new(AUX, "Aux", "aux", COLORS[3], Side::None),
             ],
+            voices: Vec::new(),
             next_id: 4,
             mic: Mic::default(),
             mic_mark: Mark::default(),
@@ -399,17 +580,123 @@ impl Params {
 
     fn take_id(&mut self) -> ChannelId {
         // Holds even if a hand-edited file has the counter wrong.
-        let id = self.channels.iter().map(|c| c.id + 1).max().unwrap_or(0).max(self.next_id);
+        let id = self.channels.iter().map(|c| c.id).chain(self.voices.iter().map(|v| v.id)).map(|id| id + 1).max().unwrap_or(0).max(self.next_id);
         self.next_id = id + 1;
         id
     }
 
     fn free_name(&self, wanted: &str) -> String {
-        let taken = |n: &str| self.channels.iter().any(|c| c.name.eq_ignore_ascii_case(n));
+        let names = || self.channels.iter().map(|c| c.name.as_str()).chain(self.voices.iter().map(|v| v.name.as_str())).chain(["Mic", "Stream"]);
+        let taken = |n: &str| names().any(|c| c.trim().eq_ignore_ascii_case(n));
         if !taken(wanted) {
             return wanted.into();
         }
         (2..).map(|n| format!("{wanted} {n}")).find(|n| !taken(n)).unwrap_or_default()
+    }
+
+    fn free_color(&self) -> [u8; 3] {
+        let uses = |c: &[u8; 3]| self.channels.iter().map(|x| x.color).chain(self.voices.iter().map(|x| x.color)).filter(|x| x == c).count();
+        COLORS.into_iter().min_by_key(uses).unwrap_or(COLORS[0])
+    }
+
+    pub fn voice(&self, id: ChannelId) -> Option<&Voice> {
+        self.voices.iter().find(|v| v.id == id)
+    }
+
+    pub fn voice_mut(&mut self, id: ChannelId) -> Option<&mut Voice> {
+        self.voices.iter_mut().find(|v| v.id == id)
+    }
+
+    /// A mic that passes on SiR Mic until something else is chosen.
+    pub fn add_voice(&mut self, name: &str, from: Source) -> Option<ChannelId> {
+        if self.voices.len() >= MAX_MICS {
+            return None;
+        }
+        let id = self.take_id();
+        let voice = Voice { id, name: self.free_name(name), icon: "voice".into(), color: self.free_color(), feeds: vec![Feed::new(from)], mic: Mic::plain(), changer: false };
+        self.voices.push(voice);
+        Some(id)
+    }
+
+    pub fn duplicate_voice(&mut self, id: ChannelId) -> Option<ChannelId> {
+        let at = self.voices.iter().position(|v| v.id == id)?;
+        if self.voices.len() >= MAX_MICS {
+            return None;
+        }
+        let mut copy = self.voices[at].clone();
+        copy.id = self.take_id();
+        copy.name = self.free_name(&copy.name);
+        let new = copy.id;
+        self.voices.insert(at + 1, copy);
+        Some(new)
+    }
+
+    pub fn move_voice(&mut self, id: ChannelId, to: usize) {
+        if let Some(from) = self.voices.iter().position(|v| v.id == id) {
+            let v = self.voices.remove(from);
+            self.voices.insert(to.min(self.voices.len()), v);
+        }
+    }
+
+    /// Whether the sound of `from` is part of the mic `id`, directly or through
+    /// others. A mic is part of itself.
+    pub fn hears(&self, id: ChannelId, from: ChannelId) -> bool {
+        let (mut todo, mut seen) = (vec![id], Vec::new());
+        while let Some(id) = todo.pop() {
+            if id == from {
+                return true;
+            }
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            let feeds = self.voice(id).into_iter().flat_map(|v| &v.feeds);
+            todo.extend(feeds.filter_map(|f| if let Source::Mic(id) = f.from { Some(id) } else { None }));
+        }
+        false
+    }
+
+    /// Why a mic can't have this source, if it can't.
+    pub fn feed_problem(&self, id: ChannelId, from: &Source) -> Option<&'static str> {
+        let v = self.voice(id)?;
+        if v.feeds.iter().any(|f| f.from == *from) {
+            return Some("That is one of its sources already.");
+        }
+        if v.feeds.len() >= MAX_FEEDS {
+            return Some("A mic can be mixed from six sources at most.");
+        }
+        match from {
+            Source::Mic(other) if self.voice(*other).is_none() => Some("That mic is gone."),
+            Source::Mic(other) if self.hears(*other, id) => Some("It would hear itself, in a loop."),
+            _ => None,
+        }
+    }
+
+    pub fn remove_voice(&mut self, id: ChannelId) {
+        self.voices.retain(|v| v.id != id);
+        for v in &mut self.voices {
+            v.feeds.retain(|f| f.from != Source::Mic(id));
+        }
+    }
+
+    /// Takes out what a settings file must not contain, whoever wrote it.
+    pub fn tidy(&mut self) {
+        self.channels.iter_mut().map(|c| &mut c.strip.eq).chain([&mut self.mic.eq]).chain(self.voices.iter_mut().map(|v| &mut v.mic.eq)).for_each(Eq::tidy);
+        let mut used: Vec<ChannelId> = self.channels.iter().map(|c| c.id).collect();
+        self.voices.retain(|v| {
+            let fresh = !used.contains(&v.id) && v.id < MIC - 1;
+            used.push(v.id);
+            fresh
+        });
+        self.voices.truncate(MAX_MICS);
+        for i in 0..self.voices.len() {
+            let (id, feeds) = (self.voices[i].id, std::mem::take(&mut self.voices[i].feeds));
+            for f in feeds {
+                if self.feed_problem(id, &f.from).is_none() {
+                    self.voices[i].feeds.push(f);
+                }
+            }
+        }
     }
 
     pub fn add_channel(&mut self) -> Option<ChannelId> {
@@ -417,8 +704,7 @@ impl Params {
             return None;
         }
         let id = self.take_id();
-        let uses = |c: &[u8; 3]| self.channels.iter().filter(|x| x.color == *c).count();
-        let color = COLORS.into_iter().min_by_key(uses).unwrap_or(COLORS[0]);
+        let color = self.free_color();
         let name = self.free_name("New channel");
         self.channels.push(Channel::new(id, &name, "wave", color, Side::None));
         Some(id)
@@ -455,4 +741,58 @@ pub fn chatmix_gain(chatmix: f32, side: Side) -> f32 {
         Side::None => 1.0,
     };
     g * g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mics_have_limits_names_and_no_loops() {
+        let mut p = Params::default();
+        let ids: Vec<_> = (0..MAX_MICS).map(|_| p.add_voice("Voice", Source::Sir).unwrap()).collect();
+        assert!(p.add_voice("Voice", Source::Sir).is_none() && p.duplicate_voice(ids[0]).is_none());
+        let mut names: Vec<_> = p.voices.iter().map(|v| v.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), MAX_MICS);
+        // A chain through all of them is fine, closing it isn't.
+        for w in ids.windows(2) {
+            let from = Source::Mic(w[0]);
+            assert_eq!(p.feed_problem(w[1], &from), None);
+            p.voice_mut(w[1]).unwrap().feeds.push(Feed::new(from));
+        }
+        for later in &ids {
+            assert!(p.feed_problem(ids[0], &Source::Mic(*later)).is_some());
+        }
+        assert!(p.feed_problem(ids[1], &Source::Sir).unwrap().contains("already"));
+        assert_eq!(p.feed_problem(ids[7], &Source::Mic(ids[2])), None);
+        // Someone wrote a loop into the file by hand.
+        p.voice_mut(ids[0]).unwrap().feeds.push(Feed::new(Source::Mic(ids[7])));
+        p.tidy();
+        assert!(ids.iter().all(|a| !p.voice(*a).unwrap().feeds.iter().any(|f| matches!(f.from, Source::Mic(b) if p.hears(b, *a)))));
+        // Order, copies and removal.
+        p.move_voice(ids[7], 0);
+        assert_eq!(p.voices[0].id, ids[7]);
+        p.remove_voice(ids[3]);
+        assert!(p.voices.iter().all(|v| v.feeds.iter().all(|f| f.from != Source::Mic(ids[3]))));
+        let copy = p.duplicate_voice(ids[4]).unwrap();
+        assert!(p.voice(copy).unwrap().feeds == p.voice(ids[4]).unwrap().feeds && !ids.contains(&copy));
+        assert!(p.channel(copy).is_none());
+    }
+
+    #[test]
+    fn a_new_mic_is_heard_by_nobody_unasked() {
+        let mut p = Params::default();
+        let id = p.add_voice("Voice", Source::Own).unwrap();
+        let v = p.voice(id).unwrap();
+        assert!(!v.mic.sidetone.on && v.mic.stream.mute && !v.mic.denoise.on && !v.mic.out.mute);
+        for i in 0..MAX_FEEDS as u32 + 3 {
+            let from = Source::Device(crate::config::DeviceRef { id: i.to_string(), name: "Mic".into() });
+            if p.feed_problem(id, &from).is_none() {
+                p.voice_mut(id).unwrap().feeds.push(Feed::new(from));
+            }
+        }
+        assert_eq!(p.voice(id).unwrap().feeds.len(), MAX_FEEDS);
+    }
 }

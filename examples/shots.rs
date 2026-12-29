@@ -139,6 +139,43 @@ fn shots() -> Vec<Shot> {
     for eq in EqLook::ALL {
         look(format!("look-eq-{eq:?}"), Channel(GAME), Looks { eq: *eq, ..Default::default() });
     }
+    // Ids are handed out in order, so these are known beforehand.
+    let ids: Vec<ChannelId> = {
+        let mut p = sir_audio::demo::config(4, false).params;
+        sir_audio::demo::add_mics(&mut p, 4);
+        p.voices.iter().map(|v| v.id).collect()
+    };
+    let mics = |n: usize| move |s: &State| s.edit(|c| { sir_audio::demo::add_mics(&mut c.params, n); });
+    let mut more = |name: &str, page, size, n: usize| all.push(Shot { set: Box::new(mics(n)), ..shot(name, page, size, 1.0, 4, false) });
+    more("mics-mixer-1", Mixer, DEFAULT, 1);
+    more("mics-mixer-4", Mixer, DEFAULT, 4);
+    more("mics-mixer-small-4", Mixer, SMALL, 4);
+    more("mics-voice", Channel(ids[0]), DEFAULT, 4);
+    more("mics-voice-tall", Channel(ids[0]), (1240.0, 2100.0), 4);
+    more("mics-voice-small", Channel(ids[0]), SMALL, 4);
+    more("mics-podcast", Channel(ids[3]), (1240.0, 1300.0), 4);
+    more("mics-devices-tall", Settings(Tab::Devices), (1240.0, 1500.0), 2);
+    more("mics-shortcuts", Settings(Tab::Shortcuts), DEFAULT, 4);
+    all.push(shot("mics-new", NewMic, DEFAULT, 1.0, 4, false));
+    all.push(Shot { set: Box::new(|s| s.status.lock().unwrap().driver = DriverState::Missing), ..shot("mics-new-small-no-driver", NewMic, SMALL, 1.0, 4, false) });
+    let looped = ids[0];
+    all.push(Shot { set: Box::new(move |s| { s.edit(|c| { sir_audio::demo::add_mics(&mut c.params, 1); }); s.status.lock().unwrap().loops.insert(looped, "Voicemod.exe".into()); }), ..shot("mics-loop", Channel(ids[0]), DEFAULT, 1.0, 4, false) });
+    let wide = |s: &State| s.edit(|c| c.params.channels[0].strip.eq.choose(true));
+    let loud = |s: &State| s.edit(|c| {
+        let eq = &mut c.params.channels[0].strip.eq;
+        eq.choose(true);
+        eq.active_mut().iter_mut().enumerate().for_each(|(i, b)| b.gain = 9.0 * (i as f32 * 0.35).sin() + 3.0);
+        eq.preset = "Custom".into();
+    });
+    all.push(Shot { set: Box::new(wide), ..shot("wide", Channel(GAME), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(loud), ..shot("wide-loud", Channel(GAME), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(loud), ..shot("wide-small", Channel(GAME), SMALL, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(loud), ..shot("wide-big", Channel(GAME), WIDE, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(wide), drag: Some([(400.0, 250.0), (900.0, 180.0)]), ..shot("wide-draw", Channel(GAME), DEFAULT, 1.0, 4, false) });
+    for eq in EqLook::ALL {
+        let eq = *eq;
+        all.push(Shot { set: Box::new(move |s| { loud(s); s.edit(|c| c.looks.eq = eq); }), ..shot(&format!("wide-look-{eq:?}"), Channel(GAME), DEFAULT, 1.0, 4, false) });
+    }
     all
 }
 
@@ -201,6 +238,7 @@ impl eframe::App for Camera {
             {
                 let mut s = self.state.status.lock().unwrap();
                 s.refused.clear();
+                s.loops.clear();
                 s.apps.iter_mut().for_each(|a| a.stuck = false);
                 s.driver = DriverState::Ready;
             }

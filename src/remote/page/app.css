@@ -375,6 +375,26 @@ main > .set { margin-bottom: 8px; --c: var(--accent); }
 .dot.on i { background: var(--c); color: var(--ink-c, var(--ink)); }
 .dot.pale i { border-color: var(--faint); color: var(--faint); }
 .dot.pale.on i { background: var(--faint); color: var(--panel); }
+.plot.wide { height: clamp(220px, 42vh, 360px); }
+.grip { position: absolute; height: 44px; transform: translate(-50%, -50%); display: grid; place-items: center; touch-action: none; cursor: ns-resize; padding: 0; }
+.grip i { display: block; height: 11px; border-radius: 4px; background: var(--panel); border: 2px solid var(--c); }
+.grip.on i { background: var(--c); }
+.grip.pale i { border-color: var(--faint); }
+.grip.pale.on i { background: var(--faint); }
+.tiny .grip { pointer-events: none; }
+.plot.tiny { cursor: crosshair; }
+.map { position: relative; height: 44px; border-radius: var(--small); background: var(--well); overflow: hidden; touch-action: none; cursor: grab; }
+.map canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.typed { min-height: 44px; margin: -12px 0; padding: 0 0 0 16px; text-decoration: underline dotted var(--faint); text-underline-offset: 4px; }
+.hint.warned { color: var(--warn); }
+.feeds { display: grid; gap: 12px; }
+.feeds .line .i { font-size: 17px; color: var(--c); vertical-align: -3px; }
+.feeds .warned .line { color: var(--warn); }
+.step2 { display: flex; gap: 12px; align-items: flex-start; }
+.step2 b { flex: none; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--raised); font-size: 14px; }
+.step2.done b { color: var(--live); }
+.step2 small { display: block; color: var(--dim); font-size: 13px; }
+.step2.done small { color: var(--live); }
 .bandtop { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
 .bandtop b { min-width: 62px; text-align: center; }
 .bandtop .key { width: 44px; height: 44px; }
@@ -390,4 +410,10 @@ main > .set { margin-bottom: 8px; --c: var(--accent); }
 .screen button { display: grid; place-items: center; border-radius: 6px; }
 .screen i { width: 34px; height: 9px; border-radius: 4px; background: var(--track); }
 .screen .on i { background: var(--accent); }
-.viewer .panel .fader, .viewer .panel .dot { pointer-events: none; }
+.viewer .panel .fader, .viewer .panel .dot, .viewer .panel .grip { pointer-events: none; }
+/* Large enough for a finger. */
+@media (pointer: coarse) {
+  .panel .seg, .columns .seg, main > .set .seg { height: 50px; }
+  .panel .do, .sheet .do, .chips button, .panel .reset { min-height: 44px; }
+  .chips .swatch { width: 44px; }
+}

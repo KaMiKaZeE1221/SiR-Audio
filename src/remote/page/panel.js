@@ -4,8 +4,14 @@
 
 const usualCards = { strip: () => hello.strip, voice: () => hello.voice, app: () => hello.app };
 const cardOf = (kind, id) => usualCards[kind]().find(c => c.id === id);
-const bases = () => state.channels.map(c => c.id);
-const isSound = id => id === 'mic' || /^c\d+$/.test(id);
+const isMic = id => id === 'mic' || id[0] === 'v';
+const isAdded = id => /^v\d+$/.test(id);
+const isSound = id => id === 'mic' || /^[cv]\d+$/.test(id);
+/** Those a channel or an added mic can be moved among. */
+const bases = id => (id && isAdded(id) ? state.mics : state.channels).map(c => c.id);
+const everyone = () => [...bases(), ...state.mics.map(m => m.id)];
+/** An added mic is made from other things than a microphone. */
+const voiceCards = id => id === 'mic' ? hello.voice : hello.voice.filter(c => c.id !== 'input' && c.id !== 'send');
 
 /** False on a device that may only look. Says so. */
 function can() {
@@ -13,7 +19,7 @@ function can() {
   return !viewer;
 }
 /** Names, icons and colours, for lists that show them. */
-const faces = () => [...state.channels, state.mic].map(c => [c.id, c.name, c.icon, c.color]);
+const faces = () => [...state.channels, state.mic, ...state.mics].map(c => [c.id, c.name, c.icon, c.color]);
 const act = go => (...a) => { if (can()) go(...a); };
 const ask = (title, about, yes, go) => choice(title, [
   { label: yes, about, glyph: hello.glyphs.check, go },
@@ -31,8 +37,9 @@ function sections() {
     { id: 'tiles', name: 'My pages', glyph: g.edit, about: 'Tiles of your own' },
     { head: 'Channels' },
     ...state.channels.map(c => ({ id: c.id, name: c.name, glyph: c.icon, color: rgb(c.color), sound: true })),
-    { head: 'Microphone' },
+    { head: 'Microphones' },
     { id: 'mic', name: 'Microphone', glyph: find('mic').icon, color: find('mic').color, sound: true },
+    ...state.mics.map(m => ({ id: m.id, name: m.name, glyph: m.icon, color: rgb(m.color), sound: true })),
     { head: 'Settings' },
     { id: 'devices', name: 'Devices', glyph: g.output },
     { id: 'look', name: 'Appearance', glyph: g.looks },
@@ -99,7 +106,7 @@ function navigation() {
     if (words.length) {
       const found = everything().filter(e => words.every(w => e.words.includes(w))).slice(0, 40);
       list.replaceChildren(...(found.length ? found.map(entry) : [el('div.hint.none', {}, 'Nothing found. Pairing, shortcuts, the firewall and updates are only on the PC.')]));
-    } else list.replaceChildren(...sections().map(s => s.head ? el('h3', {}, s.head) : entry(s)), el('button.do.newchannel', { onclick: act(addChannel) }, sign('add'), 'Add a channel'));
+    } else list.replaceChildren(...sections().map(s => s.head ? el('h3', {}, s.head) : entry(s)), el('button.do.newchannel', { onclick: act(addChannel) }, sign('add'), 'Add a channel'), el('button.do.newchannel', { onclick: act(addMic) }, sign('add'), 'Add a mic'));
     updates.forEach(u => u());
   };
   draw();
@@ -117,29 +124,43 @@ function everything() {
     add(s, s.name, '');
     if (!s.sound) continue;
     add(s, s.id === 'mic' ? 'Icon and colour' : 'Name, icon and colour', 'face', 'rename duplicate remove move');
-    for (const c of s.id === 'mic' ? hello.voice : hello.strip) add(s, c.title, c.id, c.items.map(i => i.label + (i.list || []).map(o => ' ' + o.label)).join(' ') + (c.id === 'eq' ? ' preset band' : ''));
-    if (s.id !== 'mic') add(s, 'Apps in this channel', 'apps');
+    for (const c of isMic(s.id) ? voiceCards(s.id) : hello.strip) add(s, c.title, c.id, c.items.map(i => i.label + (i.list || []).map(o => ' ' + o.label)).join(' ') + (c.id === 'eq' ? ' preset band' : ''));
+    if (isAdded(s.id)) { add(s, 'Made from', 'sources', 'source voice changer mix'); add(s, 'Volume', 'volume', 'gain mute'); }
+    if (!isMic(s.id)) add(s, 'Apps in this channel', 'apps');
     add(s, 'Own sound device', 'device');
   }
   for (const c of hello.app) add(by(homes[c.id] || 'look'), c.title, c.id, c.items.map(i => i.label + (i.list || []).map(o => ' ' + o.label)).join(' '));
   for (const [id, card, title, more] of [
     ['apps', 'rest', 'New apps go to', 'forget'], ['apps', 'listeners', 'Apps using your mic', ''], ['apps', 'list', 'Where apps play', 'channel routing not in the mixer'],
     ['devices', 'output', 'You listen on', 'headphones speakers output'], ['devices', 'mic', 'Your mic', 'microphone input'], ['devices', 'mic_out', 'Send mic to', 'cable'],
-    ['devices', 'stream_out', 'Send stream mix to', 'obs cable'], ['devices', 'cards', "SiR Audio's own sound devices", ''], ['look', 'accent', 'Accent colour', ''],
+    ['devices', 'stream_out', 'Send stream mix to', 'obs cable'], ['devices', 'cards', "SiR Audio's own sound devices", 'quality bit depth sample rate khz bitrate'], ['look', 'accent', 'Accent colour', ''],
     ['look', 'device', 'This device', 'size keep the screen on export import'], ['mix', 'sides', 'Sides', 'left right balance'], ['mixer', 'master', 'Master', 'icon colour'], ['general', 'start', 'Start with Windows', ''],
   ]) add(by(id), title, card, more);
   return out;
 }
 
 function addChannel() {
-  newcomers = new Set(bases());
+  newcomers = new Set(everyone());
   send({ t: 'add' });
 }
-/** A channel that was just made here is opened. */
+function addMic() {
+  const g = hello.glyphs;
+  if (state.mics.length >= hello.most_mics) return note(`${hello.most_mics} added mics is the most there can be`);
+  const make = (from, changer) => { newcomers = new Set(everyone()); send({ t: 'addmic', from, changer }); };
+  const own = det.app.devices.mic, others = det.app.inputs.filter(d => !own || d[0] !== own[0]);
+  const pick = (title, changer) => others.length ? choice(title, others.map(d => ({ label: d[1], glyph: g.send, go: () => make('d:' + d[0], changer) }))) : note('Windows has no other microphone right now');
+  choice('Add a mic', [
+    { label: 'Voice changer that asks where to play', about: 'SiR Audio adds an output just for it, and what it plays there becomes the new mic. If you aren’t sure, start here.', glyph: g.changer, go: () => make('own', true) },
+    { label: 'Voice changer with a microphone of its own', about: 'Passes that on, with the volume and effects here.', glyph: g.changer, go: () => pick('Its microphone', true) },
+    { label: 'A second SiR Mic', about: 'With its own volume, mute and effects on top.', glyph: g.mic, go: () => make('sir', false) },
+    { label: 'Another microphone', about: 'A second one that is plugged in, or a webcam’s.', glyph: g.send, go: () => pick('Which microphone', false) },
+  ]);
+}
+/** A channel or mic that was just made here is opened. */
 function greet() {
   if (!newcomers) return;
-  const id = bases().find(id => !newcomers.has(id));
-  if (id) { newcomers = null; go(id, 'face'); }
+  const id = everyone().find(id => !newcomers.has(id));
+  if (id) { newcomers = null; go(id, isAdded(id) ? '' : 'face'); }
 }
 
 // ---------------------------------------------------------------- Settings
@@ -153,12 +174,17 @@ const on = f => { parts.push(f); return f; };
 
 /** Draws a part again whenever what it depends on has changed. */
 function watch(box, key, draw) {
-  let old = null;
+  let old = null, mine = [];
   on(() => {
     const now = JSON.stringify(key());
     if (now === old) return;
     old = now;
+    // What kept the former content up to date goes with it.
+    parts = parts.filter(p => !mine.includes(p));
+    const before = parts.length;
     box.replaceChildren(...[draw()].flat(3).filter(e => e != null));
+    mine = parts.slice(before);
+    mine.forEach(p => p());
   });
   return box;
 }
@@ -169,7 +195,7 @@ const UNITS = {
 };
 
 /** Label, value and a slider. `log` spreads it out evenly to the ear. */
-function knob({ label, get, set, min, max, step, show, usual, log }) {
+function knob({ label, get, set, min, max, step, show, usual, log, typed }) {
   const part = v => log ? Math.log(v / min) / Math.log(max / min) : (v - min) / (max - min);
   const back = t => { const v = log ? min * (max / min) ** t : min + t * (max - min); return clamp(Number((Math.round(v / step) * step).toFixed(3)), min, max); };
   let grip = null;
@@ -178,7 +204,7 @@ function knob({ label, get, set, min, max, step, show, usual, log }) {
     set: (t, down) => { grip = down ? t : null; set(back(t), down); },
     reset: usual === undefined ? undefined : () => set(usual, false),
   });
-  const num = el('span.val'), box = el('div.set.knob', {}, el('div.line', {}, el('span', {}, label), num), f);
+  const num = typed ? el('button.val.typed', { 'aria-label': `${label}: type a value`, onclick: act(() => typeIn(label, get(), v => set(clamp(v, min, max), false))) }) : el('span.val'), box = el('div.set.knob', {}, el('div.line', {}, el('span', {}, label), num), f);
   on(() => {
     const v = get();
     f.style.setProperty('--v', clamp(part(v), 0, 1));
@@ -187,6 +213,20 @@ function knob({ label, get, set, min, max, step, show, usual, log }) {
     f.setAttribute('aria-valuetext', show(v));
   });
   return box;
+}
+
+/** For an exact value. Takes 1k, 2.5 kHz and -3,5 dB too. */
+function typeIn(label, now, go) {
+  const box = el('input', { type: 'text', inputmode: 'decimal', enterkeyhint: 'done', 'aria-label': label, value: String(Math.round(now * 100) / 100), onkeydown: e => { if (e.key === 'Enter') use(); } });
+  const use = () => {
+    const m = /^\s*([+\-−]?\d*[.,]?\d+)\s*(k)?/i.exec(box.value);
+    if (!m) return note('Type a number');
+    closeSheet();
+    go(parseFloat(m[1].replace(',', '.').replace('−', '-')) * (m[2] ? 1000 : 1));
+  };
+  sheet(label, el('div.pair2', {}, box, el('button.do.main', { onclick: use }, 'Use it')));
+  box.focus();
+  box.select();
 }
 
 function toggleRow(label, hint, get, set) {
@@ -339,8 +379,11 @@ function setBand(id, n, change, down = false) {
   refresh();
 }
 
+const modeRow = id => pickRow('Equalizer', [{ id: false, label: 'Basic', hint: '10 bands to move freely, and three quick sliders.' }, { id: true, label: 'Advanced', hint: '32 bands to draw a curve with. The bands of Basic are kept.' }], () => current('mode ' + id, det[id].wide), v => { if (v !== det[id].wide) { hold('mode ' + id, v, false, v => ({ t: 'mode', id, v })); refresh(); } });
+
 let band = 5;
 function equalizer(id, kind) {
+  if (det[id].wide) return wideEqualizer(id, kind);
   const c = cardOf(kind, 'eq'), eqOn = () => val(id, 'eq.on');
   const gains = b => hello.bands.find(k => k.id === b[1]).gain;
   const canvas = el('canvas', { 'aria-hidden': 'true' }), plot = el('div.plot', {}, canvas);
@@ -422,18 +465,263 @@ function equalizer(id, kind) {
   on(() => { title.textContent = `Band ${band + 1}`; });
   const turnTo = d => () => { band = (band + d + det[id].bands.length) % det[id].bands.length; refresh(); };
   const kinds = opener(() => ({ glyph: hello.glyphs.eq, label: hello.bands.find(k => k.id === b()[1]).label }), () => choice('Type of band', hello.bands.map(k => ({ label: k.label, glyph: hello.glyphs.eq, on: k.id === b()[1], go: () => setBand(id, band, { kind: k.id }) }))));
-  const gain = knob({ label: 'Gain', get: () => b()[3], set: (v, d) => setBand(id, band, { gain: v }, d), min: -FAR, max: FAR, step: .1, show: UNITS.Decibels[0], usual: 0 });
+  const gain = knob({ label: 'Gain', get: () => b()[3], set: (v, d) => setBand(id, band, { gain: v }, d), min: -FAR, max: FAR, step: .1, show: UNITS.Decibels[0], usual: 0, typed: true });
   on(() => { const off = !gains(b()); gain.classList.toggle('idle', off); gain.inert = off; });
   const detail = el('div.band', {},
     el('div.bandtop', {}, el('button.key', { onclick: turnTo(-1), 'aria-label': 'Band before' }, sign('left')), title, el('button.key', { onclick: turnTo(1), 'aria-label': 'Next band' }, sign('right')), kinds, lever('Band on', () => b()[0], v => setBand(id, band, { on: v }))),
     el('div.trio', {},
-      knob({ label: 'Frequency', get: () => b()[2], set: (v, d) => setBand(id, band, { freq: v }, d), min: 20, max: 20000, step: 1, show: hz, log: true }), gain,
-      knob({ label: 'Width (Q)', get: () => b()[4], set: (v, d) => setBand(id, band, { q: v }, d), min: .2, max: 12, step: .01, show: v => v.toFixed(2), log: true, usual: 1 })));
+      knob({ label: 'Frequency', get: () => b()[2], set: (v, d) => setBand(id, band, { freq: v }, d), min: 20, max: 20000, step: 1, show: hz, log: true, typed: true }), gain,
+      knob({ label: 'Width (Q)', get: () => b()[4], set: (v, d) => setBand(id, band, { q: v }, d), min: .2, max: 12, step: .01, show: v => v.toFixed(2), log: true, usual: 1, typed: true })));
   const preset = opener(() => ({ glyph: hello.glyphs.preset, label: find(id).preset || 'Flat', about: 'Preset' }), () => presets(id));
-  const quick = c.items.slice(1).map(i => setting(id, i));
+  const quick = c.items.filter(i => i.kind === 'slide').map(i => setting(id, i));
+  const roomy = setting(id, c.items.find(i => i.key === 'eq.room'));
+  on(() => { roomy.hidden = !val(id, 'eq.room'); });
   const wipe = () => { for (const k of [...held.keys()]) if (k.startsWith(`band ${id} `) || k.startsWith(`set ${id} eq.`)) held.delete(k); send({ t: 'reset', id, k: 'eq' }); };
   return box({ card: 'eq', glyph: c.glyph, title: c.title, hint: c.hint, full: true, keep: true, head: { get: eqOn, set: v => put(id, 'eq.on', v) } },
-    preset, plot, detail, el('div.trio.quick', {}, quick), resetRow(() => find(id).preset !== 'Flat', wipe, 'Back to flat'));
+    modeRow(id), preset, plot, detail, el('div.trio.quick', {}, quick), roomy, resetRow(() => find(id).preset !== 'Flat', wipe, 'Back to flat'));
+}
+
+/** Gains of several of the 32 bands. While a finger draws, they are collected. */
+let stroke = {};
+function setGains(id, gains, down) {
+  Object.assign(stroke, gains);
+  const all = bandsOf(id);
+  for (const n in gains) {
+    const b = [...all[n]];
+    b[3] = gains[n];
+    b[0] = true;
+    held.set(`band ${id} ${n}`, { sent: 0, timer: 0, v: b, down: false, until: Date.now() + (down ? 5000 : 500) });
+  }
+  hold('gains ' + id, stroke, down, v => ({ t: 'gains', id, v: Object.entries(v).map(([n, g]) => [Number(n), g]) }));
+  if (!down) stroke = {};
+  refresh();
+}
+
+const WIDE = 32;
+const short = f => f >= 1000 ? Math.round(f / 10) / 100 + 'k' : String(Math.round(f * 2) / 2);
+/** Which band was used last, which are chosen, and what dragging does. */
+let wband = 18, chosen = new Set([18]), tool = 'move', zoomed = true, offset = -1;
+
+function wideEqualizer(id, kind) {
+  const c = cardOf(kind, 'eq'), eqOn = () => val(id, 'eq.on');
+  const gains = b => hello.bands.find(k => k.id === b[1]).gain;
+  const finger = matchMedia('(pointer: coarse)').matches, need = finger ? 44 : 20;
+  const canvas = el('canvas', { 'aria-hidden': 'true' }), small = el('canvas', { 'aria-hidden': 'true' });
+  const plot = el('div.plot.wide', {}, canvas), map = el('div.map', { 'aria-hidden': 'true' }, small);
+  const L = 30, R = 8, T = 14, B = 22;
+  const size = () => {
+    const w = plot.clientWidth - L - R, fits = w / WIDE >= need, col = fits || !zoomed ? w / WIDE : need;
+    // At first, the middle.
+    if (offset < 0) offset = (col * WIDE - w) / 2;
+    offset = clamp(offset, 0, Math.max(0, col * WIDE - w));
+    return { w, h: plot.clientHeight - T - B, col, fits, off: offset };
+  };
+  const X = (r, n) => L + (n + .5) * r.col - r.off, Y = (r, db) => T + r.h * (.5 - clamp(db / FAR, -1.05, 1.05) / 2);
+  const at = e => { const b = plot.getBoundingClientRect(), r = size(); return { n: clamp(Math.floor((e.clientX - b.left - L + r.off) / r.col), 0, WIDE - 1), db: Math.round(clamp((.5 - (e.clientY - b.top - T) / r.h) * 2 * FAR, -FAR, FAR) * 10) / 10 }; };
+  const only = n => { wband = n; chosen = new Set([n]); };
+  const range = (a, b) => { chosen = new Set(); for (let n = Math.min(a, b); n <= Math.max(a, b); n++) chosen.add(n); };
+  const show = n => { const r = size(); offset = clamp(offset, (n + 1.5) * r.col - r.w, (n - .5) * r.col); };
+  const shift = (by, from) => {
+    const all = bandsOf(id), out = {};
+    for (const n of chosen) if (gains(all[n])) out[n] = Math.round(clamp((from ? from[n][3] : all[n][3]) + by, -FAR, FAR) * 10) / 10;
+    return out;
+  };
+
+  const knobs = det[id].bands.map((_, n) => {
+    const k = el('button.grip', { role: 'slider', 'aria-valuemin': -FAR, 'aria-valuemax': FAR }, el('i'));
+    drag(k, {
+      start: e => {
+        if (e.shiftKey) range(wband, n);
+        else if (e.ctrlKey || e.metaKey) { chosen.has(n) && chosen.size > 1 ? chosen.delete(n) : chosen.add(n); wband = n; }
+        else if (!chosen.has(n)) only(n);
+        else wband = n;
+        k.focus({ preventScroll: true });
+        refresh();
+        return { all: bandsOf(id), moved: false };
+      },
+      move: (g, dx, dy, e) => {
+        if (viewer || (!g.moved && Math.hypot(dx, dy) < 5)) return;
+        g.moved = true;
+        g.last = shift(-dy / size().h * 2 * FAR, g.all);
+        setGains(id, g.last, true);
+      },
+      end: g => { if (g.last) setGains(id, g.last, false); },
+    });
+    k.addEventListener('keydown', e => {
+      const to = { ArrowLeft: n - 1, ArrowRight: n + 1, Home: 0, End: WIDE - 1 }[e.key], up = { ArrowUp: 1, ArrowDown: -1, PageUp: 6, PageDown: -6 }[e.key];
+      const all = (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a', zero = e.key === 'Delete' || e.key === 'Backspace';
+      if (to === undefined && !up && !all && !zero) return;
+      e.preventDefault();
+      if (to !== undefined) {
+        const next = clamp(to, 0, WIDE - 1);
+        if (e.shiftKey) { chosen.add(n); chosen.add(next); wband = next; } else only(next);
+        show(next);
+        refresh();
+        knobs[next].focus({ preventScroll: true });
+      } else if (all) { range(0, WIDE - 1); refresh(); }
+      else if (!viewer) setGains(id, zero ? Object.fromEntries([...chosen].map(n => [n, 0])) : shift(up * (e.ctrlKey ? .1 : .5)), false);
+    });
+    return k;
+  });
+  plot.append(...knobs);
+
+  // Next to the knobs: drawing, choosing, or moving along.
+  let g = null;
+  plot.addEventListener('pointerdown', e => {
+    if (g || e.button || e.target.closest('.grip')) return;
+    const a = at(e);
+    g = { id: e.pointerId, x: e.clientX, from: offset, n: a.n, db: a.db, tool: viewer ? 'move' : tool, moved: false };
+    try { plot.setPointerCapture(e.pointerId); } catch { /* fine */ }
+    if (g.tool === 'draw') { only(a.n); if (gains(bandsOf(id)[a.n])) setGains(id, { [a.n]: a.db }, true); }
+    if (g.tool === 'select') { wband = a.n; range(a.n, a.n); refresh(); }
+  });
+  plot.addEventListener('pointermove', e => {
+    if (!g || e.pointerId !== g.id) return;
+    const a = at(e);
+    if (g.tool === 'draw') {
+      // A quick stroke skips bands; they get what lies between.
+      const out = {}, all = bandsOf(id), far = Math.abs(a.n - g.n);
+      for (let k = far ? 1 : 0; k <= far; k++) { const n = g.n + Math.sign(a.n - g.n) * k; if (gains(all[n])) out[n] = Math.round((far ? g.db + (a.db - g.db) * k / far : a.db) * 10) / 10; }
+      Object.assign(g, a);
+      only(a.n);
+      setGains(id, out, true);
+    } else if (g.tool === 'select') { range(g.n, a.n); refresh(); }
+    else if (g.moved || Math.abs(e.clientX - g.x) > 5) { g.moved = true; offset = Math.max(0, g.from + g.x - e.clientX); refresh(); }
+  });
+  const done = e => {
+    if (!g || e.pointerId !== g.id) return;
+    const was = g;
+    g = null;
+    if (was.tool === 'draw') return setGains(id, {}, false);
+    if (was.tool === 'move' && !was.moved && e.type === 'pointerup') {
+      only(was.n);
+      // Too narrow for a finger: closer first.
+      const r = size();
+      if (!r.fits && !zoomed) { zoomed = true; offset = Math.max(0, (was.n + .5) * need - r.w / 2); }
+      refresh();
+    }
+  };
+  for (const t of ['pointerup', 'pointercancel']) plot.addEventListener(t, done);
+  const jump = e => { const b = map.getBoundingClientRect(), r = size(); offset = Math.max(0, (e.clientX - b.left) / b.width * WIDE * r.col - r.w / 2); refresh(); };
+  drag(map, { start: e => { jump(e); return {}; }, move: (_, x, y, e) => jump(e) });
+
+  const fit = (c, box) => {
+    const q = devicePixelRatio || 1, W = box.clientWidth, H = box.clientHeight;
+    if (c.width !== Math.round(W * q) || c.height !== Math.round(H * q)) { c.width = Math.round(W * q); c.height = Math.round(H * q); }
+    const g = c.getContext('2d');
+    g.setTransform(q, 0, 0, q, 0, 0);
+    g.clearRect(0, 0, W, H);
+    return g;
+  };
+  const paint = () => {
+    const r = size();
+    if (r.w < 20 || !det[id].wide) return;
+    const all = bandsOf(id), color = eqOn() ? find(id).color : palette.faint, curve = det[id].curve ? det[id].curve.db : [];
+    const p = fit(canvas, plot), y = db => Y(r, db), x = n => X(r, n), look = det.app.graph;
+    const line = (q, px, py) => curve.forEach((db, i) => { const a = [px((i + .5) / curve.length * WIDE - .5), py(db)]; i ? q.lineTo(...a) : q.moveTo(...a); });
+    p.font = '500 11px Barlow, sans-serif';
+    p.save();
+    p.beginPath();
+    p.rect(L - 6, 0, r.w + 10, plot.clientHeight);
+    p.clip();
+    p.fillStyle = p.strokeStyle = color;
+    p.globalAlpha = .12;
+    for (const n of chosen) p.fillRect(x(n) - r.col / 2, T, r.col, r.h);
+    p.strokeStyle = palette.line;
+    p.lineWidth = 1;
+    for (const db of [-12, -6, 0, 6, 12]) { p.globalAlpha = db ? .5 : 1; p.beginPath(); p.moveTo(L, y(db)); p.lineTo(L + r.w, y(db)); p.stroke(); }
+    p.textAlign = 'center';
+    p.textBaseline = 'top';
+    const every = Math.ceil(34 / r.col);
+    all.forEach((b, n) => {
+      p.globalAlpha = .4;
+      p.beginPath(); p.moveTo(x(n), T); p.lineTo(x(n), T + r.h); p.stroke();
+      const near = Math.abs(n - wband);
+      p.globalAlpha = 1;
+      p.fillStyle = near ? palette.faint : palette.text;
+      const half = p.measureText(short(b[2])).width / 2;
+      if ((!near || (near >= every && n % every === 0)) && x(n) - half >= L - 6 && x(n) + half <= L + r.w + 2) p.fillText(short(b[2]), x(n), T + r.h + 7);
+      p.fillStyle = b[0] ? color : palette.faint;
+      p.globalAlpha = .45;
+      const top = y(gains(b) ? b[3] : 0), w = clamp(r.col * .2, 2, 6);
+      p.fillRect(x(n) - w / 2, Math.min(top, y(0)), w, Math.abs(top - y(0)));
+    });
+    p.fillStyle = p.strokeStyle = color;
+    if (look === 'Filled') { p.globalAlpha = .16; p.beginPath(); line(p, x, y); p.lineTo(x(WIDE - .5), y(0)); p.lineTo(x(-.5), y(0)); p.fill(); }
+    p.globalAlpha = 1;
+    p.lineWidth = 2;
+    p.beginPath(); line(p, x, y); p.stroke();
+    p.restore();
+    p.fillStyle = palette.faint;
+    p.textAlign = 'right';
+    p.textBaseline = 'middle';
+    for (const db of [-12, -6, 0, 6, 12]) p.fillText((db > 0 ? '+' : '') + db, L - 6, y(db));
+    const tiny = !r.fits && !zoomed;
+    plot.style.touchAction = tool === 'move' ? 'pan-y' : 'none';
+    plot.classList.toggle('tiny', tiny || tool !== 'move');
+    knobs.forEach((k, n) => {
+      const b = all[n], a = x(n), c = y(gains(b) ? b[3] : 0);
+      k.style.width = Math.max(r.col, tiny ? 0 : need) + 'px';
+      k.style.left = a + 'px';
+      k.style.top = c + 'px';
+      k.firstChild.style.width = clamp(r.col * .72, 6, 26) + 'px';
+      k.style.visibility = a < L - 2 || a > L + r.w + 2 ? 'hidden' : '';
+      k.tabIndex = n === wband ? 0 : -1;
+      k.classList.toggle('on', chosen.has(n));
+      k.classList.toggle('pale', !b[0] || !eqOn());
+      k.setAttribute('aria-label', `Band ${n + 1}, ${hz(b[2])}`);
+      k.setAttribute('aria-valuenow', b[3]);
+      k.setAttribute('aria-valuetext', `${b[3].toFixed(1)} dB`);
+    });
+    map.hidden = r.fits || !zoomed;
+    if (!map.hidden) {
+      const q = fit(small, map), W = map.clientWidth, H = map.clientHeight, all = r.col * WIDE;
+      q.fillStyle = palette.raised;
+      q.fillRect(r.off / all * W, 0, r.w / all * W, H);
+      q.strokeStyle = color;
+      q.lineWidth = 1.5;
+      q.beginPath(); line(q, n => (n + .5) / WIDE * W, db => H * (.5 - clamp(db / FAR, -1, 1) * .42)); q.stroke();
+    }
+  };
+  on(paint);
+  new ResizeObserver(paint).observe(plot);
+
+  const b = () => bandsOf(id)[wband], many = () => chosen.size > 1;
+  const tools = pickRow('What dragging does', [{ id: 'move', label: 'Move', hint: finger ? 'Drag a knob up or down. Swipe beside the knobs to see other bands.' : 'Drag a knob up or down. Shift or Ctrl and a click choose several, and the arrow keys work too.' },
+    { id: 'draw', label: 'Draw', hint: 'Drag across the graph to draw a curve.' }, { id: 'select', label: 'Select', hint: 'Drag across several bands, then use Move to move them together.' }], () => tool, v => { tool = v; refresh(); });
+  const view = pickRow('How much to show', [{ id: false, label: 'All bands' }, { id: true, label: 'Closer' }], () => zoomed, v => { zoomed = v; if (v) { const r = size(); offset = Math.max(0, (wband + .5) * need - r.w / 2); } refresh(); });
+  on(() => { view.hidden = size().fits; });
+  const title = el('b'), turnTo = d => () => { only((wband + d + WIDE) % WIDE); show(wband); refresh(); };
+  on(() => { title.textContent = many() ? `${chosen.size} bands` : `Band ${wband + 1}`; });
+  const kinds = opener(() => ({ glyph: hello.glyphs.eq, label: hello.bands.find(k => k.id === b()[1]).label }), () => choice('Type of band', hello.bands.map(k => ({ label: k.label, glyph: hello.glyphs.eq, on: k.id === b()[1], go: () => setBand(id, wband, { kind: k.id }) }))));
+  const lit = lever('Band on', () => b()[0], v => setBand(id, wband, { on: v }));
+  const gain = knob({ label: 'Gain', get: () => b()[3], set: (v, d) => setGains(id, Object.fromEntries([...chosen].map(n => [n, v])), d), min: -FAR, max: FAR, step: .1, show: UNITS.Decibels[0], usual: 0, typed: true });
+  const where = knob({ label: 'Frequency', get: () => b()[2], set: (v, d) => setBand(id, wband, { freq: v }, d), min: 16, max: 20000, step: 1, show: hz, log: true, typed: true });
+  const width = knob({ label: 'Width (Q)', get: () => b()[4], set: (v, d) => setBand(id, wband, { q: v }, d), min: .2, max: 12, step: .01, show: v => v.toFixed(2), log: true, typed: true });
+  on(() => {
+    for (const e of [where, width, kinds, lit]) e.hidden = many();
+    const off = !many() && !gains(b());
+    gain.classList.toggle('idle', off);
+    gain.inert = off;
+  });
+  const forget = () => { for (const k of [...held.keys()]) if (k.startsWith(`band ${id} `) || k === 'gains ' + id) held.delete(k); };
+  const flat = button('undo', 'Reset band', () => { forget(); send({ t: 'flat', id, v: [...chosen] }); });
+  on(() => { flat.lastChild.data = many() ? 'Reset these' : 'Reset band'; });
+  const roomy = setting(id, c.items.find(i => i.key === 'eq.room')), hint = el('div.hint');
+  on(() => {
+    const k = det[id].curve;
+    if (!k) return;
+    const loud = k.room > -.05 && k.top > 6;
+    hint.classList.toggle('warned', loud);
+    hint.textContent = k.room < -.05 ? `Everything is ${(-k.room).toFixed(1)} dB quieter, so the highest point of the curve can’t distort.`
+      : loud ? `Up to ${Math.round(k.top)} dB louder. Loud sounds will be squeezed by the limiter; Make room prevents that.` : `Highest point: ${k.top > 0 ? '+' : ''}${k.top.toFixed(1)} dB.`;
+  });
+  const preset = opener(() => ({ glyph: hello.glyphs.preset, label: find(id).preset || 'Flat', about: 'Preset' }), () => presets(id));
+  return box({ card: 'eq', glyph: c.glyph, title: c.title, hint: '32 bands, a third of an octave apart.', full: true, keep: true, head: { get: eqOn, set: v => put(id, 'eq.on', v) } },
+    modeRow(id), preset, tools, view, plot, map,
+    el('div.band', {}, el('div.bandtop', {}, el('button.key', { onclick: turnTo(-1), 'aria-label': 'Band before' }, sign('left')), title, el('button.key', { onclick: turnTo(1), 'aria-label': 'Next band' }, sign('right')), kinds, lit), el('div.trio', {}, gain, where, width)),
+    el('div.actions', {}, flat, button('undo', 'Reset all', () => { forget(); send({ t: 'reset', id, k: 'eq' }); }), button('copy', 'Copy from Basic', () => ask('Copy the sound of Basic?', 'The 32 bands are set anew to sound like the 10 of Basic.', 'Copy it', () => { forget(); send({ t: 'widen', id }); }))),
+    roomy, hint);
 }
 
 // ---------------------------------------------------------------- Channels and the mic
@@ -456,11 +744,11 @@ function face(of) {
 function identity(id) {
   const name = el('input', { type: 'text', maxlength: 32, 'aria-label': 'Name', enterkeyhint: 'done', onchange: () => { const v = name.value.trim(); if (v && can()) send({ t: 'name', id, v }); else name.value = find(id).name; }, onkeydown: e => { if (e.key === 'Enter') name.blur(); } });
   on(() => { if (document.activeElement !== name) name.value = find(id).name; name.readOnly = viewer; });
-  const place = () => bases().indexOf(id), shift = d => () => send({ t: 'move', id, to: clamp(place() + d, 0, bases().length - 1) });
+  const place = () => bases(id).indexOf(id), shift = d => () => send({ t: 'move', id, to: clamp(place() + d, 0, bases(id).length - 1) });
   return box({ card: 'face', glyph: 'edit', title: 'Name, icon and colour' }, name, face(id), el('div.actions', {},
     button('left', 'Move left', shift(-1)), button('right', 'Move right', shift(1)),
-    button('copy', 'Duplicate', () => { newcomers = new Set(bases()); send({ t: 'copy', id }); }),
-    button('remove', 'Remove', () => ask(`Remove ${find(id).name}?`, 'Its settings are gone for good. Its apps go to the channel for new apps.', 'Remove it', () => { go(wide ? 'mixer' : ''); send({ t: 'remove', id }); }), '.bad')));
+    button('copy', 'Duplicate', () => { newcomers = new Set(everyone()); send({ t: 'copy', id }); }),
+    button('remove', 'Remove', () => ask(`Remove ${find(id).name}?`, isAdded(id) ? 'Its settings are gone for good, and Windows loses that microphone. Apps that use it need another one.' : 'Its settings are gone for good. Its apps go to the channel for new apps.', 'Remove it', () => { go(wide ? 'mixer' : ''); send({ t: 'remove', id }); }), '.bad')));
 }
 
 const CARD_TEXT = { on: n => `In Windows as ${n}`, off: n => `${n} is in Windows while the mixer is on.`, coming: n => `Adding ${n} to Windows…`, failed: n => `Windows didn't take ${n}. The mixer works without it.` };
@@ -473,7 +761,24 @@ function cardLine(id) {
 }
 const statusLine = key => watch(el('div.status'), key, () => { const [g, t] = key(); return [icon(hello.glyphs[g]), el('span', {}, t)]; });
 
-const ownCard = id => box({ card: 'device', glyph: 'card', title: 'Own sound device', hint: id === 'mic' ? 'Your treated voice as a microphone in Windows. Choose it in Discord, OBS and games.' : 'Its own output in Windows. Choose it in an app, and that app always plays into this channel.' }, statusLine(() => cardLine(id)));
+const ownCard = id => box({ card: 'device' + (id[0] === 'r' ? '-in' : ''), glyph: 'card', title: id[0] === 'r' ? 'Its output for a voice changer' : 'Own sound device', hint: id[0] === 'r' ? 'An output in Windows that goes only into this mic. Choose it in the voice changer. You don’t hear it unless “Hear yourself” is on.' : isAdded(id) ? 'What apps choose as their microphone to use this one.' : id === 'mic' ? 'Your treated voice as a microphone in Windows. Choose it in Discord, OBS and games.' : 'Its own output in Windows. Choose it in an app, and that app always plays into this channel.' }, statusLine(() => cardLine(id)), qualityRow(id));
+
+const rateName = r => (det.app.quality.names.find(n => n[0] === r) || [r, r + ' Hz'])[1];
+const qualityOf = k => (k && det.app.quality.own[k]) || det.app.quality.all;
+const qualityName = q => `${q.bits}-bit, ${rateName(q.rate)}`;
+/** Bit depth and sample rate of one of our devices, or without `k` of all. */
+const qualityRow = k => opener(() => ({ glyph: hello.glyphs.quality, label: qualityName(qualityOf(k)), about: k ? det.app.quality.own[k] ? 'Quality, only for this one' : 'Quality, as all' : 'Quality of all that have none of their own' }), () => qualitySheet(k));
+function qualitySheet(k) {
+  const q = det.app.quality, now = { ...qualityOf(k) }, records = k === 'mic' || k === 'stream' || (k && k[0] === 'v');
+  const body = el('div.inside');
+  const draw = () => body.replaceChildren(
+    el('h3', {}, 'Bit depth'), chips(q.bits.map(b => [b, b + '-bit']), now.bits, v => { now.bits = v; draw(); }),
+    el('h3', {}, 'Sample rate'), chips(q.names.filter(n => records || n[0] !== q.speech), now.rate, v => { now.rate = v; draw(); }));
+  draw();
+  const use = v => { closeSheet(); send({ t: 'quality', k: k || null, v }); };
+  sheet('Quality', el('div.hint', {}, '24-bit and 48 kHz is best for nearly everything. The mixer works at 48 kHz, so a higher rate adds no detail. After a change, the device is gone from Windows for a moment, and an app that was using it may need a restart.'),
+    body, el('div.actions', {}, el('button.do.main', { onclick: () => use([now.bits, now.rate]) }, sign('check'), 'Use it'), k && q.own[k] ? el('button.do', { onclick: () => use(null) }, sign('undo'), 'As all') : null));
+}
 
 const resetAll = id => el('div.actions.last', {}, button('undo', 'Reset all sound settings', () => ask(`Reset the sound of ${find(id).name}?`, 'Equalizer and effects go back to the standard. Name, icon, volume and apps stay.', 'Reset it', () => { held.clear(); send({ t: 'reset', id, k: 'all' }); }), '.bad'));
 
@@ -495,28 +800,73 @@ function channelPage(id) {
     ownCard(id), identity(id)), resetAll(id)];
 }
 
-function micPage() {
-  const id = 'mic', lvl = el('div.gatelevel', { 'aria-hidden': 'true' }, el('i'));
-  gateBar = lvl;
+/** Steps for a voice changer, with a tick once they are done. */
+function guide(id) {
+  const m = mixOf(id), c = det.app.cards, name = k => c[k] ? c[k][0] : k[0] === 'r' ? `To SiR ${find(id).name}` : `SiR ${find(id).name}`, mic = name(id);
+  const users = det.app.listeners.filter(a => a.mic === id && a.on).map(a => a.name).join(', ');
+  const source = m.feeds.find(f => f.key.startsWith('d:'));
+  const step = (n, done, text, now) => el('div.step2' + (done ? '.done' : ''), {}, el('b', {}, done ? sign('check') : String(n)), el('span.grow', {}, text, el('small', {}, now)));
+  return box({ card: 'guide', glyph: 'changer', title: 'Setting up your voice changer', hint: 'Leave Discord until last. The ticks appear by themselves while the mixer is on.', full: true },
+    step(1, false, 'In the voice changer, choose SiR Mic as its microphone or input.', `Never choose ${mic} there: it would hear itself.`),
+    m.own ? step(2, !!m.players, `In the voice changer, choose ${name('r' + id.slice(1))} as its output or speaker.`, m.players ? `${m.players.join(', ')} plays into it.` : 'Nothing plays into it yet.')
+      : step(2, !!source && !source.gone, 'Keep the voice changer’s own microphone under “Made from” below.', !source ? 'Add it under “Made from”.' : source.gone ? `${source.name} isn’t there. Start the voice changer.` : `${source.name} is connected.`),
+    step(3, !!users, `In Discord, choose ${mic} as the input device, and turn off Discord’s own noise suppression if your voice sounds thin.`, users ? `${users} is using it.` : 'No app is using it yet.'),
+    el('div.actions', {}, button('close', 'Hide this', () => send({ t: 'guide', id, v: false }))));
+}
+
+const mixOf = id => det.app.mics[id] || { feeds: [], more: [] };
+function feedRow(id, f) {
+  const now = () => mixOf(id).feeds.find(x => x.key === f.key) || f, key = `feed ${id} ${f.key}`;
+  const get = () => current(key, now().v), off = () => current('m ' + key, now().m);
+  const s = slide({ label: `Volume of ${f.name}`, get, reset: () => hold(key, 1, false, v => ({ t: 'feedlevel', id, from: f.key, v })), set: (v, down) => { hold(key, Math.round(v * 1000) / 1000, down, v => ({ t: 'feedlevel', id, from: f.key, v })); refresh(); } });
+  const num = el('span.val'), i = icon(''), quiet = el('button.key', { onclick: act(() => toggle('m ' + key, off(), v => ({ t: 'feedmute', id, from: f.key, v }))) }, i);
+  on(() => { const v = get(), m = off(); s.style.setProperty('--v', v); s.setAttribute('aria-valuenow', Math.round(v * 100)); num.textContent = m ? 'Muted' : percent(v); draw(i, hello.glyphs[m ? 'muted' : 'sound']); press(quiet, m, `Mute ${f.name}`); });
+  return el('div.set.loud' + (f.gone ? '.warned' : ''), {}, el('div.grow', {}, el('div.line', {}, el('span', {}, icon(f.glyph), ' ', f.gone ? `${f.name} (unplugged)` : f.name), num), s), quiet,
+    el('button.key', { 'aria-label': `Take ${f.name} away`, onclick: act(() => send({ t: 'feed', id, from: f.key, v: false })) }, sign('remove')));
+}
+const sources = id => box({ card: 'sources', glyph: 'voice', title: 'Made from', hint: 'One source or a mix of several. A mic can’t be made from itself, not even by way of another.', full: true },
+  watch(el('div.feeds'), () => mixOf(id).feeds.map(f => [f.key, f.name, f.gone]), () => mixOf(id).feeds.length ? mixOf(id).feeds.map(f => feedRow(id, f)) : el('div.hint', {}, 'Nothing yet, so this mic is silent.')),
+  el('div.actions', {}, button('add', 'Add a source', () => choice('Add a source', mixOf(id).more.map(([key, name, glyph, why]) => ({ label: name, about: why || '', glyph, go: () => why ? note(why) : send({ t: 'feed', id, from: key, v: true }) }))))));
+
+function noiseCard(id, extra = []) {
+  const key = id === 'mic' ? 'noise' : 'noise ' + id, now = () => (id === 'mic' ? state.mic : state.mics.find(m => m.id === id) || state.mic).noise;
   const strength = el('div.hint');
   on(() => {
     const a = val(id, 'denoise.amount');
     strength.textContent = a >= .995 ? 'No limit: nothing of the original sound is mixed back in.' : `Noise gets at most ${Math.round(-20 * Math.log10(Math.max(1 - a, 1e-6)))} dB quieter, because some of the original sound stays in.`;
   });
-  const now = () => state.mic.noise;
-  const quick = pickRow('Preset', hello.noise.map(n => ({ id: n, label: n })), () => current('noise', now()), v => {
-    for (const k of [...held.keys()]) if (k.startsWith('set mic denoise.')) held.delete(k);
-    hold('noise', v, false, v => ({ t: 'noise', v }));
+  const quick = pickRow('Preset', hello.noise.map(n => ({ id: n, label: n })), () => current(key, now()), v => {
+    for (const k of [...held.keys()]) if (k.startsWith(`set ${id} denoise.`)) held.delete(k);
+    hold(key, v, false, v => ({ t: 'noise', v, id }));
     refresh();
   });
-  const noise = fromTable('voice', id, 'denoise', quick);
+  const noise = fromTable('voice', id, 'denoise', quick, extra);
   // Next to the slider it explains.
   noise.querySelector('.knob').append(strength);
-  return [equalizer(id, 'voice'), columns( noise,
+  return noise;
+}
+
+function voicePage(id) {
+  const gain = cardOf('voice', 'input').items[0], treated = el('div.hint', {}, 'SiR mics bring their own noise cancellation, so it isn’t done again for them. This is for other sources.');
+  on(() => { treated.hidden = !mixOf(id).treated; });
+  return [
+    watch(el('div'), () => mixOf(id).loop, () => mixOf(id).loop ? el('div.status.warned', {}, icon(hello.glyphs.loop), el('span', {}, mixOf(id).loop)) : null),
+    watch(el('div'), () => [mixOf(id).guide, mixOf(id).own, mixOf(id).players, mixOf(id).feeds.map(f => [f.key, f.gone]), det.app.listeners, det.app.cards, find(id) && find(id).name], () => mixOf(id).guide && find(id) ? guide(id) : null),
+    sources(id), equalizer(id, 'voice'), columns(
+      box({ card: 'volume', glyph: 'sound', title: 'Volume', hint: 'What apps hear.' }, volumeRow(id, 'Volume'), state.stream ? volumeRow('s:' + id, 'Volume for your stream') : null, setting(id, gain)),
+      noiseCard(id, treated),
+      ...['reduction', 'gate', 'compressor', 'smart', 'sidetone'].map(k => fromTable('voice', id, k)),
+      listeners(id), ownCard(id), mixOf(id).own ? ownCard('r' + id.slice(1)) : null, identity(id)), resetAll(id)];
+}
+
+function micPage() {
+  const id = 'mic', lvl = el('div.gatelevel', { 'aria-hidden': 'true' }, el('i'));
+  gateBar = lvl;
+  return [equalizer(id, 'voice'), columns( noiseCard(id),
     fromTable('voice', id, 'input', deviceRow('mic')),
     fromTable('voice', id, 'send', [deviceRow('mic_out'), volumeRow('mic', 'Volume'), state.stream ? volumeRow('s:mic', 'Volume for your stream') : null]),
     fromTable('voice', id, 'reduction'), fromTable('voice', id, 'gate', [], lvl), fromTable('voice', id, 'compressor'), fromTable('voice', id, 'smart'), fromTable('voice', id, 'sidetone'),
-    listeners(), ownCard(id), box({ card: 'face', glyph: 'edit', title: 'Icon and colour' }, face('mic'))), resetAll(id)];
+    listeners('mic'), ownCard(id), box({ card: 'face', glyph: 'edit', title: 'Icon and colour' }, face('mic'))), resetAll(id)];
 }
 let gateBar = null;
 function gateLevel([level, open]) {
@@ -536,8 +886,9 @@ function appRow(a) {
     icon(t ? t.icon : hello.glyphs.out), el('span.grow', {}, a.name, el('small', {}, a.stuck ? 'This app picks its own output and can’t be moved. Change it in the app.' : `${whereName(a.to)}${a.on ? ', playing now' : ''}`)), sign('down'));
 }
 
-const listeners = () => box({ card: 'listeners', glyph: 'mic', title: 'Apps using your mic' }, watch(el('div.list'), () => det.app.listeners, () => det.app.listeners.length ? det.app.listeners.map(a =>
-  el('div.row' + (a.direct ? '.warned' : ''), {}, icon(hello.glyphs[a.direct ? 'warn' : 'mic']), el('span.grow', {}, a.name, el('small', {}, a.direct ? 'Uses the mic directly, so without your effects. Choose SiR Mic in that app.' : a.on ? 'Listening now' : 'Open, but not listening')))) : el('div.hint', {}, 'No app is using it right now.')));
+const heardBy = of => det.app.listeners.filter(a => !of || (a.mic || 'mic') === of);
+const listeners = of => box({ card: 'listeners', glyph: 'mic', title: 'Apps using your mic' }, watch(el('div.list'), () => heardBy(of), () => heardBy(of).length ? heardBy(of).map(a =>
+  el('div.row' + (a.direct ? '.warned' : ''), {}, icon(hello.glyphs[a.direct ? 'warn' : 'mic']), el('span.grow', {}, a.name, el('small', {}, a.direct ? 'Uses the mic directly, so without your effects. Choose SiR Mic in that app.' : (a.on ? 'Listening now' : 'Open, but not listening') + (!of && a.mic && find(a.mic) ? `, through SiR ${find(a.mic).name}` : ''))))) : el('div.hint', {}, 'No app is using it right now.')));
 
 const appsPage = () => columns(
   box({ card: 'list', glyph: 'app', title: 'Where apps play', hint: 'Tap an app to move it to another channel.' }, watch(el('div.list'), () => [det.app.apps, faces()], () => det.app.apps.length ? det.app.apps.map(appRow) : el('div.hint', {}, 'No app has played sound yet.'))),
@@ -584,9 +935,10 @@ function devicesPage() {
       fromTable('app', 'app', 'defaults', [], watch(el('div'), () => det.app.left && val('app', 'defaults'), () => det.app.left && val('app', 'defaults') ? [
         el('div.status.warned', {}, icon(hello.glyphs.warn), el('span', {}, 'You or another program chose another Windows default, so it was left alone.')),
         button('undo', 'Use ours again', () => ask('Use ours again?', 'Sound can stop for a moment while Windows switches.', 'Use ours', () => send({ t: 'retake' })))] : null)),
-      box({ card: 'cards', glyph: 'card', title: "SiR Audio's own sound devices", hint: 'One for every channel, in Windows while the mixer is on. Turn them on or off on the PC.' },
-        watch(el('div.list'), () => [det.app.cards, det.app.cards_on, det.app.driver, faces()], () => [...state.channels.map(c => [c.id, c.name, c.icon, rgb(c.color)]), ['mic', 'Mic', find('mic').icon, find('mic').color], ['stream', 'Stream mix', hello.glyphs.stream]].map(([id, name, glyph, color]) =>
-          el('div.row', { c: color }, icon(glyph), el('span.grow', {}, name, el('small', {}, cardLine(id)[1]))))))),
+      box({ card: 'cards', glyph: 'card', title: "SiR Audio's own sound devices", hint: 'One for every channel, in Windows while the mixer is on. Turn them on or off on the PC, and tap one to change its quality.' },
+        qualityRow(''),
+        watch(el('div.list'), () => [det.app.cards, det.app.cards_on, det.app.driver, det.app.quality, faces()], () => [...state.channels.map(c => [c.id, c.name, c.icon, rgb(c.color)]), ['mic', 'Mic', find('mic').icon, find('mic').color], ['stream', 'Stream mix', hello.glyphs.stream], ...state.mics.flatMap(m => [[m.id, m.name, m.icon, rgb(m.color)], ...mixOf(m.id).own ? [['r' + m.id.slice(1), 'To ' + m.name, hello.glyphs.changer, rgb(m.color)]] : []])].map(([id, name, glyph, color]) =>
+          el('button.row', { c: color, onclick: act(() => qualitySheet(id)) }, icon(glyph), el('span.grow', {}, name, el('small', {}, cardLine(id)[1])), el('span.val', {}, qualityName(qualityOf(id)))))))),
   ];
 }
 
@@ -597,7 +949,7 @@ function mixerExtras() {
   on(() => made.update());
   setTimeout(() => made.fit());
   return columns(
-    box({ card: 'power', glyph: 'power', title: 'Mixer' }, tile, el('div.actions', {}, button('add', 'Add a channel', addChannel))),
+    box({ card: 'power', glyph: 'power', title: 'Mixer' }, tile, el('div.actions', {}, button('add', 'Add a channel', addChannel), button('add', 'Add a mic', addMic))),
     fromTable('app', 'app', 'stream'),
     box({ card: 'master', glyph: find('master').icon, title: 'Master' }, face('master')));
 }
@@ -672,7 +1024,7 @@ function buildPanel() {
     on(n.update);
     main.replaceChildren(n.e);
   } else {
-    const page = el('div.panel', {}, ...[(PAGES[at] || (() => channelPage(at)))()].flat().filter(Boolean));
+    const page = el('div.panel', {}, ...[(PAGES[at] || (() => (isAdded(at) ? voicePage : channelPage)(at)))()].flat().filter(Boolean));
     if (isSound(at)) on(() => { const t = find(at); if (t) { page.style.setProperty('--c', t.color); page.style.setProperty('--ink-c', t.ink); } });
     main.replaceChildren(page);
   }

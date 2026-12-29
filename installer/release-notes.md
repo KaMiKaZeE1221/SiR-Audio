@@ -1,4 +1,4 @@
-SiR Audio is a free audio mixer for Windows 10 and 11 (64-bit). Games, chat, music and anything else each get a volume, mute, equalizer and effects of their own, and show up in Windows as sound devices such as "SiR Game". Your mic gets noise cancellation, a gate, a compressor and an equalizer, and other apps can use the result as "SiR Mic". You can control it all from a phone or tablet in your own network. No account, no ads.
+SiR Audio is a free audio mixer for Windows 10 and 11 (64-bit). Games, chat, music and anything else each get a volume, mute, equalizer and effects of their own, and show up in Windows as sound devices such as "SiR Game". Your mic gets noise cancellation, a gate, a compressor and an equalizer, and other apps can use the result as "SiR Mic". You can add more microphones, for a voice changer for example. You can control it all from a phone or tablet in your own network. No account, no ads.
 
 [Pictures and everything it does](https://github.com/KaMiKaZeE1221/SiR-Audio#readme)
 

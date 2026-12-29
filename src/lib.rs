@@ -5,6 +5,8 @@ pub mod config;
 pub mod demo;
 pub mod dsp;
 pub mod engine;
+pub mod feeds;
+pub mod format;
 pub mod looks;
 pub mod params;
 pub mod presets;

@@ -8,11 +8,12 @@ mod looks;
 mod mixer;
 mod settings;
 pub mod theme;
+pub mod voices;
 mod widgets;
 
-use crate::cards::{CardState, Key as CardKey};
+use crate::cards::{CardState, Format, Key as CardKey};
 use crate::config::*;
-use crate::engine::{MASTER_METER, MIC_METER, STREAM_METER};
+use crate::engine::{MASTER_METER, METERS, MIC_METER, STREAM_METER, VOICE_METER};
 use crate::params::*;
 use eframe::egui::*;
 use std::collections::HashMap;
@@ -25,8 +26,10 @@ use widgets::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Mixer,
-    /// A channel, or `MIC`.
+    /// A channel, an added mic, or `MIC`.
     Channel(ChannelId),
+    /// What an added mic should be made from.
+    NewMic,
     Settings(Tab),
 }
 
@@ -39,10 +42,17 @@ pub enum Tab {
     General,
 }
 
-/// Everything needed to bring a removed channel back.
+enum Gone {
+    Channel(Channel),
+    /// And the mics that were mixed from it.
+    Voice(Voice, Vec<(ChannelId, Feed)>),
+}
+
+/// Everything needed to bring a removed channel or mic back.
 struct Removed {
-    channel: Channel,
+    what: Gone,
     at: usize,
+    formats: Vec<(CardKey, Format)>,
     apps: Vec<String>,
     keys: Vec<(Action, Hotkey)>,
     catch_all: bool,
@@ -83,8 +93,22 @@ static LAST: Mutex<Page> = Mutex::new(Page::Mixer);
 /// No channel has this id.
 const NO_TAP: ChannelId = MIC - 1;
 
-pub fn target_of(id: ChannelId) -> Target {
-    if id == MIC { Target::Mic } else { Target::Channel(id) }
+pub fn target_of(p: &Params, id: ChannelId) -> Target {
+    match id {
+        MIC => Target::Mic,
+        _ if p.voice(id).is_some() => Target::Voice(id),
+        _ => Target::Channel(id),
+    }
+}
+
+fn eq_of(p: &mut Params, id: ChannelId) -> &mut Eq {
+    if let Some(i) = p.channels.iter().position(|c| c.id == id) {
+        return &mut p.channels[i].strip.eq;
+    }
+    match p.voices.iter().position(|v| v.id == id) {
+        Some(i) => &mut p.voices[i].mic.eq,
+        None => &mut p.mic.eq,
+    }
 }
 
 impl App {
@@ -98,7 +122,7 @@ impl App {
             state,
             page: *LAST.lock().unwrap(),
             eq: Default::default(),
-            meters: vec![Meter::default(); MAX_CHANNELS + 3],
+            meters: vec![Meter::default(); METERS],
             drawn: Instant::now(),
             heard: Instant::now(),
             icons: HashMap::new(),
@@ -145,18 +169,41 @@ impl App {
     fn remove_channel(&mut self, ui: &Ui, c: &mut Config, id: ChannelId) {
         let Some(at) = c.params.channels.iter().position(|ch| ch.id == id) else { return };
         let removed = Removed {
-            channel: c.params.channels[at].clone(),
+            what: Gone::Channel(c.params.channels[at].clone()),
             at,
+            formats: c.cards.formats.iter().filter(|f| f.0 == CardKey::Channel(id)).copied().collect(),
             apps: c.rules.iter().filter(|r| *r.1 == Some(id)).map(|r| r.0.clone()).collect(),
             keys: c.hotkeys.iter().filter(|h| h.0.target() == Some(Target::Channel(id))).copied().collect(),
             catch_all: c.catch_all == Some(id),
         };
+        let name = c.params.channels[at].name.clone();
         c.remove_channel(id);
+        self.removed(ui, id, name, removed);
+    }
+
+    fn remove_voice(&mut self, ui: &Ui, c: &mut Config, id: ChannelId) {
+        let Some(at) = c.params.voices.iter().position(|v| v.id == id) else { return };
+        let (voice, name) = (c.params.voices[at].clone(), c.params.voices[at].name.clone());
+        let from = |f: &&Feed| f.from == Source::Mic(id);
+        let feeds = c.params.voices.iter().flat_map(|v| v.feeds.iter().filter(from).map(|f| (v.id, f.clone()))).collect();
+        let removed = Removed {
+            what: Gone::Voice(voice, feeds),
+            at,
+            formats: c.cards.formats.iter().filter(|f| matches!(f.0, CardKey::Voice(v) | CardKey::Return(v) if v == id)).copied().collect(),
+            apps: Vec::new(),
+            keys: c.hotkeys.iter().filter(|h| h.0.target() == Some(Target::Voice(id))).copied().collect(),
+            catch_all: false,
+        };
+        c.remove_voice(id);
+        self.removed(ui, id, name, removed);
+    }
+
+    fn removed(&mut self, ui: &Ui, id: ChannelId, name: String, removed: Removed) {
         if self.page == Page::Channel(id) {
             self.page = Page::Mixer;
         }
         self.notice = Some(Notice {
-            text: format!("{} removed", removed.channel.name),
+            text: format!("{name} removed"),
             glyph: icons::REMOVE,
             until: ui.input(|i| i.time) + 10.0,
             undo: Some(removed),
@@ -164,8 +211,26 @@ impl App {
     }
 
     fn put_back(c: &mut Config, r: Removed) {
-        let id = r.channel.id;
-        c.params.channels.insert(r.at.min(c.params.channels.len()), r.channel);
+        let id = match r.what {
+            Gone::Channel(ch) => {
+                let id = ch.id;
+                c.params.channels.insert(r.at.min(c.params.channels.len()), ch);
+                id
+            }
+            Gone::Voice(v, feeds) => {
+                let id = v.id;
+                c.params.voices.insert(r.at.min(c.params.voices.len()), v);
+                for (to, feed) in feeds {
+                    if c.params.feed_problem(to, &feed.from).is_none() {
+                        c.params.voice_mut(to).into_iter().for_each(|v| v.feeds.push(feed.clone()));
+                    }
+                }
+                id
+            }
+        };
+        for (key, format) in r.formats {
+            c.cards.set_format(key, Some(format));
+        }
         c.rules.extend(r.apps.into_iter().map(|a| (a, Some(id))));
         for (action, keys) in r.keys {
             if c.used_by(keys).is_none() {
@@ -233,8 +298,10 @@ impl App {
                 }
             });
         });
-        // What has to fit underneath: mic, settings and the start button.
-        let room = (ui.available_height() - 214.0).max(80.0);
+        // What has to fit underneath: mics, settings and the start button.
+        let free = ui.available_height() - 240.0;
+        let mics = (c.params.voices.len() as f32 * 40.0).min((free - c.params.channels.len() as f32 * 40.0).max(120.0));
+        let room = (free - mics).max(80.0);
         ScrollArea::vertical().id_salt("channels").max_height(room).show(ui, |ui| {
             ui.set_width(ui.available_width());
             for i in 0..c.params.channels.len() {
@@ -246,11 +313,29 @@ impl App {
         });
         ui.add_space(8.0);
         hairline(ui);
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Mics").font(strong(12.5)).color(pal().faint));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, icons::ADD, "Add a mic", 28.0).clicked() {
+                    self.page = Page::NewMic;
+                }
+            });
+        });
         {
             let (glyph, color) = look(Target::Mic, &c.params);
             self.rail_item(ui, Page::Channel(MIC), glyph, "Mic", color, c.params.mic.out.mute)
         };
+        ScrollArea::vertical().id_salt("mics").max_height(mics).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for i in 0..c.params.voices.len() {
+                let v = &c.params.voices[i];
+                let (id, name, muted) = (v.id, v.name.clone(), v.mic.out.mute);
+                let (glyph, color) = look(Target::Voice(id), &c.params);
+                ui.push_id(id, |ui| self.rail_item(ui, Page::Channel(id), glyph, &name, color, muted));
+            }
+        });
         let news = self.state.updates.waiting();
         let r = self.rail_item(ui, Page::Settings(if news { Tab::General } else { Tab::Devices }), icons::SETTINGS, "Settings", pal().accent, false);
         if news {
@@ -306,6 +391,7 @@ impl App {
             Target::Master => MASTER_METER,
             Target::Mic => MIC_METER,
             Target::Channel(id) => p.channels.iter().position(|c| c.id == id).unwrap_or(STREAM_METER),
+            Target::Voice(id) => p.voices.iter().position(|v| v.id == id).map_or(STREAM_METER, |i| VOICE_METER + i),
         };
         self.meters[i]
     }
@@ -388,7 +474,7 @@ impl App {
         // Nobody needs the spectrum anywhere else.
         self.state.shared.tap_source.store(if let Page::Channel(id) = self.page { id } else { NO_TAP }, Relaxed);
         if let Page::Channel(id) = self.page {
-            if id != MIC && c.params.channel(id).is_none() {
+            if id != MIC && c.params.channel(id).is_none() && c.params.voice(id).is_none() {
                 self.page = Page::Mixer;
             }
         }
@@ -407,6 +493,7 @@ impl App {
         CentralPanel::default().frame(Frame::new().fill(pal().back).inner_margin(Margin::same(20))).show(ui, |ui| match self.page {
             Page::Mixer => self.mixer(ui, &mut c, &status),
             Page::Channel(id) => self.channel(ui, &mut c, &status, id),
+            Page::NewMic => self.new_mic(ui, &mut c, &status),
             Page::Settings(tab) => self.settings(ui, &mut c, &status, tab),
         });
         self.toast(ui, &mut c);
@@ -454,7 +541,7 @@ pub fn app_mark() -> IconData {
 
 fn card_wanted(c: &Config, key: CardKey) -> bool {
     c.cards.on && match key {
-        CardKey::Channel(_) => true,
+        CardKey::Channel(_) | CardKey::Voice(_) | CardKey::Return(_) => true,
         CardKey::Mic => c.cards.mic,
         CardKey::Stream => c.cards.stream,
     }

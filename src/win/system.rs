@@ -386,7 +386,7 @@ pub(crate) fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
     let f = target.fader(p).copied().unwrap_or_default();
     super::osd::Reading {
         icon: match (f.mute, target) {
-            (true, Target::Mic) => icons::MIC_MUTED,
+            (true, Target::Mic | Target::Voice(_)) => icons::MIC_MUTED,
             (true, _) => icons::MUTED,
             _ => theme::look(target, p).0,
         },

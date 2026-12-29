@@ -90,6 +90,7 @@ macro_rules! shared {
     (eq) => {
         card("eq", "eq", "Equalizer", "Drag the dots. Tap one to set it precisely.", vec![
             switch!("eq.on", "Equalizer", "", "", eq.on),
+            switch!("eq.room", "Make room", "", "", eq.room),
             slide!("eq.bass", "Bass", "", "", range::QUICK, Decibels, eq.bass),
             slide!("eq.voice", "Voice", "", "", range::QUICK, Decibels, eq.voice),
             slide!("eq.treble", "Treble", "", "", range::QUICK, Decibels, eq.treble),
@@ -310,7 +311,7 @@ mod tests {
     /// The page says the same as the app, and takes the same values.
     #[test]
     fn the_page_offers_what_the_app_does() {
-        let app = concat!(include_str!("../ui/channel.rs"), include_str!("../ui/settings.rs"), include_str!("../ui/looks.rs"));
+        let app = concat!(include_str!("../ui/channel.rs"), include_str!("../ui/settings.rs"), include_str!("../ui/looks.rs"), include_str!("../ui/eq_view.rs"));
         check(&STRIP, app);
         check(&VOICE, app);
         check(&APP, app);

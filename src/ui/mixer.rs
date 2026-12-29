@@ -25,6 +25,15 @@ pub fn app_name(exe: &str) -> &str {
     }
 }
 
+fn page_of(t: Target) -> ChannelId {
+    if let Target::Channel(id) | Target::Voice(id) = t { id } else { MIC }
+}
+
+fn mic_effects_on(m: &Mic) -> usize {
+    let eq = m.eq.on && (m.eq.active().iter().any(|b| b.on && (b.gain != 0.0 || !b.kind.has_gain())) || (!m.eq.advanced && [m.eq.bass, m.eq.voice, m.eq.treble].iter().any(|v| *v != 0.0)));
+    [eq, m.denoise.on, m.gate.on, m.compressor.on, m.smart.on, m.background.on, m.impact.on].iter().filter(|on| **on).count()
+}
+
 fn effects_on(s: &Strip) -> usize {
     let eq = s.eq.on && (s.eq.bands.iter().any(|b| b.on && (b.gain != 0.0 || !b.kind.has_gain())) || [s.eq.bass, s.eq.voice, s.eq.treble] != [0.0; 3]);
     [eq, s.spatial.on, s.smart.on, s.denoise.on, s.gate.on, s.compressor.on, s.boost_db > 0.0].iter().filter(|x| **x).count()
@@ -152,7 +161,9 @@ impl App {
     fn console(&mut self, ui: &mut Ui, rect: Rect, c: &mut Config, status: &Status) {
         let streamer = c.params.streamer_mode;
         let (least, most) = if streamer { (156.0, 320.0) } else { (124.0, 290.0) };
-        let n = c.params.channels.len();
+        // Channels first, then added mics.
+        let ids: Vec<ChannelId> = c.params.channels.iter().map(|ch| ch.id).chain(c.params.voices.iter().map(|v| v.id)).collect();
+        let n = ids.len();
         // Mic and master are as wide as the channels, within reason.
         let fixed = (rect.width() / (n as f32 + 2.8) * 2.0).clamp(292.0, if streamer { 460.0 } else { 420.0 }).round();
         let p = ui.painter();
@@ -169,9 +180,12 @@ impl App {
         inside.set_clip_rect(area.shrink2(vec2(1.0, 0.0)));
         let out = ScrollArea::horizontal().id_salt("strips").auto_shrink(false).show(&mut inside, |ui| {
             let (all, _) = ui.allocate_exact_size(vec2(width * n as f32 + slot, area.height()), Sense::hover());
-            let ids: Vec<_> = c.params.channels.iter().map(|ch| ch.id).collect();
             let landing = self.drop_channel(ui, all, width, &ids, c);
-            for (i, id) in ids.iter().enumerate() {
+            // Channels and mics stay apart.
+            let channels = c.params.channels.len();
+            let dragged = DragAndDrop::payload::<DraggedChannel>(ui.ctx()).and_then(|d| ids.iter().position(|i| *i == d.0));
+            for (own, id) in ids.iter().enumerate() {
+                let (i, target) = (own, target_of(&c.params, *id));
                 // While one is dragged, the others already make room for it.
                 let i = match landing {
                     Some((from, to)) if i == from => to,
@@ -182,14 +196,18 @@ impl App {
                 let x = ui.ctx().animate_value_with_time(Id::unique(("strip place", *id)), i as f32, 0.12);
                 let strip = Rect::from_min_size(all.min + vec2(x * width, 0.0), vec2(width, all.height()));
                 // Off-screen strips cost nothing, unless they are being dragged.
-                if ui.is_rect_visible(strip) || ui.ctx().is_being_dragged(Id::unique(("strip head", Target::Channel(*id)))) {
-                    self.strip(ui, strip, c, status, Target::Channel(*id));
+                if ui.is_rect_visible(strip) || ui.ctx().is_being_dragged(Id::unique(("strip head", target))) {
+                    self.strip(ui, strip, c, status, target);
                 }
                 let line = pos2(strip.right(), strip.top());
                 ui.painter().vline(line.x, Rangef::new(line.y + 1.0, strip.bottom() - 1.0), Stroke::new(1.0, pal().line));
                 if dragging::<DraggedChannel>(ui) {
                     let here = landing.is_some_and(|(from, _)| ids[from] == *id);
-                    place(ui, strip.shrink2(vec2(3.0, 4.0)), rd(10.0), pal().accent, here);
+                    if dragged.is_some_and(|d| (d < channels) == (own < channels)) {
+                        place(ui, strip.shrink2(vec2(3.0, 4.0)), rd(10.0), pal().accent, here);
+                    } else {
+                        no_place(ui, strip, CornerRadius::ZERO, pal().panel);
+                    }
                 }
             }
             let slot = Rect::from_min_max(pos2(all.left() + width * n as f32, all.top()), all.max);
@@ -234,14 +252,19 @@ impl App {
         let id = DragAndDrop::payload::<DraggedChannel>(ui.ctx())?.0;
         let from = ids.iter().position(|i| *i == id)?;
         let to = landing_at(at.x - all.left(), width, ids.len());
+        let channels = c.params.channels.len();
+        let to = if from < channels { to.min(channels - 1) } else { to.max(channels) };
         if dropped::<DraggedChannel>(ui, all).is_some() {
-            c.params.move_channel(id, to);
+            if from < channels { c.params.move_channel(id, to) } else { c.params.move_voice(id, to - channels) }
         }
         Some((from, to))
     }
 
-    /// The space after the last channel.
+    /// The space after the last strip: for channels, and a smaller part for mics.
     fn add_slot(&mut self, ui: &mut Ui, rect: Rect, c: &mut Config) {
+        let foot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 124.0), rect.max);
+        let rect = Rect::from_min_max(rect.min, pos2(rect.right(), foot.top() + 14.0));
+        self.add_mic_slot(ui, foot);
         let r = ui.interact(rect.shrink(12.0), ui.scope_id().with("add channel"), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add a channel"));
         let hot = over::<DraggedApp>(ui, rect);
@@ -282,6 +305,24 @@ impl App {
         r.on_hover_text("A channel has its own volume, effects and shortcuts.");
     }
 
+    fn add_mic_slot(&mut self, ui: &mut Ui, rect: Rect) {
+        let r = ui.interact(rect.shrink(12.0), ui.scope_id().with("add mic"), Sense::click());
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Add a mic"));
+        let t = ui.ctx().animate_bool_responsive(r.id, r.hovered() || r.has_focus());
+        let p = ui.painter();
+        p.rect_filled(r.rect, rd(10.0), pal().raised.gamma_multiply(0.7 * t));
+        let b = r.rect.shrink(0.5);
+        p.extend(Shape::dashed_line(&[b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()], Stroke::new(1.0, pal().edge.lerp_to_gamma(pal().accent, t * 0.6)), 6.0, 5.0));
+        let mid = r.rect.center();
+        p.circle_filled(mid - vec2(0.0, 14.0), 16.0, pal().raised.lerp_to_gamma(pal().accent, t));
+        icon(p, mid - vec2(0.0, 14.0), icons::MIC, 17.0, pal().text.lerp_to_gamma(ink_on(pal().accent), t));
+        p.text(mid + vec2(0.0, 18.0), Align2::CENTER_CENTER, if rect.width() < 118.0 { "Add mic" } else { "Add a mic" }, strong(14.0), pal().text);
+        if r.clicked() {
+            self.page = Page::NewMic;
+        }
+        r.on_hover_text("Another microphone in Windows, for a voice changer for example. It has its own sound, volume and effects.");
+    }
+
     fn strip(&mut self, ui: &mut Ui, rect: Rect, c: &mut Config, status: &Status, target: Target) {
         let id = Id::unique(("strip", target));
         let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
@@ -311,16 +352,19 @@ impl App {
         let effects = match target {
             Target::Channel(id) => c.params.channel(id).map(|ch| effects_on(&ch.strip)),
             Target::Mic => Some(1),
+            Target::Voice(id) => c.params.voice(id).map(|v| mic_effects_on(&v.mic)),
             Target::Master => None,
         };
         let p = &mut c.params;
         let pair = match target {
             Target::Master => Some((&mut p.master, &mut p.stream_master)),
             Target::Mic => Some((&mut p.mic.out, &mut p.mic.stream)),
+            Target::Voice(id) => p.voice_mut(id).map(|v| (&mut v.mic.out, &mut v.mic.stream)),
             Target::Channel(id) => p.channel_mut(id).map(|ch| (&mut ch.strip.monitor, &mut ch.strip.stream)),
         };
         let Some((mine, stream)) = pair else { return };
-        let mine_is = if target == Target::Mic { ("Apps", icons::CHAT_APPS) } else { ("You", icons::OUTPUT) };
+        let is_mic = matches!(target, Target::Mic | Target::Voice(_));
+        let mine_is = if is_mic { ("Apps", icons::CHAT_APPS) } else { ("You", icons::OUTPUT) };
         let mut faders = vec![(mine, mine_is, meter)];
         if streamer {
             faders.push((stream, ("Stream", icons::STREAM), stream_meter));
@@ -344,7 +388,7 @@ impl App {
             fader(ui, lane, id.with(("fader", i)), f, meter, color, n == 1, &format!("{name} volume, {who}"));
 
             let key = Rect::from_min_size(keys.min + vec2(i as f32 * (key_w + 6.0), 0.0), vec2(key_w, 34.0));
-            let (off, on) = if target == Target::Mic { (icons::MIC, icons::MIC_MUTED) } else { (icons::SOUND, icons::MUTED) };
+            let (off, on) = if is_mic { (icons::MIC, icons::MIC_MUTED) } else { (icons::SOUND, icons::MUTED) };
             let what = if streamer { format!("{name} for {}", who.to_lowercase()) } else { name.clone() };
             let tip = if f.mute { format!("Unmute {what}") } else { format!("Mute {what}") };
             if console_key(ui, key, id.with(("mute", i)), if f.mute { on } else { off }, f.mute.then_some(pal().mute), &tip).clicked() {
@@ -359,7 +403,7 @@ impl App {
                 (_, n) => format!("Equalizer and effects: {n} on"),
             };
             if console_key(ui, key, id.with("effects"), icons::EFFECTS, None, &tip).clicked() {
-                self.page = Page::Channel(channel.unwrap_or(MIC));
+                self.page = Page::Channel(page_of(target));
             }
             if on > 0 {
                 ui.painter().circle_filled(key.right_top() + vec2(-8.0, 8.0), 3.0, color);
@@ -373,7 +417,8 @@ impl App {
         ui.shrink_clip_rect(inside.expand2(vec2(4.0, 2.0)));
         match target {
             Target::Channel(id) => self.app_list(&mut ui, status, Some(id), color),
-            Target::Mic => self.mic_list(&mut ui, status, color),
+            Target::Mic => self.mic_list(&mut ui, status, None, "SiR Mic", color),
+            Target::Voice(id) => self.mic_list(&mut ui, status, Some(id), &format!("SiR {name}"), color),
             Target::Master => {
                 ui.add_space(2.0);
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -392,7 +437,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn strip_head(&mut self, ui: &mut Ui, rect: Rect, c: &mut Config, target: Target, glyph: &str, name: &str, color: Color32) {
         let head = Rect::from_min_size(rect.min, vec2(rect.width(), HEAD));
-        let movable = matches!(target, Target::Channel(_));
+        let movable = matches!(target, Target::Channel(_) | Target::Voice(_));
         let sense = if movable { Sense::click_and_drag() } else { Sense::click() };
         let key = Id::unique(("strip head", target));
         let r = ui.interact(head, key, sense);
@@ -418,9 +463,9 @@ impl App {
             p.rect_stroke(head.shrink(4.0), rd(8.0), Stroke::new(1.5, pal().accent), StrokeKind::Inside);
         }
         if target != Target::Master && r.clicked() {
-            self.page = Page::Channel(if let Target::Channel(id) = target { id } else { MIC });
+            self.page = Page::Channel(page_of(target));
         }
-        let Target::Channel(id) = target else {
+        let (Target::Channel(id) | Target::Voice(id)) = target else {
             if target == Target::Mic {
                 r.on_hover_text("Open mic settings");
             }
@@ -454,6 +499,9 @@ impl App {
 
     /// Everything that can be done to a channel as a whole.
     pub(super) fn channel_menu(&mut self, ui: &mut Ui, c: &mut Config, id: ChannelId) {
+        if c.params.voice(id).is_some() {
+            return self.voice_menu(ui, c, id);
+        }
         menu_fit(ui, 200.0, []);
         let n = c.params.channels.len();
         let Some(at) = c.params.channels.iter().position(|ch| ch.id == id) else { return };
@@ -533,9 +581,16 @@ impl App {
         });
     }
 
-    /// Who is using the mic.
-    fn mic_list(&mut self, ui: &mut Ui, status: &Status, color: Color32) {
-        if status.mic_apps.is_empty() {
+    /// Who is using the mic, or an added one, and what is wrong with it.
+    pub(super) fn mic_list(&mut self, ui: &mut Ui, status: &Status, voice: Option<ChannelId>, device: &str, color: Color32) {
+        if let Some(exe) = voice.and_then(|v| status.loops.get(&v)) {
+            ui.horizontal(|ui| {
+                glyph(ui, icons::WARN, 15.0, pal().warn);
+                ui.add(Label::new(RichText::new(format!("{} would hear itself", app_name(exe))).size(12.5).color(pal().warn)).truncate());
+            }).response.on_hover_text(super::voices::loop_text(exe, device));
+        }
+        let apps: Vec<MicApp> = status.mic_apps.iter().filter(|a| a.voice == voice).cloned().collect();
+        if apps.is_empty() {
             let rect = ui.max_rect();
             icon(ui.painter(), rect.center() - vec2(0.0, 12.0), icons::MIC, 22.0, pal().edge);
             ui.painter().text(rect.center() + vec2(0.0, 12.0), Align2::CENTER_CENTER, "No app is using it", plain(13.0), pal().faint);
@@ -543,7 +598,7 @@ impl App {
         }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            for app in &status.mic_apps {
+            for app in &apps {
                 let name = app_name(&app.exe);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 r.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
@@ -562,7 +617,7 @@ impl App {
                 r.on_hover_text(if app.direct {
                     format!("{name} {now}, straight from your mic, without noise cancellation or effects. Choose SiR Mic as the microphone in its own settings.")
                 } else {
-                    format!("{name} {now} through SiR Mic.")
+                    format!("{name} {now} through {device}.")
                 });
             }
         });

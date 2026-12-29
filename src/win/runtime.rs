@@ -8,11 +8,12 @@
 //! app and per extra device. Audio crosses between them only through `ring`.
 use super::process::{parents, ProcessRef};
 use super::{devices, policy, stream::*, usbip};
-use crate::cards::{CardState, unplug_left_behind, Keeper, Key, Lines};
+use crate::cards::{CardState, unplug_left_behind, Format, Keeper, Key, Lines, Wanted};
 use crate::config::*;
 use crate::dsp::ring::{self, Reader, Writer};
 use crate::engine::Engine;
-use crate::params::ChannelId;
+use crate::feeds::{self, Busy, Clean, Cleaning, Place, Route, Tapped, Taps};
+use crate::params::{ChannelId, Denoise, Source};
 use crate::dsp::noise::MicCleaner;
 use crate::routing::capture_roots;
 use crate::steady::{self, *};
@@ -21,6 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Stands for noise cancellation where a source of a mic is expected.
+const CLEANER: u64 = u64::MAX;
 
 /// Frames kept between a capture thread and the mixer (15 ms).
 const BUFFER: usize = 720;
@@ -98,7 +102,7 @@ fn render_worker(device: DeviceRef, mut from: Reader) -> Worker {
 
 /// The AI runs here and not in the mixer, so that a slow moment can't disturb
 /// what you hear.
-fn mic_worker(state: Arc<State>, mic: DeviceRef, mut to: Writer) -> Worker {
+fn mic_worker(state: Arc<State>, mic: DeviceRef, mut to: Writer, taps: Tapped) -> Worker {
     let id = mic.id;
     Worker::new(format!("Your mic, {},", mic.name), move |stop| {
         let mut cleaner = MicCleaner::default();
@@ -110,10 +114,12 @@ fn mic_worker(state: Arc<State>, mic: DeviceRef, mut to: Writer) -> Worker {
         while !stop.load(Relaxed) {
             buf.clear();
             cap.read(&mut buf, 100)?;
+            taps.raw.push(&buf);
             let start = Instant::now();
             cleaner.process(state.shared.denoise(), &mut buf);
             let took = start.elapsed().as_secs_f32() * 1000.0;
             to.push(&buf);
+            taps.clean.push(&buf);
             (busy, worst, sound) = (busy + took, worst.max(took), sound + buf.len() as f32 / 96.0);
             if told.elapsed() > Duration::from_secs(30) {
                 detail!("Noise cancellation took {:.1}% of the time, {worst:.1} ms at most", busy / sound.max(1.0) * 100.0);
@@ -121,6 +127,36 @@ fn mic_worker(state: Arc<State>, mic: DeviceRef, mut to: Writer) -> Worker {
                     note!("This PC is too busy for the noise cancellation; the mic may stutter. The Light engine needs less.");
                 }
                 (busy, worst, sound, told) = (0.0, 0.0, 0.0, Instant::now());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A microphone that only added mics use, passed on as it is.
+fn input_worker(id: String, name: String, taps: Tapped) -> Worker {
+    Worker::new(format!("The microphone {name}"), move |stop| {
+        let mut cap = Capture::input(Some(&id))?;
+        let mut buf = Vec::new();
+        while !stop.load(Relaxed) {
+            buf.clear();
+            cap.read(&mut buf, 100)?;
+            taps.raw.push(&buf);
+        }
+        Ok(())
+    })
+}
+
+/// Noise cancellation that SiR Mic doesn't have going already.
+fn cleaning_worker(from: Reader, settings: Arc<Mutex<Denoise>>, to: Taps) -> Worker {
+    let mut from = Some(from);
+    Worker::new("Noise cancellation for an added mic".into(), move |stop| {
+        // The network has to be made on the thread that uses it.
+        let Some(mut c) = from.take().map(|from| Cleaning::new(from, settings.clone(), to.clone())) else { return Ok(()) };
+        c.prepare();
+        while !stop.load(Relaxed) {
+            if !c.step() {
+                sleep(Duration::from_millis(2));
             }
         }
         Ok(())
@@ -136,6 +172,11 @@ enum Patch {
     RemoveCard(ChannelId),
     MicCard(Option<Writer>),
     StreamCard(Option<Writer>),
+    /// One of the sources of an added mic.
+    Feed(ChannelId, u64, Reader),
+    RemoveFeed(ChannelId, u64),
+    /// Where an added mic goes.
+    VoiceCard(ChannelId, Option<Writer>),
     Mic(Option<Reader>),
     MicOut(Option<Writer>),
     StreamOut(Option<Writer>),
@@ -148,6 +189,7 @@ fn mixer_worker(state: Arc<State>, output: DeviceRef, patches: mpsc::Receiver<Pa
     let mut apps: Vec<(u32, Arc<AtomicU32>, Reader)> = Vec::new();
     let mut cards: Vec<(ChannelId, Reader)> = Vec::new();
     let (mut mic, mut mic_out, mut stream_out) = (None::<Reader>, None::<Writer>, None::<Writer>);
+    let (mut feeds, mut voices) = (Vec::<(ChannelId, u64, Reader)>::new(), Vec::<(ChannelId, Writer)>::new());
     let (mut mic_card, mut stream_card) = (None::<Writer>, None::<Writer>);
     Worker::new(format!("Playing to {}", output.name), move |stop| {
         live.store(false, Relaxed);
@@ -163,6 +205,12 @@ fn mixer_worker(state: Arc<State>, output: DeviceRef, patches: mpsc::Receiver<Pa
                     Patch::RemoveCard(id) => cards.retain(|c| c.0 != id),
                     Patch::MicCard(w) => mic_card = w,
                     Patch::StreamCard(w) => stream_card = w,
+                    Patch::Feed(id, key, r) => feeds.push((id, key, r)),
+                    Patch::RemoveFeed(id, key) => feeds.retain(|f| (f.0, f.1) != (id, key)),
+                    Patch::VoiceCard(id, w) => {
+                        voices.retain(|v| v.0 != id);
+                        voices.extend(w.map(|w| (id, w)));
+                    }
                     Patch::Mic(r) => mic = r,
                     Patch::MicOut(w) => mic_out = w,
                     Patch::StreamOut(w) => stream_out = w,
@@ -181,7 +229,15 @@ fn mixer_worker(state: Arc<State>, output: DeviceRef, patches: mpsc::Receiver<Pa
             if let Some(m) = &mut mic {
                 m.add_to(&mut engine.mic);
             }
+            for (id, key, r) in &mut feeds {
+                engine.feed(*id, *key, |b| r.add_to(b));
+            }
             engine.process();
+            for (id, w) in &mut voices {
+                if let Some(sound) = engine.voice(*id) {
+                    w.push(sound);
+                }
+            }
             for w in [&mut mic_out, &mut mic_card].into_iter().flatten() {
                 w.push(&engine.mic_out);
             }
@@ -218,7 +274,12 @@ struct Live {
     patches: mpsc::Sender<Patch>,
     running: Arc<AtomicBool>,
     taken: HashMap<u32, Taken>,
-    mic: Option<(String, Worker)>,
+    /// Every microphone that is open. Only one of them makes SiR Mic.
+    mics: HashMap<String, (bool, Worker)>,
+    taps: HashMap<String, Tapped>,
+    routes: Vec<Route>,
+    /// By the mic it was started for and where the sound comes from.
+    cleaners: HashMap<(ChannelId, Place), (Arc<Mutex<Denoise>>, Taps, Worker)>,
     mic_out: Option<(String, Worker)>,
     stream_out: Option<(String, Worker)>,
     lines: Lines,
@@ -235,9 +296,24 @@ struct Seen {
     places: BTreeSet<String>,
     /// The same, playing or not.
     open: BTreeSet<String>,
+    /// Added mics whose own output it plays into. Not counted above.
+    into: BTreeSet<ChannelId>,
 }
 
 impl Seen {
+    /// Playing into an added mic is a choice of its own and none of the
+    /// mixer's business. True if the app does nothing else.
+    fn set_apart(&mut self, returns: &HashMap<String, ChannelId>) -> bool {
+        if !self.open.iter().any(|id| returns.contains_key(id)) {
+            return false;
+        }
+        self.into = self.places.iter().filter_map(|id| returns.get(id).copied()).collect();
+        self.places.retain(|id| !returns.contains_key(id));
+        self.open.retain(|id| !returns.contains_key(id));
+        self.playing = !self.places.is_empty();
+        !self.playing && (self.open.is_empty() || !self.into.is_empty())
+    }
+
     /// Ignores the difference between "Steam.exe" and "steam.exe".
     fn key(&self) -> String {
         self.exe.to_lowercase()
@@ -305,7 +381,7 @@ impl Ours {
 
     /// Leaves ours out. The mixer must never listen to itself, so the name
     /// counts too.
-    fn leave_out(&mut self, list: Vec<DeviceInfo>, cards: &[(Key, String)]) -> Vec<DeviceRef> {
+    fn leave_out(&mut self, list: Vec<DeviceInfo>, cards: &[Wanted]) -> Vec<DeviceRef> {
         let named = |name: &str| cards.iter().any(|c| name.starts_with(&format!("{} (", c.1)) || name.ends_with(&format!("({})", c.1)) || name.ends_with(&format!("- {})", c.1)));
         list.into_iter().filter(|d| self.key(&d.id).is_none() && !named(&d.name)).map(|d| DeviceRef { id: d.id, name: d.name }).collect()
     }
@@ -331,7 +407,7 @@ fn look(names: &mut HashMap<u32, (u64, String)>, sessions: Vec<devices::Session>
                 names.insert(s.pid, (born, path));
             }
             let path = names[&s.pid].1.clone();
-            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: BTreeSet::new(), open: BTreeSet::new() });
+            by_pid.insert(s.pid, Seen { pid: s.pid, exe: exe_of(&path), path, playing: false, places: BTreeSet::new(), open: BTreeSet::new(), into: BTreeSet::new() });
         }
         let seen = by_pid.get_mut(&s.pid).unwrap();
         seen.open.insert(s.device.clone());
@@ -350,20 +426,40 @@ fn look(names: &mut HashMap<u32, (u64, String)>, sessions: Vec<devices::Session>
 /// Every app that records from SiR Mic or from the mic itself, once, by name.
 fn mic_users(recording: &[Seen], c: &Config, mut ours: impl FnMut(&str) -> Option<Key>) -> Vec<MicApp> {
     let raw = c.devices.mic.as_ref().map(|m| m.id.as_str());
-    let mut apps: BTreeMap<String, MicApp> = BTreeMap::new();
+    let mut apps: BTreeMap<(Option<ChannelId>, String), MicApp> = BTreeMap::new();
     for s in recording {
+        for id in &s.open {
+            if let Some(Key::Voice(voice)) = ours(id) {
+                let app = apps.entry((Some(voice), s.key())).or_insert_with(|| MicApp { exe: s.exe.clone(), voice: Some(voice), ..Default::default() });
+                app.active |= s.places.contains(id);
+            }
+        }
         let through = s.open.iter().any(|id| ours(id) == Some(Key::Mic));
         let direct = s.open.iter().any(|id| Some(id.as_str()) == raw);
         if !through && !direct {
             continue;
         }
         let past = if s.playing { s.places.iter().any(|id| Some(id.as_str()) == raw) } else { !through };
-        let app = apps.entry(s.key()).or_insert_with(|| MicApp { exe: s.exe.clone(), ..Default::default() });
+        let app = apps.entry((None, s.key())).or_insert_with(|| MicApp { exe: s.exe.clone(), ..Default::default() });
         // What is recording now counts for more than what only could.
         app.direct = if s.playing == app.active { app.direct || past } else if s.playing { past } else { app.direct };
         app.active |= s.playing;
     }
     apps.into_values().collect()
+}
+
+/// What every app plays into and records from right now, as far as added mics go.
+fn busy<'a>(playing: impl Iterator<Item = &'a Seen>, recording: &[Seen], mut ours: impl FnMut(&str) -> Option<Key>) -> Vec<Busy> {
+    let mut all: BTreeMap<String, Busy> = BTreeMap::new();
+    for s in playing.filter(|s| !s.into.is_empty()) {
+        all.entry(s.key()).or_insert_with(|| Busy { exe: s.exe.clone(), plays: BTreeSet::new(), records: BTreeSet::new() }).plays.extend(&s.into);
+    }
+    for s in recording {
+        if let Some(b) = all.get_mut(&s.key()) {
+            b.records.extend(s.places.iter().filter_map(|id| if let Some(Key::Voice(v)) = ours(id) { Some(v) } else { None }));
+        }
+    }
+    all.into_values().collect()
 }
 
 impl Live {
@@ -385,7 +481,10 @@ impl Live {
             patches,
             running,
             taken: HashMap::new(),
-            mic: None,
+            mics: HashMap::new(),
+            taps: HashMap::new(),
+            routes: Vec::new(),
+            cleaners: HashMap::new(),
             mic_out: None,
             stream_out: None,
             lines,
@@ -407,11 +506,15 @@ impl Live {
     }
 
     /// Connects our own devices to the audio loop.
-    fn sync_cards(&mut self, wanted: &[(Key, String)]) {
+    fn sync_cards(&mut self, wanted: &[Wanted]) {
         let want: HashSet<Key> = wanted.iter().map(|w| w.0).collect();
         for key in self.cards.symmetric_difference(&want) {
             let line = self.lines.get(*key);
             let on = want.contains(key);
+            // The outputs of added mics are connected in `sync_feeds`.
+            if matches!(key, Key::Return(_)) {
+                continue;
+            }
             if !on {
                 line.disconnect();
             }
@@ -420,6 +523,8 @@ impl Live {
                 Key::Channel(id) => Patch::RemoveCard(*id),
                 Key::Mic => Patch::MicCard(on.then(|| line.recorded())),
                 Key::Stream => Patch::StreamCard(on.then(|| line.recorded())),
+                Key::Voice(id) => Patch::VoiceCard(*id, on.then(|| line.recorded())),
+                Key::Return(_) => continue,
             });
         }
         self.cards = want;
@@ -427,16 +532,17 @@ impl Live {
 
     fn sync_devices(&mut self, state: &Arc<State>, c: &Config) {
         let mic = c.devices.mic.clone();
-        if self.mic.as_ref().map(|m| &m.0) != mic.as_ref().map(|m| &m.id) {
+        let now = self.mics.iter().find(|m| m.1 .0).map(|m| m.0.clone());
+        if now.as_ref() != mic.as_ref().map(|m| &m.id) {
             note!("Mic: {}", mic.as_ref().map_or("none", |m| &m.name));
-            self.mic = mic.map(|m| {
+            // `sync_feeds` opens it again if an added mic needs it.
+            now.map(|id| self.mics.remove(&id));
+            let _ = self.patches.send(Patch::Mic(mic.map(|m| {
                 let (w, r) = ring::pair(BUFFER);
-                let _ = self.patches.send(Patch::Mic(Some(r)));
-                (m.id.clone(), mic_worker(state.clone(), m, w))
-            });
-            if self.mic.is_none() {
-                let _ = self.patches.send(Patch::Mic(None));
-            }
+                let taps = self.taps.entry(m.id.clone()).or_default().clone();
+                self.mics.insert(m.id.clone(), (true, mic_worker(state.clone(), m, w, taps)));
+                r
+            })));
         }
         let outs: [(_, _, fn(Option<Writer>) -> Patch); 2] = [
             (&mut self.mic_out, c.devices.mic_out.clone(), Patch::MicOut),
@@ -455,6 +561,85 @@ impl Live {
                 let _ = self.patches.send(patch(None));
             }
         }
+    }
+
+    /// Connects the sources of added mics. Without our own devices nobody could
+    /// hear those mics, so nothing is opened for them.
+    fn sync_feeds(&mut self, c: &Config, shut: &BTreeMap<ChannelId, String>, own: bool) {
+        let mic = c.devices.mic.as_ref();
+        let routes = if own { feeds::routes(&c.params, mic, shut) } else { Vec::new() };
+        for old in self.routes.iter().filter(|r| !routes.contains(r)) {
+            let _ = self.patches.send(Patch::RemoveFeed(old.mic, old.key));
+            match &old.place {
+                Place::Own(id) => self.lines.get(Key::Return(*id)).disconnect(),
+                Place::Device(id) => {
+                    if let Some(t) = self.taps.get(id) {
+                        t.raw.remove(old.mic, old.key);
+                        t.clean.remove(old.mic, old.key);
+                    }
+                }
+            }
+            if let Clean::With(by) = old.clean {
+                if let Some(c) = self.cleaners.get(&(by, old.place.clone())) {
+                    c.1.remove(old.mic, old.key);
+                }
+            }
+        }
+        // Before anything new is connected.
+        let leads: HashSet<(ChannelId, Place)> = routes.iter().filter_map(|r| if let Clean::With(by) = r.clean { Some((by, r.place.clone())) } else { None }).collect();
+        for (by, place) in self.cleaners.keys().filter(|k| !leads.contains(k)) {
+            if let Place::Device(id) = place {
+                self.taps.get(id).inspect(|t| t.raw.remove(*by, CLEANER));
+            }
+        }
+        self.cleaners.retain(|k, _| leads.contains(k));
+        let needed = feeds::devices(&routes, mic);
+        self.mics.retain(|id, m| m.0 || needed.contains(id));
+        self.taps.retain(|id, _| needed.contains(id));
+        for id in needed {
+            if !self.mics.contains_key(&id) {
+                let feeds = c.params.voices.iter().flat_map(|v| &v.feeds);
+                let name = feeds.filter_map(|f| if let Source::Device(d) = &f.from { Some(d) } else { None }).find(|d| d.id == id).map_or(String::new(), |d| d.name.clone());
+                note!("An added mic uses {name}");
+                let taps = self.taps.entry(id.clone()).or_default().clone();
+                self.mics.insert(id.clone(), (false, input_worker(id, name, taps)));
+            }
+        }
+        for lead in leads {
+            let Some(settings) = c.params.voice(lead.0).map(|v| v.mic.denoise) else { continue };
+            if let Some(c) = self.cleaners.get(&lead) {
+                *c.0.lock().unwrap() = settings;
+                continue;
+            }
+            let from = match &lead.1 {
+                Place::Own(id) => self.lines.get(Key::Return(*id)).played(),
+                Place::Device(id) => {
+                    let (w, r) = ring::pair(BUFFER);
+                    self.taps.entry(id.clone()).or_default().raw.add(lead.0, CLEANER, w);
+                    r
+                }
+            };
+            let (settings, to) = (Arc::new(Mutex::new(settings)), Taps::default());
+            let worker = cleaning_worker(from, settings.clone(), to.clone());
+            self.cleaners.insert(lead, (settings, to, worker));
+        }
+        for r in routes.iter().filter(|r| !self.routes.contains(r)) {
+            let tap = match (r.clean, &r.place) {
+                (Clean::With(by), place) => self.cleaners.get(&(by, place.clone())).map(|c| c.1.clone()),
+                (Clean::WithSir, Place::Device(id)) => self.taps.get(id).map(|t| t.clean.clone()),
+                (Clean::No, Place::Device(id)) => self.taps.get(id).map(|t| t.raw.clone()),
+                (_, Place::Own(id)) => {
+                    let _ = self.patches.send(Patch::Feed(r.mic, r.key, self.lines.get(Key::Return(*id)).played()));
+                    None
+                }
+            };
+            if let Some(tap) = tap {
+                let (w, reader) = ring::pair(BUFFER);
+                tap.add(r.mic, r.key, w);
+                let _ = self.patches.send(Patch::Feed(r.mic, r.key, reader));
+            }
+        }
+        self.routes = routes;
     }
 
     fn release(&mut self, pid: u32) {
@@ -581,6 +766,11 @@ impl Live {
 
     fn stop(mut self, state: &State, routing: &policy::AppRouting) {
         self.sync_cards(&[]);
+        for r in &self.routes {
+            if let Place::Own(id) = r.place {
+                self.lines.get(Key::Return(id)).disconnect();
+            }
+        }
         let mut running: Vec<(u32, String)> = self.taken.iter()
             .filter(|(_, t)| t.process.running())
             .filter_map(|(pid, t)| Some((*pid, t.process.path()?))).collect();
@@ -743,9 +933,9 @@ fn give_back_defaults(state: &State, ours: &mut Ours) {
 struct Names(HashMap<String, u32>);
 
 impl Names {
-    fn check(&mut self, ours: &Ours, wanted: &[(Key, String)]) {
+    fn check(&mut self, ours: &Ours, wanted: &[Wanted]) {
         for (id, key) in ours.known.iter().filter_map(|(id, key)| Some((id, (*key)?))) {
-            let Some((_, name)) = wanted.iter().find(|w| w.0 == key) else { continue };
+            let Some((_, name, _)) = wanted.iter().find(|w| w.0 == key) else { continue };
             let tries = self.0.entry(format!("{id}{name}")).or_default();
             if *tries >= 3 {
                 continue;
@@ -761,6 +951,45 @@ impl Names {
                     note!("Windows calls {name} \"{now}\"; renaming it: {}", result.map_or_else(|e| e.message(), |_| "done".into()));
                 }
                 Err(_) => *tries += 1,
+            }
+        }
+    }
+}
+
+/// Makes sure Windows took over a new quality. It keeps settings by device and
+/// doesn't say what it does when the device no longer has the one it kept.
+#[derive(Default)]
+struct Formats {
+    tries: BTreeMap<(String, Format), (u32, Option<Instant>)>,
+    now: BTreeMap<Key, Format>,
+}
+
+impl Formats {
+    /// `ids` are those that are plugged in.
+    fn check(&mut self, ids: &BTreeMap<Key, String>, wanted: &[Wanted]) {
+        self.now.retain(|key, _| ids.contains_key(key));
+        for (key, id) in ids {
+            let Some((_, name, want)) = wanted.iter().find(|w| w.0 == *key) else { continue };
+            // Coming back to an earlier choice counts as new.
+            self.tries.retain(|(i, f), _| i != id || f == want);
+            let (tries, last) = self.tries.entry((id.clone(), *want)).or_default();
+            if *tries >= 3 || last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                continue;
+            }
+            *last = Some(Instant::now());
+            match policy::device_format(id) {
+                Some(now) if now == *want => {
+                    self.now.insert(*key, now);
+                    detail!("Windows uses {name} with {}", now.name());
+                    *tries = 3;
+                }
+                Some(now) => {
+                    self.now.insert(*key, now);
+                    *tries += 1;
+                    let result = policy::set_device_format(id, *want);
+                    note!("Windows uses {name} with {} instead of {}; changing it: {}", now.name(), want.name(), result.map_or_else(|e| e.message(), |_| "done".into()));
+                }
+                None => *tries += 1,
             }
         }
     }
@@ -868,12 +1097,14 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let (mut listed_at, mut searched) = (None::<(u32, Instant)>, None::<Instant>);
     let mut icons: HashMap<String, Option<Arc<AppIcon>>> = HashMap::new();
     let mut keeper: Option<(Keeper, Defaults)> = None;
-    let (mut homes, mut titles) = (Homes::default(), Names::default());
+    let (mut homes, mut titles, mut formats) = (Homes::default(), Names::default(), Formats::default());
+    let mut shut: BTreeMap<ChannelId, String> = BTreeMap::new();
     let (mut outputs, mut inputs): (Vec<DeviceRef>, Vec<DeviceRef>) = Default::default();
     let mut listed: (Vec<String>, Vec<String>) = Default::default();
     // What is wanted, and since when. A name being typed isn't final yet.
     let mut asked = (Vec::new(), Instant::now());
-    let mut cards = Vec::new();
+    let mut cards: Vec<Wanted> = Vec::new();
+    let mut cards_since = Instant::now();
     let (mut told_states, mut told_apps) = (BTreeMap::new(), String::new());
     while !stop.load(Relaxed) {
         let c = state.get();
@@ -902,10 +1133,20 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 let mine = c.wanted_cards();
                 (outputs, inputs) = (ours.leave_out(o, &mine), ours.leave_out(i, &mine));
                 let mut d = c.devices.clone();
-                if d.relink(&outputs, &inputs) {
+                let mut voices = c.params.voices.clone();
+                let more = voices.iter_mut().flat_map(|v| &mut v.feeds).filter_map(|f| if let Source::Device(d) = &mut f.from { Some(d) } else { None }).collect();
+                if d.relink(&outputs, &inputs, more) {
                     note!("Found a device again that Windows gave a new id");
                     // Unless the user has just chosen something else.
-                    state.edit(|now| if now.devices == c.devices { now.devices = d });
+                    state.edit(|now| {
+                        if now.devices == c.devices {
+                            now.devices = d;
+                        }
+                        if now.params.voices == c.params.voices {
+                            now.params.voices = voices;
+                            now.params.tidy();
+                        }
+                    });
                 }
                 let now = (outputs.iter().map(|d| d.name.clone()).collect::<Vec<_>>(), inputs.iter().map(|d| d.name.clone()).collect::<Vec<_>>());
                 if now != listed {
@@ -982,6 +1223,9 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             asked = (want, time);
         }
         if keeper.is_none() || asked.0.is_empty() || asked.1.elapsed() > Duration::from_millis(1500) {
+            if cards != asked.0 {
+                cards_since = time;
+            }
             cards = asked.0.clone();
         }
         if cards.is_empty() && keeper.is_some() {
@@ -994,6 +1238,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         }
         let mut field = Field::default();
         let (mut card_states, mut given_up) = (BTreeMap::new(), false);
+        let mut returns = HashMap::new();
         if let Some((k, d)) = &mut keeper {
             k.want(cards.clone());
             card_states = k.states();
@@ -1009,6 +1254,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             }
             let ids: BTreeMap<Key, String> = ours.known.iter().filter_map(|(id, key)| Some(((*key)?, id.clone()))).filter(|(key, id)| on(key) && active.contains(id)).collect();
             field.cards = ids.iter().filter_map(|(key, id)| if let Key::Channel(ch) = key { Some((*ch, id.clone())) } else { None }).collect();
+            returns = ours.known.iter().filter_map(|(id, key)| if let Some(Key::Return(v)) = key { Some((id.clone(), *v)) } else { None }).collect();
             let playing = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
             let mut want = DefaultDevices::default();
             // Without a channel for new apps, Windows' output stays as it is.
@@ -1022,11 +1268,17 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 want[3] = want[2].clone();
             }
             let real: Vec<String> = outputs.iter().chain(&inputs).map(|d| d.id.clone()).collect();
-            if live.is_some() {
-                d.check(state, &c, &mut ours, field.cards.len(), &real, &want);
+            // While the ones that matter are out for a new name or quality,
+            // whatever Windows falls back to is nobody's choice.
+            let coming = |key: Key| cards.iter().any(|w| w.0 == key) && !ids.contains_key(&key) && !matches!(card_states.get(&key), Some(CardState::Failed(_)));
+            let between = cards_since.elapsed() < Duration::from_secs(20) && c.cards.take_defaults && (c.catch_all.is_some_and(|id| coming(Key::Channel(id))) || coming(Key::Mic));
+            if live.is_some() && !between {
+                let up = card_states.values().filter(|s| **s == CardState::On).count();
+                d.check(state, &c, &mut ours, up * 100 + ids.len(), &real, &want);
                 given_up = want[0].is_some() && d.keeper.given_up();
             }
             titles.check(&ours, &cards);
+            formats.check(&ids, &cards);
         }
         let [default, calls, default_input, _] = devices::defaults();
         field.default = default;
@@ -1035,7 +1287,22 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             field.follow = field.default.as_ref().and_then(|d| field.channel(d));
         }
 
-        let seen = look(&mut names, devices::sessions(false).unwrap_or_default());
+        let mut seen = look(&mut names, devices::sessions(false).unwrap_or_default());
+        // Voice changers and the like.
+        let apart: Vec<Seen> = seen.extract_if(.., |s| s.set_apart(&returns)).collect();
+        let mut players: BTreeMap<ChannelId, BTreeSet<String>> = BTreeMap::new();
+        for s in seen.iter().chain(&apart) {
+            for id in &s.into {
+                players.entry(*id).or_default().insert(s.exe.clone());
+            }
+        }
+        let now_shut = feeds::loops(&c.params, &busy(seen.iter().chain(&apart), &recording, |id| ours.key(id)));
+        if now_shut != shut {
+            for (id, exe) in now_shut.iter().filter(|s| !shut.contains_key(s.0)) {
+                note!("{exe} records from a mic that it plays into itself. {} is shut until that changes", Target::Voice(*id).name(&c.params));
+            }
+            shut = now_shut;
+        }
         // One place for all processes of an app.
         let mut places: BTreeMap<String, (BTreeSet<String>, Vec<u32>)> = BTreeMap::new();
         for s in &seen {
@@ -1059,6 +1326,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             if let Some(l) = &mut live {
                 l.sync_cards(if keeper.is_some() { &cards } else { &[] });
                 l.sync_devices(state, &c);
+                l.sync_feeds(&c, &shut, keeper.is_some());
                 l.tell(&c, &at);
                 if let Some(spare) = l.spare.clone() {
                     l.sync_apps(state, r, &at, &seen, &spare);
@@ -1069,13 +1337,13 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 }
             }
             if state.peek(|c| !c.moved.is_empty()) {
-                let running: Vec<_> = seen.iter().map(|s| (s.pid, s.path.clone())).collect();
+                let running: Vec<_> = seen.iter().chain(&apart).map(|s| (s.pid, s.path.clone())).collect();
                 put_back(state, r, &running, |path| keep.contains(path));
             }
         }
 
         let known = icons.len();
-        for s in seen.iter().chain(&recording) {
+        for s in seen.iter().chain(&apart).chain(&recording) {
             icons.entry(s.key()).or_insert_with(|| super::icons::of(&s.path).map(Arc::new));
         }
         let fresh_icons = (icons.len() != known).then(|| Arc::new(icons.clone()));
@@ -1112,6 +1380,9 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             st.driver = driver.clone();
             // Nothing about a card that is only just being asked for.
             st.cards = card_states;
+            st.formats = formats.now.clone();
+            st.loops = shut.clone();
+            st.voice_players = players;
             if let Some(i) = fresh_icons {
                 st.icons = i;
             }
@@ -1145,6 +1416,7 @@ mod tests {
             playing: !active.is_empty(),
             places: active.iter().map(|s| s.to_string()).collect(),
             open: open.iter().map(|s| s.to_string()).collect(),
+            into: BTreeSet::new(),
         };
         let seen = [
             app(1, "obs64.exe", &["real"], &["real"]),
@@ -1189,7 +1461,7 @@ mod tests {
     fn our_own_devices_are_never_offered() {
         let dev = |id: &str, name: &str| DeviceInfo { id: id.into(), name: name.into() };
         let mut ours = Ours { known: HashMap::from([("a".to_string(), Some(Key::Channel(GAME)))]), looked: Some(Instant::now()) };
-        let cards = [(Key::Channel(GAME), "SiR Game".to_string()), (Key::Mic, "SiR Mic".to_string())];
+        let cards = [(Key::Channel(GAME), "SiR Game".to_string(), Format::default()), (Key::Mic, "SiR Mic".to_string(), Format::default())];
         let list = vec![
             dev("a", "Renamed in Windows"),
             // Too new for Windows to have told us what they are.

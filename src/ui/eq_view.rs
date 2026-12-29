@@ -2,7 +2,7 @@
 use super::icons;
 use super::theme::*;
 use super::widgets::*;
-use crate::dsp::eq::response_db;
+use crate::dsp::eq::{on_grid, Curve};
 use crate::engine::TAP;
 use crate::looks::EqLook;
 use crate::params::*;
@@ -15,14 +15,47 @@ const POINTS: usize = 160;
 
 pub struct EqView {
     pub band: usize,
+    /// The same among the 32, and all that are selected.
+    wide_band: usize,
+    chosen: [bool; WIDE],
+    selecting: bool,
+    hold: Hold,
+    /// Working a curve out takes a moment, so it is kept while nothing changes.
+    curve: (Eq, Curve),
     fft: Arc<dyn RealToComplex<f32>>,
     bars: Vec<f32>,
 }
 
 impl Default for EqView {
     fn default() -> Self {
-        Self { band: 5, fft: RealFftPlanner::new().plan_fft_forward(TAP), bars: vec![0.0; POINTS] }
+        Self { wide_band: 18, chosen: std::array::from_fn(|i| i == 18), selecting: false, hold: Hold::Nothing, curve: Default::default(), band: 5, fft: RealFftPlanner::new().plan_fft_forward(TAP), bars: vec![0.0; POINTS] }
     }
+}
+
+/// What the pointer is doing among the 32 bands.
+#[derive(Clone, Copy)]
+enum Hold {
+    Nothing,
+    /// Drawing: the band and gain it was at last.
+    Draw(usize, f32),
+    /// Selecting from this band on.
+    Range(usize),
+    /// Moving what is selected: from this gain, and what the bands had.
+    Move(f32, [f32; WIDE]),
+}
+
+/// Half a band more on either side than the 32 bands reach.
+fn wide_pos(freq: f32) -> f32 {
+    ((freq / 16.0).log2() * 3.0 + 0.5) / WIDE as f32
+}
+
+fn wide_freq(t: f32) -> f32 {
+    16.0 * 2f32.powf((t * WIDE as f32 - 0.5) / 3.0)
+}
+
+/// As short as it gets.
+fn short_hz(f: f32) -> String {
+    if f >= 1000.0 { format!("{}k", (f / 10.0).round() / 100.0) } else { format!("{}", (f * 2.0).round() / 2.0) }
 }
 
 fn freq_at(t: f32) -> f32 {
@@ -66,7 +99,255 @@ impl EqView {
         }
     }
 
+    fn curve(&mut self, eq: &Eq) -> &Curve {
+        if self.curve.0 != *eq {
+            self.curve = (eq.clone(), Curve::new(eq));
+        }
+        &self.curve.1
+    }
+
+    /// How far the curve goes up, and what to do about it.
+    pub fn room(&mut self, ui: &mut Ui, eq: &mut Eq, color: Color32) {
+        let (top, room) = {
+            let c = self.curve(eq);
+            (c.top, c.room)
+        };
+        // With ten bands there is nothing to say until it gets extreme.
+        if !eq.advanced && !eq.room && top < 10.0 {
+            return;
+        }
+        ui.horizontal(|ui| {
+            switch(ui, &mut eq.room, color, "Make room");
+            ui.label("Make room");
+            let (glyph_, ink, text) = if room < -0.05 {
+                (icons::CHECK, pal().dim, format!("Everything is {:.1} dB quieter, so the highest point of the curve can't distort.", -room))
+            } else if top > 6.0 {
+                (icons::WARN, pal().warn, format!("Up to {top:.0} dB louder. Loud sounds will be squeezed by the limiter; Make room prevents that."))
+            } else {
+                (icons::INFO, pal().faint, format!("Highest point: {top:+.1} dB."))
+            };
+            glyph(ui, glyph_, 15.0, ink);
+            ui.add(Label::new(RichText::new(text).size(13.0).color(ink)).truncate());
+        });
+    }
+
+    /// The 32 bands as a row of sliders on the same graph.
+    fn show_wide(&mut self, ui: &mut Ui, eq: &mut Eq, tap: &[f32], color: Color32, height: f32) {
+        let look = eq_look();
+        if matches!(look, EqLook::Filled | EqLook::Spectrum | EqLook::Lamps) {
+            self.analyse(tap, ui.input(|i| i.stable_dt).min(0.1));
+        }
+        let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        r.widget_info(|| WidgetInfo::labeled(Role::Slider, true, format!("Equalizer, band at {}", hz(eq.active()[self.wide_band].freq))));
+        let p = ui.painter_at(outer);
+        p.rect_filled(outer, rd(8.0), pal().well);
+        let plot = Rect::from_min_max(outer.min + vec2(38.0, 12.0), outer.max - vec2(12.0, 26.0));
+        let w = plot.width() / WIDE as f32;
+        let x = |i: usize| plot.left() + (i as f32 + 0.5) * w;
+        let y = |db: f32| plot.center().y - plot.height() * 0.5 * (db / RANGE).clamp(-1.05, 1.05);
+        let small = FontId::proportional(12.0);
+        for db in [-12, -6, 0, 6, 12] {
+            let c = if db == 0 { pal().line } else { pal().line.gamma_multiply(0.45) };
+            p.hline(plot.x_range(), y(db as f32), Stroke::new(1.0, c));
+            p.text(pos2(plot.left() - 8.0, y(db as f32)), Align2::RIGHT_CENTER, format!("{db:+}").replace("+0", "0"), small.clone(), pal().faint);
+        }
+        // Only as many labels as can be read.
+        let every = (36.0 / w).ceil().max(1.0) as usize;
+        for i in 0..WIDE {
+            let near = i.abs_diff(self.wide_band);
+            if near == 0 || (near >= every && i % every == 0) {
+                p.text(pos2(x(i), plot.bottom() + 8.0), Align2::CENTER_TOP, short_hz(eq.active()[i].freq), small.clone(), if near == 0 { pal().text } else { pal().faint });
+            }
+        }
+        // The spectrum is worked out from 20 Hz on, and that is where it starts.
+        let heard = Rect::from_x_y_ranges(plot.left() + plot.width() * wide_pos(20.0)..=plot.left() + plot.width() * wide_pos(20_000.0), plot.y_range());
+        spectrum(&p, &self.bars, heard, look, color);
+
+        let band_at = |at: Pos2| (((at.x - plot.left()) / w).floor().max(0.0) as usize).min(WIDE - 1);
+        let gain_at = |at: Pos2| (((plot.center().y - at.y) / plot.height() * 2.0 * RANGE).clamp(-RANGE, RANGE) * 10.0).round() / 10.0 + 0.0;
+        let before = eq.wide.clone();
+        let set = |b: &mut Band, gain: f32| {
+            b.gain = gain.clamp(-RANGE, RANGE);
+            b.on = true;
+        };
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        if let Some(at) = r.interact_pointer_pos().filter(|_| r.is_pointer_button_down_on() || r.dragged()) {
+            let (i, gain) = (band_at(at), gain_at(at));
+            let bands = eq.active_mut();
+            match self.hold {
+                Hold::Nothing => {
+                    r.request_focus();
+                    if ctrl {
+                        self.chosen[i] = !self.chosen[i];
+                        self.hold = Hold::Range(WIDE);
+                    } else if shift {
+                        let from = self.wide_band;
+                        self.chosen = std::array::from_fn(|n| (from.min(i)..=from.max(i)).contains(&n));
+                        self.hold = Hold::Range(from);
+                    } else if self.selecting && self.chosen[i] && (y(bands[i].gain) - at.y).abs() < 40.0 {
+                        self.hold = Hold::Move(gain, std::array::from_fn(|n| bands[n].gain));
+                    } else {
+                        self.chosen = std::array::from_fn(|n| n == i);
+                        self.hold = if self.selecting { Hold::Range(i) } else { Hold::Draw(i, gain) };
+                        if !self.selecting && bands[i].kind.has_gain() {
+                            set(&mut bands[i], gain);
+                        }
+                    }
+                    if !shift {
+                        self.wide_band = i;
+                    }
+                }
+                Hold::Draw(last, was) => {
+                    // A quick stroke skips bands; they get what lies between.
+                    let (a, b) = (last.min(i), last.max(i));
+                    for n in (a..=b).filter(|n| *n != last || i == last) {
+                        let t = if i == last { 1.0 } else { n.abs_diff(last) as f32 / (b - a) as f32 };
+                        if bands[n].kind.has_gain() {
+                            set(&mut bands[n], ((was + (gain - was) * t) * 10.0).round() / 10.0 + 0.0);
+                        }
+                    }
+                    self.chosen = std::array::from_fn(|n| n == i);
+                    (self.wide_band, self.hold) = (i, Hold::Draw(i, gain));
+                }
+                Hold::Range(WIDE) => {}
+                Hold::Range(from) => self.chosen = std::array::from_fn(|n| (from.min(i)..=from.max(i)).contains(&n)),
+                Hold::Move(from, old) => {
+                    for n in (0..WIDE).filter(|n| self.chosen[*n]) {
+                        set(&mut bands[n], old[n] + gain - from);
+                    }
+                }
+            }
+        } else {
+            self.hold = Hold::Nothing;
+        }
+        if r.double_clicked() {
+            let i = self.wide_band;
+            eq.active_mut()[i].gain = 0.0;
+        }
+        if r.has_focus() {
+            ui.memory_mut(|m| m.set_focus_lock_filter(r.id, EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+            let (side, up, home, end, all, zero) = ui.input(|i| {
+                let n = |k| i.num_presses(k) as i32;
+                (n(Key::ArrowRight) - n(Key::ArrowLeft), n(Key::ArrowUp) - n(Key::ArrowDown), n(Key::Home) > 0, n(Key::End) > 0, i.modifiers.command && n(Key::A) > 0, n(Key::Delete) + n(Key::Backspace) > 0)
+            });
+            if side != 0 || home || end {
+                let to = if home { 0 } else if end { WIDE - 1 } else { (self.wide_band as i32 + side).clamp(0, WIDE as i32 - 1) as usize };
+                let from = self.wide_band;
+                self.chosen = std::array::from_fn(|n| n == to || (shift && (self.chosen[n] || (from.min(to)..=from.max(to)).contains(&n))));
+                self.wide_band = to;
+            }
+            if all {
+                self.chosen = [true; WIDE];
+            }
+            let step = up as f32 * if ctrl { 0.1 } else { 0.5 };
+            for (_, b) in eq.active_mut().iter_mut().enumerate().filter(|(i, b)| self.chosen[*i] && b.kind.has_gain()) {
+                if zero {
+                    b.gain = 0.0;
+                } else if step != 0.0 {
+                    set(b, ((b.gain + step) * 10.0).round() / 10.0 + 0.0);
+                }
+            }
+        }
+        if eq.wide != before {
+            eq.preset = "Custom".into();
+            eq.on = true;
+        }
+
+        let on = if eq.on { color } else { pal().faint };
+        for (i, b) in eq.active().iter().enumerate() {
+            let c = if b.on { on } else { pal().faint };
+            let top = y(if b.kind.has_gain() { b.gain } else { 0.0 });
+            if self.chosen[i] {
+                p.rect_filled(Rect::from_x_y_ranges(x(i) - w * 0.5..=x(i) + w * 0.5, plot.y_range()), 0.0, on.gamma_multiply(0.10));
+            }
+            p.vline(x(i), plot.y_range(), Stroke::new(1.0, pal().line.gamma_multiply(0.45)));
+            if (top - y(0.0)).abs() > 1.0 {
+                p.vline(x(i), Rangef::new(top.min(y(0.0)), top.max(y(0.0))), Stroke::new((w * 0.2).clamp(2.0, 5.0), c.gamma_multiply(0.45)));
+            }
+        }
+        {
+            let curve = self.curve(eq);
+            response(&p, plot, if look == EqLook::Bars || look == EqLook::Spectrum { EqLook::Curve } else { look }, on, |t| curve.db(wide_freq(t).min(23_000.0)));
+        }
+        for (i, b) in eq.active().iter().enumerate() {
+            let c = if b.on { on } else { pal().faint };
+            let at = pos2(x(i), y(if b.kind.has_gain() { b.gain } else { 0.0 }));
+            let knob = Rect::from_center_size(at, vec2((w * 0.72).clamp(8.0, 22.0), 9.0));
+            p.rect(knob, 3.0, if self.chosen[i] { c } else { pal().panel }, Stroke::new(1.5, c), StrokeKind::Inside);
+            // Moved or changed: works on its own.
+            if !on_grid(i, b) {
+                p.circle_filled(pos2(at.x, knob.top() - 5.0), 2.0, pal().text);
+            }
+        }
+        if r.has_focus() {
+            p.rect_stroke(outer.shrink(1.0), rd(8.0), Stroke::new(1.5, pal().accent), StrokeKind::Inside);
+        }
+        r.on_hover_cursor(if self.selecting { CursorIcon::Default } else { CursorIcon::Crosshair });
+    }
+
+    /// Exact values for what is selected among the 32, and the tools.
+    fn wide_row(&mut self, ui: &mut Ui, eq: &mut Eq, color: Color32) {
+        let before = eq.wide.clone();
+        ui.horizontal(|ui| {
+            segments(ui, &mut self.selecting, &[(false, icons::DRAW, "Draw"), (true, icons::SELECT, "Select")], 190.0, color);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, icons::UNDO, "Reset all", Look::Plain).clicked() {
+                    eq.flatten();
+                }
+                if button(ui, icons::COPY, "Copy from Basic", Look::Plain).on_hover_text("Makes the 32 bands sound like the 10 of Basic again.").clicked() {
+                    eq.widen_again();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(if self.selecting { "Drag across bands to select them, then drag one of them up or down. Ctrl adds single ones." } else { "Drag across the graph to draw a curve. Arrow keys work too." }).size(13.0).color(pal().faint)).truncate());
+                });
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            let n = self.chosen.iter().filter(|c| **c).count();
+            let at = self.wide_band;
+            let bands = eq.active_mut();
+            let mut gain = bands[at].gain;
+            if n == 1 && self.chosen[at] {
+                let b = &mut bands[at];
+                switch(ui, &mut b.on, color, "Band on");
+                ui.label(RichText::new(format!("Band {}", at + 1)).font(strong(15.0)));
+                let kind = field(ui, 132.0, icons::EQUALIZER, None, b.kind.label(), pal().dim);
+                Popup::menu(&kind).show(|ui| {
+                    menu_fit(ui, 140.0, []);
+                    for k in BandKind::ALL {
+                        if menu_row(ui, icons::EQUALIZER, k.label(), b.kind == k).clicked() {
+                            b.kind = k;
+                        }
+                    }
+                });
+                ui.label(RichText::new("Frequency").color(pal().dim));
+                let speed = b.freq * 0.005;
+                ui.add(DragValue::new(&mut b.freq).range(range::WIDE_FREQ).speed(speed).custom_formatter(|v, _| hz(v as f32)).custom_parser(parse_hz).update_while_editing(false));
+                ui.label(RichText::new("Width (Q)").color(pal().dim));
+                ui.add(DragValue::new(&mut b.q).range(range::WIDTH).update_while_editing(false).speed(0.02).fixed_decimals(2));
+            } else {
+                ui.label(RichText::new(format!("{n} bands")).font(strong(15.0)));
+            }
+            ui.add_enabled_ui(n != 1 || bands[at].kind.has_gain(), |ui| {
+                ui.label(RichText::new(if n == 1 { "Gain" } else { "Set all to" }).color(pal().dim));
+                if ui.add(DragValue::new(&mut gain).range(range::BAND).update_while_editing(false).speed(0.1).fixed_decimals(1).suffix(" dB")).changed() {
+                    bands.iter_mut().zip(self.chosen).filter(|b| b.1).for_each(|(b, _)| b.gain = gain);
+                }
+            });
+            if button(ui, icons::UNDO, if n == 1 { "Reset band" } else { "Reset these" }, Look::Plain).on_hover_text("Back to 0 dB, at its own frequency and width.").clicked() {
+                let flat = wide_flat();
+                (0..WIDE).filter(|i| self.chosen[*i]).for_each(|i| bands[i] = flat[i]);
+            }
+        });
+        if eq.wide != before && eq.preset != "Flat" && eq.preset != eq.other_preset {
+            eq.preset = "Custom".into();
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, eq: &mut Eq, tap: &[f32], color: Color32, height: f32) {
+        if eq.advanced {
+            return self.show_wide(ui, eq, tap, color, height);
+        }
         let look = eq_look();
         if matches!(look, EqLook::Filled | EqLook::Spectrum | EqLook::Lamps) {
             self.analyse(tap, ui.input(|i| i.stable_dt).min(0.1));
@@ -125,7 +406,8 @@ impl EqView {
         }
 
         let on = if eq.on { color } else { pal().faint };
-        response(&p, plot, look, on, |t| response_db(eq, freq_at(t)));
+        let curve = self.curve(eq);
+        response(&p, plot, look, on, |t| curve.db(freq_at(t)));
         for (i, b) in eq.bands.iter().enumerate() {
             let at = spot(b);
             let chosen = i == self.band;
@@ -138,6 +420,9 @@ impl EqView {
 
     /// Settings for the selected band, on one line.
     pub fn band_row(&mut self, ui: &mut Ui, eq: &mut Eq, color: Color32) {
+        if eq.advanced {
+            return self.wide_row(ui, eq, color);
+        }
         let before = eq.bands;
         ui.horizontal(|ui| {
             let b = &mut eq.bands[self.band];

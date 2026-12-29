@@ -113,8 +113,10 @@ function hear(m) {
   if (m.t === 'you') { viewer = m.view; hello.name = m.name; if (viewer) closeSheet(); header(); return refresh(); }
   if (m.t === 'no') { held.clear(); note(m.why, 5000); return refresh(); }
   if (m.t === 'part') {
+    const turned = det[m.id] && det[m.id].wide !== m.v.wide;
     det[m.id] = m.v;
     if (!state) return;
+    if (turned && m.id === at) return build();
     if (waiting) return build();
     if (m.id === 'app' || m.id === at) parts.forEach(p => p());
     return;
@@ -140,7 +142,7 @@ function hear(m) {
 }
 
 /** What decides which tiles there are, as long as no own pages were made. */
-const shape = () => state.channels.map(c => c.id + (c.side || '')).join() + state.stream;
+const shape = () => state.channels.map(c => c.id + (c.side || '')).join() + state.stream + state.mics.map(m => m.id).join();
 
 // ---------------------------------------------------------------- Pairing
 
@@ -280,7 +282,7 @@ function measure() {
 function measurePlain() {
   // In Advanced mode there is more below, and that should show.
   const w = main.clientWidth - 16, h = main.clientHeight - (simple() ? 22 : state.stream ? 118 : 66);
-  const count = state.channels.length + 2, turned = lying;
+  const count = strips().length, turned = lying;
   lying = w < 560;
   // Strips side by side if they fit, in rows of the same length if not.
   const most = Math.max(1, Math.floor((w + 8) / (simple() ? 96 : 86))), lines = Math.ceil(count / most);
@@ -325,7 +327,7 @@ function least(kind, w, h) {
 
 const text = (v, most, or) => typeof v === 'string' && v.trim() ? v.slice(0, most) : or;
 const whole = (v, a, b, or) => Number.isFinite(v) ? clamp(Math.round(v), a, b) : or;
-const target = v => typeof v === 'string' && /^(s:)?(master|mic|c\d{1,9})$/.test(v) ? v : 'master';
+const target = v => typeof v === 'string' && /^(s:)?(master|mic|[cv]\d{1,9})$/.test(v) ? v : 'master';
 
 /** Makes a sound layout out of anything, be it saved, imported or broken. */
 function clean(v) {
@@ -358,7 +360,7 @@ function clean(v) {
 /** The pages until someone makes their own. They follow the channels. */
 function usual() {
   const t = (kind, more) => ({ kind, w: KINDS[kind].w, h: KINDS[kind].h, ...more });
-  const all = ['master', ...state.channels.map(c => c.id), 'mic'];
+  const all = ['master', ...state.channels.map(c => c.id), 'mic', ...state.mics.map(m => m.id)];
   const pages = [
     { name: 'Mixer', tiles: [...all.map(of => t('strip', { of })), t('mix')] },
     { name: 'Mic', tiles: [t('slider', { of: 'mic' }), t('noise'), t('mute', { of: 'mic', h: 2 }), t('preset', { of: 'mic', h: 2 }),
@@ -381,8 +383,13 @@ function look() {
   if (wide && !at) at = 'mixer';
   return was !== [wide, dual].join() && tiles.length + parts.length > 0;
 }
+/** What the mixer shows. In Basic mode only a few added mics, to stay simple. */
+function strips() {
+  const n = state.channels.length + state.mics.length;
+  return ['master', ...state.channels.map(c => c.id), 'mic', ...(simple() && n > 6 ? [] : state.mics.map(m => m.id))];
+}
 function plain() {
-  const all = ['master', ...state.channels.map(c => c.id), 'mic'].map(id => (simple() || !state.stream ? '' : ear) + id);
+  const all = strips().map(id => (simple() || !state.stream ? '' : ear) + id);
   const tiles = all.map(of => lying ? { kind: 'slider', of, w: cols, h: 1 } : { kind: 'strip', of, w: 1, h: 4 });
   // Without a channel on each side there is nothing to balance.
   if ([-1, 1].every(s => state.channels.some(c => c.side === s))) tiles.push({ kind: 'mix', w: cols, h: 1 });
@@ -408,14 +415,14 @@ function save() {
 function find(id) {
   if (!id) return null;
   const stream = id.startsWith('s:'), name = stream ? id.slice(2) : id;
-  const it = name === 'master' ? state.master : name === 'mic' ? state.mic : state.channels.find(c => c.id === name);
+  const it = name === 'master' ? state.master : name === 'mic' ? state.mic : state[name[0] === 'v' ? 'mics' : 'channels'].find(c => c.id === name);
   if (!it) return null;
-  const mic = name === 'mic';
-  const own = name === 'master' ? palette.master : mic ? palette.mic : null;
+  const mic = name === 'mic' || name[0] === 'v';
+  const own = name === 'master' ? palette.master : palette.mic;
   return {
     id, base: name, mic, fader: stream ? it.s : it.f, fx: it.fx || {}, preset: it.preset, icon: it.icon,
     raw: it.color, color: it.color ? rgb(it.color) : own, ink: inkOn(it.color || own),
-    name: (name === 'master' ? 'Master' : mic ? 'Mic' : it.name) + (stream ? ' (stream)' : ''),
+    name: (name === 'master' ? 'Master' : name === 'mic' ? 'Mic' : it.name) + (stream ? ' (stream)' : ''),
     meter: id === 's:master' ? id : name, apps: it.apps || [],
   };
 }
@@ -754,7 +761,7 @@ function build() {
   look();
   parts = [];
   // A channel that was open may have been removed.
-  if (/^c\d/.test(at) && !find(at)) at = wide ? 'mixer' : '';
+  if (/^[cv]\d/.test(at) && !find(at)) at = wide ? 'mixer' : '';
   const listed = !simple() && !editing && wide;
   side.hidden = !listed;
   if (listed) {
@@ -780,7 +787,7 @@ function build() {
       if (!it !== !made || !box.firstChild) {
         box.replaceChildren();
         made = it ? MAKE[spec.kind](spec, box) : null;
-        if (!it) box.append(el('div.gone', {}, 'This channel was removed'));
+        if (!it) box.append(el('div.gone', {}, spec.of.includes('v') ? 'This mic was removed' : 'This channel was removed'));
         if (editing) handles(t);
         if (box.isConnected) { if (made && made.fit) made.fit(); gather(); }
       }
@@ -906,7 +913,7 @@ const choice = (title, list) => sheet(title, el('div.list', {}, list.map(line)))
 
 function presets(of) {
   const t = find(of);
-  const go = (kind, mine, v) => () => { for (const k of [...held.keys()]) if (k.startsWith('band ') || k.includes(' eq.')) held.delete(k); send({ t: 'preset', id: t.base, kind, mine, v }); };
+  const go = (kind, mine, v) => () => { for (const k of [...held.keys()]) if (/^(band|gains) /.test(k) || k.includes(' eq.')) held.delete(k); send({ t: 'preset', id: t.base, kind, mine, v }); };
   const own = state.mine[t.mic ? 'mic' : 'sound'];
   const out = [];
   if (own.length) out.push(el('h3', {}, 'Your own'), el('div.list', {}, own.map(p => el('div.pair2', {}, line({ label: p.name, glyph: hello.glyphs.preset, on: p.name === t.preset, go: go(p.kind, true, p.name) }),
@@ -1039,7 +1046,7 @@ const here = () => editing.pages[page];
 
 /** Which targets a kind of tile can have. */
 function targets(kind) {
-  const what = KINDS[kind].of, sound = [...state.channels.map(c => c.id), 'mic'];
+  const what = KINDS[kind].of, sound = [...state.channels.map(c => c.id), 'mic', ...state.mics.map(m => m.id)];
   if (what === 'sound') return sound;
   const all = ['master', ...sound];
   return what === 'meter' ? [...all, 's:master'] : [...all, ...all.map(t => 's:' + t)];

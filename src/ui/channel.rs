@@ -2,7 +2,7 @@
 use super::*;
 use crate::presets::{self, Kind, Preset};
 
-fn columns(ui: &Ui) -> usize {
+pub(super) fn columns(ui: &Ui) -> usize {
     if ui.available_width() >= 1080.0 { 3 } else { 2 }
 }
 
@@ -14,7 +14,7 @@ fn noise<'a>(t: &'a mut Toggle, hint: &'a str, color: Color32) -> Card<'a> {
     })
 }
 
-fn compressor<'a>(t: &'a mut Toggle, color: Color32) -> Card<'a> {
+pub(super) fn compressor<'a>(t: &'a mut Toggle, color: Color32) -> Card<'a> {
     Box::new(move |ui| {
         feature(ui, icons::COMPRESS, "Compressor", "Evens out shouting and whispering.", &mut t.on, color, |ui| {
             slide(ui, "Strength", &mut t.amount, range::PART, color, percent);
@@ -22,7 +22,7 @@ fn compressor<'a>(t: &'a mut Toggle, color: Color32) -> Card<'a> {
     })
 }
 
-fn smart<'a>(s: &'a mut Smart, color: Color32) -> Card<'a> {
+pub(super) fn smart<'a>(s: &'a mut Smart, color: Color32) -> Card<'a> {
     Box::new(move |ui| {
         feature(ui, icons::SMART, "Smart volume", "Brings quiet and loud moments closer together.", &mut s.on, color, |ui| {
             let w = ui.available_width();
@@ -32,7 +32,7 @@ fn smart<'a>(s: &'a mut Smart, color: Color32) -> Card<'a> {
 }
 
 /// `live` is the current mic level and whether the gate is open.
-fn gate<'a>(g: &'a mut Gate, live: Option<(f32, bool)>, color: Color32) -> Card<'a> {
+pub(super) fn gate<'a>(g: &'a mut Gate, live: Option<(f32, bool)>, color: Color32) -> Card<'a> {
     Box::new(move |ui| {
         let (auto, threshold) = (&mut g.auto, &mut g.threshold_db);
         let (attack, hold, release) = (&mut g.attack_ms, &mut g.hold_ms, &mut g.release_ms);
@@ -55,7 +55,7 @@ fn gate<'a>(g: &'a mut Gate, live: Option<(f32, bool)>, color: Color32) -> Card<
 }
 
 /// AI noise cancellation for your own mic, with everything there is to set.
-fn clean_voice(ui: &mut Ui, d: &mut Denoise, color: Color32) {
+pub(super) fn clean_voice(ui: &mut Ui, d: &mut Denoise, color: Color32) {
     let (mut on, was) = (d.on, *d);
     feature(ui, icons::DENOISE, "AI noise cancellation", "Keeps your voice and removes everything else. It can't tell your voice from others, so for people talking in the room, add the noise gate.", &mut on, color, |ui| {
         let chosen = Denoise::PRESETS.iter().position(|p| Denoise { on: was.on, ..p.1 } == was).unwrap_or(9);
@@ -97,26 +97,62 @@ fn clean_voice(ui: &mut Ui, d: &mut Denoise, color: Color32) {
     d.on = on;
 }
 
+/// The quality of one of our devices, or with `None` of all that have none of
+/// their own.
+pub(super) fn format_pick(ui: &mut Ui, c: &mut Config, key: Option<CardKey>, width: f32) {
+    let own = key.and_then(|k| c.cards.formats.iter().find(|f| f.0 == k)).map(|f| f.1);
+    let all = c.cards.format;
+    let now = own.unwrap_or(all);
+    let text = if key.is_some() && own.is_none() { format!("{} (as all)", now.name()) } else { now.name() };
+    let r = field(ui, width, icons::QUALITY, None, &text, if own.is_some() || key.is_none() { pal().text } else { pal().dim });
+    let mut new = None;
+    Popup::menu(&r).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        menu_fit(ui, width.max(210.0), []);
+        if key.is_some() && menu_row(ui, icons::UNDO, &format!("As all: {}", all.name()), own.is_none()).clicked() {
+            new = Some(None);
+        }
+        menu_heading(ui, "Bit depth");
+        for bits in Format::BITS {
+            if menu_row(ui, icons::QUALITY, &format!("{bits}-bit"), now.bits == bits).clicked() {
+                new = Some(Some(Format { bits, ..now }));
+            }
+        }
+        menu_heading(ui, "Sample rate");
+        for rate in Format::rates(key.is_some_and(CardKey::records)) {
+            if menu_row(ui, icons::QUALITY, &Format::rate_name(rate), now.rate == rate).clicked() {
+                new = Some(Some(Format { rate, ..now }));
+            }
+        }
+    });
+    match (key, new) {
+        (Some(key), Some(f)) => c.cards.set_format(key, f),
+        (None, Some(Some(f))) => c.cards.format = f,
+        _ => {}
+    }
+}
+
 impl App {
     pub(super) fn channel(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, id: ChannelId) {
-        let target = target_of(id);
         self.channel_head(ui, c, id);
         // It may just have been removed.
-        if id != MIC && c.params.channel(id).is_none() {
+        let voice = c.params.voice(id).is_some();
+        if id != MIC && !voice && c.params.channel(id).is_none() {
             return;
         }
+        let target = target_of(&c.params, id);
         let (_, color) = look(target, &c.params);
         ui.add_space(4.0);
         let tap = self.state.shared.read_tap();
         ScrollArea::vertical().auto_shrink(false).id_salt(id).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = gap();
             let height = (ui.available_height() * 0.40).clamp(200.0, 340.0);
-            let eq = match c.params.channel_mut(id) {
-                Some(ch) => &mut ch.strip.eq,
-                None => &mut c.params.mic.eq,
-            };
-            card(ui, |ui| self.equalizer(ui, eq, &tap, color, height));
-            if id == MIC {
+            if voice {
+                self.voice_top(ui, c, status, id, color);
+            }
+            card(ui, |ui| self.equalizer(ui, eq_of(&mut c.params, id), &tap, color, height));
+            if voice {
+                self.voice_cards(ui, c, status, id, color);
+            } else if id == MIC {
                 self.mic_cards(ui, c, status, color);
             } else {
                 self.channel_cards(ui, c, status, id, color);
@@ -125,7 +161,7 @@ impl App {
     }
 
     fn channel_head(&mut self, ui: &mut Ui, c: &mut Config, id: ChannelId) {
-        let (glyph, color) = look(target_of(id), &c.params);
+        let (glyph, color) = look(target_of(&c.params, id), &c.params);
         ui.horizontal(|ui| {
             ui.set_height(48.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
@@ -141,7 +177,7 @@ impl App {
                     let more = icon_button(ui, icons::MORE, "More", 34.0);
                     Popup::menu(&more).show(|ui| self.channel_menu(ui, c, id));
                 }
-                if id == MIC || c.params.channel(id).is_some() {
+                if id == MIC || c.params.channel(id).is_some() || c.params.voice(id).is_some() {
                     self.preset_menu(ui, c, id);
                 }
             });
@@ -150,17 +186,27 @@ impl App {
 
     /// Icon and name, both of which can be changed right here.
     fn identity(&mut self, ui: &mut Ui, c: &mut Config, id: ChannelId, rect: Rect, glyph: &str, color: Color32) {
-        let Some(ch) = c.params.channel_mut(id) else { return };
-        let mut m = Mark { icon: Some(ch.icon.clone()), color: Some(ch.color) };
+        let p = &mut c.params;
+        let (name, icon, shade, usual) = match p.voices.iter().position(|v| v.id == id) {
+            Some(i) => {
+                let v = &mut p.voices[i];
+                (&mut v.name, &mut v.icon, &mut v.color, "Voice")
+            }
+            None => {
+                let Some(ch) = p.channel_mut(id) else { return };
+                (&mut ch.name, &mut ch.icon, &mut ch.color, "Channel")
+            }
+        };
+        let mut m = Mark { icon: Some(icon.clone()), color: Some(*shade) };
         face(ui, rect, &mut m, glyph, color, false);
-        (ch.icon, ch.color) = (m.icon.unwrap_or_default(), m.color.unwrap_or(ch.color));
+        (*icon, *shade) = (m.icon.unwrap_or_default(), m.color.unwrap_or(*shade));
 
         ui.add_space(2.0);
         let field = ui.scope_id().with(("name", id));
         let editing = ui.memory(|m| m.has_focus(field));
-        let g = ui.painter().layout_no_wrap(ch.name.clone(), strong(24.0), pal().text);
+        let g = ui.painter().layout_no_wrap(name.clone(), strong(24.0), pal().text);
         let width = (g.size().x + 30.0).clamp(120.0, (ui.available_width() - 330.0).max(140.0));
-        let edit = TextEdit::singleline(&mut ch.name)
+        let edit = TextEdit::singleline(name)
             .id(field)
             .font(strong(24.0))
             .char_limit(32)
@@ -173,12 +219,12 @@ impl App {
         if std::mem::take(&mut self.naming) {
             r.request_focus();
             let mut s = text_edit::TextEditState::load(ui.ctx(), field).unwrap_or_default();
-            let all = text::CCursorRange::two(text::CCursor::new(0), text::CCursor::new(ch.name.chars().count()));
+            let all = text::CCursorRange::two(text::CCursor::new(0), text::CCursor::new(name.chars().count()));
             s.cursor.set_char_range(Some(all));
             s.store(ui.ctx(), field);
         }
-        if r.lost_focus() && ch.name.trim().is_empty() {
-            ch.name = "Channel".into();
+        if r.lost_focus() && name.trim().is_empty() {
+            *name = usual.into();
         }
         r.on_hover_text("Click to rename");
     }
@@ -189,11 +235,19 @@ impl App {
             ui.label(RichText::new("Equalizer").font(strong(15.5)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 switch(ui, &mut eq.on, color, "Equalizer");
-                ui.label(RichText::new("Drag the dots. Scroll to make them wider or narrower.").size(13.0).color(pal().faint));
+                let mut advanced = eq.advanced;
+                segments(ui, &mut advanced, &[(false, "", "Basic"), (true, "", "Advanced")], 190.0, color);
+                eq.choose(advanced);
+                let hint = if eq.advanced { "32 bands. The 10 of Basic are kept." } else { "Drag the dots. Scroll to make them wider or narrower." };
+                ui.add(Label::new(RichText::new(hint).size(13.0).color(pal().faint)).truncate());
             });
         });
         self.eq.show(ui, eq, tap, color, height);
         self.eq.band_row(ui, eq, color);
+        self.eq.room(ui, eq, color);
+        if eq.advanced {
+            return;
+        }
         hairline(ui);
         let before = (eq.bass, eq.voice, eq.treble);
         ui.spacing_mut().item_spacing.x = 28.0;
@@ -244,14 +298,16 @@ impl App {
     }
 
     /// One of our own sound devices, on the page of what it belongs to.
-    fn card_card(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, key: CardKey, color: Color32) {
+    pub(super) fn card_card(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, key: CardKey, color: Color32) {
         let hint = match key {
             CardKey::Channel(_) => "Its own output in Windows. Choose it in an app, and that app always plays into this channel.",
+            CardKey::Return(_) => "An output in Windows that goes only into this mic. Choose it in the voice changer. You don't hear it unless \u{201c}Hear yourself\u{201d} is on.",
+            CardKey::Voice(_) => "What apps choose as their microphone to use this one.",
             _ => "Your treated voice as a microphone in Windows. Choose it in Discord, OBS and games.",
         };
         let mut on = card_wanted(c, key);
         card(ui, |ui| {
-            heading(ui, icons::CARD, "Own sound device", hint, if on { color } else { pal().dim }, |ui| {
+            heading(ui, icons::CARD, if let CardKey::Return(_) = key { "Its output for a voice changer" } else { "Own sound device" }, hint, if on { color } else { pal().dim }, |ui| {
                 // Channels can't work without theirs.
                 if key == CardKey::Mic {
                     ui.add_enabled_ui(c.cards.on, |ui| switch(ui, &mut on, color, "Own sound device"));
@@ -273,13 +329,19 @@ impl App {
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| card_line(ui, c, status, key));
                 });
             });
+            if c.cards.on {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Quality").color(pal().dim));
+                    format_pick(ui, c, Some(key), 230.0);
+                });
+            }
         });
         if on != card_wanted(c, key) {
             c.want_card(key, on);
         }
     }
 
-    fn shortcut_card(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, target: Target, color: Color32) {
+    pub(super) fn shortcut_card(&mut self, ui: &mut Ui, c: &mut Config, status: &Status, target: Target, color: Color32) {
         card(ui, |ui| {
             heading(ui, icons::KEYS, "Keyboard shortcuts", "These work while you're in a game. Hold the volume keys to keep going.", color, |_| {});
             ui.horizontal(|ui| {
@@ -343,9 +405,9 @@ impl App {
     // ---- presets ----
 
     fn preset_menu(&mut self, ui: &mut Ui, c: &mut Config, id: ChannelId) {
-        let mic = id == MIC;
+        let mic = id == MIC || c.params.voice(id).is_some();
         let kind = match id {
-            MIC => Kind::Mic,
+            _ if mic => Kind::Mic,
             CHAT => Kind::Chat,
             MEDIA => Kind::Media,
             _ => Kind::Game,
@@ -355,10 +417,7 @@ impl App {
         let mut remove = None;
         let mut notice = None;
         let presets = &mut c.presets;
-        let eq = match c.params.channels.iter_mut().find(|ch| ch.id == id) {
-            Some(ch) => &mut ch.strip.eq,
-            None => &mut c.params.mic.eq,
-        };
+        let eq = eq_of(&mut c.params, id);
         let share = icon_button(ui, icons::SHARE, "Save or share these settings", 34.0);
         Popup::menu(&share).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_width(290.0);
@@ -438,8 +497,7 @@ impl App {
             });
         });
         if let Some(p) = chosen {
-            *eq = p.eq;
-            eq.preset = p.name;
+            eq.load(Eq { preset: p.name, ..p.eq });
         }
         if let Some(name) = remove {
             presets.retain(|p| !(fits(p) && p.name == name));

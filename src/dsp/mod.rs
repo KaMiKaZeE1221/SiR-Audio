@@ -1,6 +1,7 @@
 pub mod dynamics;
 pub mod eq;
 pub mod noise;
+pub mod resample;
 pub mod ring;
 pub mod spatial;
 
