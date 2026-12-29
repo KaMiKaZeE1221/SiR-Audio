@@ -14,23 +14,24 @@ An audio mixer for Windows. Give games, chat, music and anything else a channel 
 
 ## On your phone or tablet
 
-A remote control for the mixer, in the browser, with nothing to install on the phone. **Basic** is large volumes and mutes. **Advanced** has the app's settings, from the equalizer to where each app plays, and pages of tiles you arrange yourself.
+A remote control for the mixer, in the browser, with nothing to install on the phone. **Basic** is large volumes and mutes. **Advanced** has the app's settings, from the equalizer to where each app plays, and pages of tiles you arrange yourself. Drag a tile and every place it can go lights up; pull its corner and it lays itself out for its new size.
 
 | Basic | Advanced | On a tablet |
 | --- | --- | --- |
 | <img src="docs/screenshots/dashboard-phone-basic.png" width="220" alt="Basic on a phone"> | <img src="docs/screenshots/dashboard-phone-advanced.png" width="220" alt="Advanced on a phone"> | <img src="docs/screenshots/dashboard-tablet-advanced.png" width="460" alt="The equalizer of a channel on a tablet"> |
 
+<img src="docs/screenshots/dashboard-tablet-moving.png" width="620" alt="Moving a tile on a tablet: every place it can go has a glowing outline">
+
 ## Download
 
-**The installer is coming. For now there is only the source.** The app's own sound devices need a USB ID that may be given to others. The one in the source, 1209:000A, is [reserved for private tests](https://pid.codes/1209/000A/). A free ID of our own has to be requested first, which often takes weeks. Versions 0.1.0 to 0.5.0 stay source only.
-
-Until then you can [build it yourself](#build) on 64-bit Windows 10 or 11.
-
-About the installer, once it is on the [releases page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases):
+**[Download the newest installer](https://github.com/KaMiKaZeE1221/SiR-Audio/releases/latest)** for 64-bit Windows 10 or 11. Take `SiR-Audio-Setup-….exe` and run it. After that the app tells you when there is a new version.
 
 - **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 - **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
 - **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. The driver may ask for a restart, but nothing restarts by itself.
+- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.8.0.exe` in PowerShell.
+
+Versions before 0.8.0 are source only. You can also [build it yourself](#build).
 
 To remove it, use **Settings > Apps > Installed apps** in Windows. Apps get their earlier outputs back. The driver has its own entry there, as other programs may use it, and your settings stay in `%APPDATA%\SiR Audio`.
 
@@ -75,7 +76,7 @@ Drawn with Direct3D 12, or OpenGL if that fails. It draws only while something o
 
 ### Its own sound devices
 
-Each is a USB sound card that exists only in software (`src/cards.rs`, on top of [usbip-audio](https://github.com/network-audio/usbip-audio)), served on 127.0.0.1 and plugged into Windows by the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, version 0.9.8.1 or later. Their USB id is set in `.cargo/config.toml`. The installer carries that driver's own unmodified installer. The devices exist while the mixer is on. A switch in Settings keeps them from becoming the Windows defaults.
+Each is a USB sound card that exists only in software (`src/cards.rs`, on top of [usbip-audio](https://github.com/network-audio/usbip-audio)), served on 127.0.0.1 and plugged into Windows by the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, version 0.9.8.1 or later. Their USB id, 16C0:27E0, is one that [Objective Development lists for shared use](https://github.com/obdev/v-usb/blob/master/usbdrv/USB-IDs-for-free.txt) by audio class devices. It isn't assigned to SiR Audio, and the USB organisation doesn't endorse sharing. As its rules ask, every serial number starts with a domain that this app's owner holds (`thesaltygamers.net:`), the app recognises its devices by that, and Windows' own sound driver is used. The rest of the serial number comes from the channel's number and name, and says nothing about the PC or its user. Both are set in `.cargo/config.toml`. The installer carries that driver's own unmodified installer. The devices exist while the mixer is on. A switch in Settings keeps them from becoming the Windows defaults.
 
 Without the driver, sending the processed mic or the stream mix to *other apps* needs a virtual cable, such as VB-CABLE.
 
@@ -93,9 +94,9 @@ The app is `target\release\sir-audio.exe`. `cargo test` runs the tests.
 
 For the app's own sound devices, also install [USBip 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1). Everything on USB drops out for a few seconds while it installs. Without it, the rest of the app works.
 
-**What you build is for your own PC only.** The USB ID in `.cargo/config.toml` is for private tests, so don't pass on a program or installer that uses it.
+**If you give a changed version to others**, set `SIR_AUDIO_USB_OWNER` in `.cargo/config.toml` to a domain of your own. The rules of the shared USB ID ask for one that you own.
 
-To make an installer for yourself, run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. It needs [NSIS 3](https://nsis.sourceforge.io) and `driver\USBip-0.9.8.1-x64.exe` (from [its releases](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1); the checksum is in the script), and puts the installer and `latest.yml` in `dist`. `installer\publish-release.ps1` makes the GitHub release, and refuses while the test ID is set.
+To make an installer for yourself, run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. It needs [NSIS 3](https://nsis.sourceforge.io) and `driver\USBip-0.9.8.1-x64.exe` (from [its releases](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1); the checksum is in the script), and puts the installer and `latest.yml` in `dist`. `installer\publish-release.ps1` makes the GitHub release, and refuses any other USB ID or owner than the agreed ones.
 
 `sir-audio.exe --restore` closes a running copy and undoes its changes without opening a window. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
 
@@ -106,7 +107,7 @@ After changing dependencies, rebuild the licence list: `node installer/licences.
 ## Credits and licence
 
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT or Apache 2.0) and [RNNoise](https://github.com/xiph/rnnoise) through [nnnoiseless](https://github.com/jneem/nnnoiseless) (BSD) for noise cancellation
-- [usbip-audio](https://github.com/network-audio/usbip-audio) (MIT) and [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD) for the sound devices
+- [usbip-audio](https://github.com/network-audio/usbip-audio) (MIT) and [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD) for the sound devices, with a [shared USB ID](https://github.com/obdev/v-usb/blob/master/usbdrv/USB-IDs-for-free.txt) listed by Objective Development
 - [egui](https://github.com/emilk/egui) (MIT or Apache 2.0) for the window
 - [Phosphor](https://phosphoricons.com) icons (MIT) and the [Barlow](https://github.com/jpt/barlow) typeface (SIL Open Font License)
 

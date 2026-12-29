@@ -17,7 +17,7 @@ $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version =
 Push-Location $root
 # Settings for quick test builds must not end up in the real one.
 $kept = @{}
-foreach ($n in 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO', 'SIR_AUDIO_USB_ID', 'CARGO_ENCODED_RUSTFLAGS') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+foreach ($n in 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO', 'SIR_AUDIO_USB_ID', 'SIR_AUDIO_USB_OWNER', 'CARGO_ENCODED_RUSTFLAGS') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
 # Leaves this PC's folder names out of the program. Set here, the flags replace
 # the ones in .cargo\config.toml, so that one is repeated.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }

@@ -127,8 +127,9 @@ function hear(m) {
       document.body.classList.remove('lost');
       wait = 400;
       quiet();
-      header();
+      // The bar shows a channel's name in its colours, so those come first.
       skin();
+      header();
       build();
     } else {
       if (looks !== JSON.stringify(m.looks)) { skin(); }
@@ -260,9 +261,12 @@ function skin() {
 
 /** How many cells fit. A strip four cells high also fits a phone on its side. */
 let cols = 4, row = 84, lying = true;
+let room = 0;
 function measure() {
-  if (state && !editing && look()) return build();
-  if (state && flat()) return measurePlain();
+  room = main.clientWidth;
+  // Turning the screen can change what is shown as well as how much fits.
+  const other = state && !editing && look();
+  if (state && flat()) { measurePlain(); if (other) build(); return; }
   const size = { small: .8, normal: 1, large: 1.3 }[layout ? layout.look.size : 'normal'];
   const w = main.clientWidth - 16, h = innerHeight - 50;
   cols = clamp(Math.round(w / (92 * size)), w < 340 ? 3 : 4, 24);
@@ -270,7 +274,8 @@ function measure() {
   const root = document.documentElement.style;
   root.setProperty('--cols', cols);
   root.setProperty('--row', row + 'px');
-  for (const t of tiles) place(t.box, t.spec);
+  if (other) return build();
+  if (editing) arrange(); else for (const t of tiles) place(t.box, t.spec);
 }
 function measurePlain() {
   // In Advanced mode there is more below, and that should show.
@@ -310,6 +315,13 @@ const EFFECTS = {
   spatial: ['Spatial audio', 'spatial'], background: ['Background noise', 'background'], impact: ['Impact noise', 'impact'], sidetone: ['Hear yourself', 'sidetone'],
 };
 const MOST = { pages: 12, tiles: 80 };
+/** The smallest that still works with a finger: a slider needs two cells one way. */
+function least(kind, w, h) {
+  w = Math.max(1, w);
+  h = Math.max(1, h);
+  if (['strip', 'slider', 'mix'].includes(kind) && w < 2 && h < 2) kind === 'strip' ? h = 2 : w = 2;
+  return { w, h };
+}
 
 const text = (v, most, or) => typeof v === 'string' && v.trim() ? v.slice(0, most) : or;
 const whole = (v, a, b, or) => Number.isFinite(v) ? clamp(Math.round(v), a, b) : or;
@@ -333,6 +345,7 @@ function clean(v) {
       name: text(p && p.name, 24, 'Page ' + (i + 1)),
       tiles: (p && Array.isArray(p.tiles) ? p.tiles : []).filter(t => t && Object.hasOwn(KINDS, t.kind)).slice(0, MOST.tiles).map(t => {
         const k = KINDS[t.kind], o = { kind: t.kind, w: whole(t.w, 1, 12, k.w), h: whole(t.h, 1, 8, k.h) };
+        Object.assign(o, least(o.kind, o.w, o.h));
         if (k.of) o.of = target(t.of);
         if (t.kind === 'fx') o.fx = Object.hasOwn(EFFECTS, t.fx) ? t.fx : 'denoise';
         if (t.kind === 'label') o.text = text(t.text, 40, 'Heading');
@@ -429,9 +442,14 @@ function hold(key, v, down, make) {
 
 /** A slider that moves with the finger from where it is, and never jumps to it. */
 function slide({ upright, label, get, set, reset }) {
-  const box = el('div.fader' + (upright ? '.up' : '.flat'), {
-    role: 'slider', tabindex: 0, 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-orientation': upright ? 'vertical' : 'horizontal',
-  }, el('div.track'), el('div.fill'), el('div.cap'));
+  const box = el('div.fader', { role: 'slider', tabindex: 0, 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': 100 }, el('div.track'), el('div.fill'), el('div.cap'));
+  box.turn = up => {
+    upright = up;
+    box.classList.toggle('up', up);
+    box.classList.toggle('flat', !up);
+    box.setAttribute('aria-orientation', up ? 'vertical' : 'horizontal');
+  };
+  box.turn(!!upright);
   let grip = null, tapped = 0;
   box.addEventListener('pointerdown', e => {
     if (viewer || grip || e.button) return;
@@ -516,43 +534,38 @@ function press(b, on, label) {
 const percent = v => Math.round(v * 100) + '%';
 
 /** For each kind: builds the inside and returns how it is brought up to date. */
+/** Whether a tile of this size has its slider upright. */
+const tall = box => box.clientHeight >= 130 && (box.clientHeight > box.clientWidth * 1.15 || box.clientWidth < 150);
+
+/** Volume, level and mute. The shape of the tile decides which way it lies; the
+ *  style sheet decides what there is room for. */
+function volumeTile(spec, box) {
+  const f = volume(spec, false), num = el('div.num'), name = el('div.name'), i = icon();
+  const sound = icon(), key = el('button.key', { onclick: () => mute(spec.of) }, sound);
+  const inside = el('div.in.vol', {}, el('div.badge', {}, i), name, num, f.box, key);
+  box.append(inside);
+  return {
+    fit() {
+      const up = tall(box);
+      inside.classList.toggle('strip', up);
+      inside.classList.toggle('slider', !up);
+      f.box.turn(up);
+    },
+    update(t) {
+      const v = f.update(), off = muted(spec.of);
+      inside.classList.toggle('off', off);
+      draw(i, t.icon);
+      num.textContent = off ? 'Muted' : percent(v);
+      name.textContent = t.name;
+      draw(sound, hello.glyphs[t.mic ? off ? 'micoff' : 'mic' : off ? 'muted' : 'sound']);
+      press(key, off, `Mute ${t.name}`);
+    },
+  };
+}
+
 const MAKE = {
-  strip(spec, box) {
-    const f = volume(spec, true), num = el('div.num'), name = el('div.name'), i = icon();
-    const sound = icon(), key = el('button.key', { onclick: () => mute(spec.of) }, sound);
-    const inside = el('div.in.strip', {}, el('div.badge', {}, i), num, f.box, key, name);
-    box.append(inside);
-    return {
-      fit() { inside.classList.toggle('short', inside.clientHeight < 215); },
-      update(t) {
-        const v = f.update(), off = muted(spec.of);
-        inside.classList.toggle('off', off);
-        draw(i, t.icon);
-        num.textContent = off ? 'Muted' : percent(v);
-        name.textContent = t.name;
-        draw(sound, hello.glyphs[t.mic ? off ? 'micoff' : 'mic' : off ? 'muted' : 'sound']);
-        press(key, off, `Mute ${t.name}`);
-      },
-    };
-  },
-  slider(spec, box) {
-    const f = volume(spec, false), num = el('div.num'), name = el('div.name'), i = icon();
-    const sound = icon(), key = el('button.key', { onclick: () => mute(spec.of) }, sound);
-    const inside = el('div.in.slider', {}, el('div.badge', {}, i), el('div.body', {}, el('div.top', {}, name, num), f.box), key);
-    box.append(inside);
-    return {
-      fit() { inside.classList.toggle('thin', inside.clientWidth < 250); },
-      update(t) {
-        const v = f.update(), off = muted(spec.of);
-        inside.classList.toggle('off', off);
-        draw(i, t.icon);
-        num.textContent = off ? 'Muted' : percent(v);
-        name.textContent = t.name;
-        draw(sound, hello.glyphs[t.mic ? off ? 'micoff' : 'mic' : off ? 'muted' : 'sound']);
-        press(key, off, `Mute ${t.name}`);
-      },
-    };
-  },
+  strip: volumeTile,
+  slider: volumeTile,
   mute(spec, box) {
     const b = big(box, () => mute(spec.of));
     return { fit: b.fit, update(t) {
@@ -575,8 +588,11 @@ const MAKE = {
     const f = slide({ label: 'ChatMix', get, set, reset: () => set(.5, false) });
     f.classList.add('mid');
     const a = el('span'), b = el('span'), centre = el('button', { onclick: () => !viewer && set(.5, false), 'aria-label': 'Back to the middle' });
-    box.append(el('div.in.mix', {}, el('div.ends', {}, a, centre, b), f));
-    return { update() {
+    const inside = el('div.in.mix', {}, a, centre, b, f);
+    a.className = 'low';
+    b.className = 'high';
+    box.append(inside);
+    return { fit() { const up = tall(box); inside.classList.toggle('upright', up); f.turn(up); }, update() {
       const v = get(), m = v * 2 - 1;
       f.style.setProperty('--v', v);
       f.setAttribute('aria-valuenow', Math.round(v * 100));
@@ -612,14 +628,21 @@ const MAKE = {
     const choose = v => { if (!viewer) { hold('noise', v, false, v => ({ t: 'noise', v })); refresh(); } };
     const buttons = hello.noise.map(n => el('button', { onclick: () => choose(n) }, n));
     const sub = el('span.sub');
-    const wide = el('div.in.noise', {}, el('div.slider.top', {}, el('div.name', {}, 'Noise cancellation'), sub), el('div.seg', { role: 'group', 'aria-label': 'Noise cancellation' }, buttons));
-    wide.firstChild.className = 'top slider-top';
+    const wide = el('div.in.noise', {}, el('div', {}, el('div.name', {}, 'Noise cancellation'), sub), el('div.seg', { role: 'group', 'aria-label': 'Noise cancellation' }, buttons));
+    wide.firstChild.className = 'slider-top'; wide.dataset.g = hello.glyphs.denoise;
     const list = () => !viewer && choice('Noise cancellation', hello.noise.map(n => ({ label: n, glyph: hello.glyphs.denoise, on: n === state.mic.noise, go: () => choose(n) })));
     const small = big(box, list);
     box.append(wide);
     const now = () => current('noise', state.mic.noise);
     return {
-      fit() { const w = box.clientWidth >= 300; wide.hidden = !w; small.e.hidden = w; small.fit(); },
+      // Side by side, below each other, or one button that opens the list.
+      fit() {
+        const w = box.clientWidth, h = box.clientHeight, down = w < 300 && h >= 46 * buttons.length + 52, open = down || (w >= 300 && h >= 58);
+        wide.classList.toggle('down', down);
+        wide.hidden = !open;
+        small.e.hidden = open;
+        small.fit();
+      },
       update() {
         const on = state.mic.fx.denoise || held.has('noise');
         const t = find('mic');
@@ -687,7 +710,47 @@ function place(box, spec) {
   box.style.gridRow = `span ${spec.h}`;
 }
 
+/** Where each tile goes: the same rule as the grid in the style sheet, so that
+ *  nothing moves when editing ends. With `extra` also every place where one more
+ *  tile of that size could be put, and at which position in the list. */
+function pack(list, extra) {
+  const rows = [], at = [], spots = [];
+  const first = (w, h, take) => {
+    const mask = 2 ** w - 1;
+    for (let y = 0; ; y++) for (let x = 0; x + w <= cols; x++) {
+      let free = true;
+      for (let k = 0; k < h && free; k++) free = !((rows[y + k] || 0) & mask << x);
+      if (!free) continue;
+      if (take) for (let k = 0; k < h; k++) rows[y + k] = (rows[y + k] || 0) | mask << x;
+      return { x, y, w, h };
+    }
+  };
+  const look = i => { if (extra) spots.push({ i, ...first(Math.min(extra.w, cols), extra.h, false) }); };
+  list.forEach((s, i) => { look(i); at.push(first(Math.min(s.w, cols), s.h, true)); });
+  look(list.length);
+  return { at, spots };
+}
+function seat(e, p) {
+  e.style.gridColumn = `${p.x + 1} / span ${p.w}`;
+  e.style.gridRow = `${p.y + 1} / span ${p.h}`;
+}
+/** While editing, every tile has its place by number, so one can be lifted out. */
+function arrange() {
+  const list = here().tiles, { at } = pack(list);
+  for (const t of tiles) {
+    const p = at[list.indexOf(t.spec)];
+    if (!p) continue;
+    if (moving && moving.t === t) seat(moving.spot, p); else seat(t.box, p);
+  }
+}
+
+// Tiles lay themselves out again whenever their size changes, for any reason.
+const sizes = new ResizeObserver(list => { for (const { target } of list) { const t = tiles.find(t => t.box === target); if (t) t.fit(); } });
+
 function build() {
+  if (moving) moving.stop(false);
+  if (editing) mark();
+  sizes.disconnect();
   look();
   parts = [];
   // A channel that was open may have been removed.
@@ -699,6 +762,8 @@ function build() {
     const busy = nav && side.contains(document.activeElement), down = side.scrollTop;
     if (!busy || nav.shape !== shape()) { nav = navigation(); nav.shape = shape(); side.replaceChildren(nav.e); side.scrollTop = down; }
   } else nav = null;
+  // The list takes room from the page.
+  if (main.clientWidth !== room) measure();
   document.body.classList.toggle('edit', !!editing);
   if (!simple() && !editing && at !== 'mixer' && at !== 'tiles') { tiles = []; return buildPanel(); }
   waiting = !simple() && at === 'mixer' && !det.app;
@@ -730,8 +795,9 @@ function build() {
   main.replaceChildren(grid);
   if (!simple() && !editing && at === 'mixer' && det.app) { const seg = mixerTop(); if (seg) main.prepend(seg); main.append(mixerExtras()); }
   if (!tiles.length) main.append(el('div.empty', {}, editing ? 'Nothing here yet. Press + to add something.' : 'This page is empty.'));
+  if (editing) arrange();
   refresh();
-  tiles.forEach(t => t.fit());
+  tiles.forEach(t => { t.fit(); sizes.observe(t.box); });
   gather();
   main.scrollTop = top;
   lightUp();
@@ -788,7 +854,7 @@ function header() {
       if (i === page) return editing ? pageSheet() : main.scrollTo({ top: 0, behavior: 'smooth' });
       page = i; main.scrollTop = 0; header(); build();
     } }, p.name, editing && i === page ? sign('edit') : null)));
-  if (editing) bar.replaceChildren(tabs, tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
+  if (editing) bar.replaceChildren(tabs, undoer(), tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
   else bar.replaceChildren(...[back, tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), other('basic', 'Basic')].filter(Boolean));
   tabs.scrollLeft = left;
   const on = tabs.querySelector('.on');
@@ -811,6 +877,7 @@ function closeSheet() {
   const s = $('.shade');
   if (!s) return;
   s.remove();
+  if (editing) mark();
   const f = sheetGone;
   sheetGone = null;
   if (f) f();
@@ -828,7 +895,10 @@ function sheet(title, ...body) {
   scroll.scrollTop = at;
   return s;
 }
-addEventListener('keydown', e => { if (e.key === 'Escape') closeSheet(); });
+addEventListener('keydown', e => {
+  if (e.key === 'Escape') { if (moving) moving.stop(false); else closeSheet(); }
+  if (editing && !moving && !$('.shade') && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+});
 
 const line = o => el('button.row' + (o.on ? '.on' : ''), { onclick: () => { if (!o.stay) closeSheet(); o.go(); }, c: o.color },
   icon(o.glyph), el('span.grow', {}, o.label, o.about ? el('small', {}, o.about) : null), o.on ? sign('check') : null);
@@ -922,7 +992,28 @@ function importSheet() {
 // ---------------------------------------------------------------- Editing
 
 const copy = v => JSON.parse(JSON.stringify(v));
-function startEdit() { editing = { pages: copy(pages()) }; header(); build(); }
+function startEdit() { const p = copy(pages()); editing = { pages: p, past: [], now: JSON.stringify(p) }; header(); build(); }
+/** Remembers how it was before the last change, if there was one. */
+function mark() {
+  const now = JSON.stringify(editing.pages);
+  if (now !== editing.now) {
+    editing.past.push(editing.now);
+    if (editing.past.length > 60) editing.past.shift();
+    editing.now = now;
+  }
+  const b = $('#undo');
+  if (b) b.disabled = !editing.past.length;
+}
+function undo() {
+  mark();
+  if (!editing.past.length) return;
+  editing.now = editing.past.pop();
+  editing.pages = JSON.parse(editing.now);
+  page = clamp(page, 0, editing.pages.length - 1);
+  header();
+  build();
+}
+const undoer = () => el('button.tool', { id: 'undo', onclick: undo, disabled: !editing.past.length, 'aria-label': 'Undo', title: 'Undo' }, sign('undo'));
 function cancelEdit() {
   const leave = () => { editing = null; header(); build(); };
   if (JSON.stringify(editing.pages) === JSON.stringify(layout.pages || usual())) return leave();
@@ -986,7 +1077,7 @@ function stepper(label, get, set) {
 function tileSheet(t) {
   const s = t.spec, k = KINDS[s.kind], list = here().tiles, at = list.indexOf(s);
   const again = () => { build(); tileSheet(tiles[list.indexOf(s)]); };
-  const size = (key, most) => stepper(key === 'w' ? 'Width' : 'Height', () => s[key], v => { s[key] = clamp(v, 1, most); place(t.box, s); t.fit(); });
+  const size = (key, most) => stepper(key === 'w' ? 'Width' : 'Height', () => s[key], v => { const n = least(s.kind, key === 'w' ? v : s.w, key === 'h' ? v : s.h); s.w = Math.min(n.w, 12); s.h = Math.min(n.h, 8); if (key === 'w') s.w = Math.min(s.w, most); slideTo(arrange); });
   const body = [];
   if (s.kind === 'label') body.push(el('input', { type: 'text', maxlength: 40, value: s.text, 'aria-label': 'Text', oninput: e => { s.text = e.target.value || ' '; t.box.querySelector('.name').textContent = s.text; } }));
   if (k.of) {
@@ -1019,60 +1110,168 @@ function pageSheet() {
       el('button.do.bad', { disabled: all.length < 2, onclick: () => { closeSheet(); all.splice(page, 1); redo(); } }, sign('remove'), 'Remove')));
 }
 
-/** What is on top of a tile while editing: tap for options, one grip to move
- *  it and one to resize it. Everywhere else the page can still be scrolled. */
+/** What is on top of a tile while editing. Tap for options. A mouse can drag it
+ *  from anywhere, a finger by its grip or after holding it for a moment: a quick
+ *  swipe still scrolls the page. */
 function handles(t) {
-  const { box, spec } = t;
+  const over = el('button.over', { onclick: () => { if (Date.now() - dropped > 350) tileSheet(t); }, oncontextmenu: e => e.preventDefault(), 'aria-label': `Options for ${KINDS[t.spec.kind].name}` });
   const grab = el('div.grab', { 'aria-hidden': 'true' }, sign('move')), size = el('div.size', { 'aria-hidden': 'true' }, sign('size'));
-  box.append(el('button.over', { onclick: () => tileSheet(t), 'aria-label': `Options for ${KINDS[spec.kind].name}` }), grab, size);
-
-  drag(size, {
-    start: () => ({ w: Math.min(spec.w, cols), h: spec.h, a: (main.clientWidth - 16) / cols, b: row + 8 }),
-    move: (g, dx, dy) => {
-      spec.w = clamp(Math.round(g.w + dx / g.a), 1, Math.min(12, cols));
-      spec.h = clamp(Math.round(g.h + dy / g.b), 1, 8);
-      place(box, spec);
-      t.fit();
-    },
+  t.box.append(over, grab, size);
+  const start = (e, resize) => { if (e.button || moving) return; e.preventDefault(); lift(t, e, resize); };
+  grab.addEventListener('pointerdown', e => start(e, false));
+  size.addEventListener('pointerdown', e => start(e, true));
+  over.addEventListener('pointerdown', e => {
+    if (e.button || moving) return;
+    const from = e;
+    let timer = 0;
+    const off = () => { clearTimeout(timer); for (const k of ['pointermove', 'pointerup', 'pointercancel']) removeEventListener(k, watch); };
+    const watch = e => {
+      if (e.pointerId !== from.pointerId) return;
+      const far = Math.hypot(e.clientX - from.clientX, e.clientY - from.clientY);
+      if (e.type !== 'pointermove') off();
+      else if (from.pointerType === 'mouse') { if (far > 5) { off(); lift(t, from, false); moving.move(e); } }
+      else if (far > 9) off();
+    };
+    for (const k of ['pointermove', 'pointerup', 'pointercancel']) addEventListener(k, watch);
+    if (from.pointerType !== 'mouse') timer = setTimeout(() => { off(); if (t.box.isConnected && !moving) lift(t, from, false); }, 280);
   });
+  // Once a tile is held, the finger moves it and no longer the page.
+  over.addEventListener('touchmove', e => { if (moving) e.preventDefault(); }, { passive: false });
+}
 
-  drag(grab, {
-    start: e => {
-      box.classList.add('lifted');
-      const g = { x: e.clientX, y: e.clientY };
-      // Near the edge the page scrolls along.
-      g.timer = setInterval(() => {
-        const r = main.getBoundingClientRect(), up = r.top + 40 - g.y, down = g.y - (r.bottom - 40);
-        if (up > 0 || down > 0) { main.scrollTop += up > 0 ? -up / 4 : down / 4; settle(g); }
-      }, 16);
-      const r = box.getBoundingClientRect();
-      g.ox = e.clientX - r.left;
-      g.oy = e.clientY - r.top;
-      return g;
-    },
-    move: (g, dx, dy, e) => { g.x = e.clientX; g.y = e.clientY; settle(g); },
-    end: g => { clearInterval(g.timer); box.style.transform = ''; box.classList.remove('lifted'); build(); },
-  });
+let moving = null, dropped = 0;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
 
-  /** Under the finger, with the others making room. */
-  function settle(g) {
-    box.style.transform = '';
-    const list = here().tiles, grid = box.parentNode;
-    box.style.pointerEvents = 'none';
-    const under = document.elementsFromPoint(g.x, g.y).map(e => e.closest('.tile')).find(e => e && e !== box && e.parentNode === grid);
-    box.style.pointerEvents = '';
-    const other = under && tiles.find(o => o.box === under);
-    // Once per tile, or two of different sizes would swap back and forth.
-    if (other && other !== g.last) {
-      const from = list.indexOf(spec), to = list.indexOf(other.spec);
-      list.splice(from, 1);
-      list.splice(to, 0, spec);
-      from < to ? under.after(box) : under.before(box);
-    }
-    g.last = other;
-    const r = box.getBoundingClientRect();
-    box.style.transform = `translate(${g.x - g.ox - r.left}px, ${g.y - g.oy - r.top}px)`;
+/** Makes a change to the grid and lets everything slide to its new place. */
+function slideTo(change) {
+  const all = tiles.filter(t => !moving || moving.t !== t).map(t => t.box);
+  if (moving) all.push(moving.spot);
+  const was = all.map(b => b.getBoundingClientRect());
+  all.forEach(b => { if (b.slide) b.slide.cancel(); b.slide = null; });
+  change();
+  if (calm.matches) return;
+  all.map(b => b.getBoundingClientRect()).forEach((now, i) => glide(all[i], was[i].left - now.left, was[i].top - now.top));
+}
+function glide(b, x, y) {
+  if (calm.matches || (Math.abs(x) < 1 && Math.abs(y) < 1)) return;
+  const a = b.slide = b.animate([{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }], { duration: 190, easing: 'cubic-bezier(.2, .8, .3, 1)' });
+  a.onfinish = () => { if (b.slide === a) b.slide = null; };
+}
+
+/** Takes a tile out of the grid, under the pointer, until it is let go. The spot
+ *  it leaves in the grid shows where it will be. */
+function lift(t, e, resize) {
+  const { box, spec } = t, grid = box.parentNode, list = here().tiles;
+  const before = { list: [...list], w: spec.w, h: spec.h }, from = list.indexOf(spec);
+  if (box.slide) { box.slide.cancel(); box.slide = null; }
+  const r = box.getBoundingClientRect(), x0 = e.clientX, y0 = e.clientY, id = e.pointerId;
+  const spot = el('div.spot', { 'aria-hidden': 'true' });
+  const top0 = main.scrollTop;
+  let x = x0, y = y0, extra = 0, frame = 0, tab = null, now = null;
+  // The other tiles don't depend on where this one is, so this is done once.
+  const others = list.filter(s => s !== spec), spots = pack(others, spec).spots;
+  const same = (a, b) => a && b && a.x === b.x && a.y === b.y;
+  const tabs = [...bar.querySelectorAll('.tab')];
+  const full = i => editing.pages[i].tiles.length >= MOST.tiles;
+
+  const m = moving = { t, spot, move, stop };
+  Object.assign(box.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+  box.classList.add('lifted');
+  grid.append(spot);
+  document.body.classList.add('moving', resize ? 'resizing' : 'placing');
+  if (!resize) tabs.forEach((b, i) => { if (i !== page) b.classList.add(full(i) ? 'cant' : 'can'); });
+  arrange();
+  now = pack(list).at[from];
+  // After the last tile there may be room too.
+  const end = spots[spots.length - 1];
+  const last = resize || same(end, now) || pack(list).at.some(p => p.x < end.x + end.w && end.x < p.x + p.w && p.y < end.y + end.h && end.y < p.y + p.h) ? null : el('div.free', { 'aria-hidden': 'true' });
+  if (last) { seat(last, end); grid.append(last); }
+  if (navigator.vibrate && e.pointerType === 'touch') navigator.vibrate(12);
+
+  function move(e) {
+    if (e.pointerId !== id) return;
+    x = e.clientX;
+    y = e.clientY;
+    follow();
   }
+  function follow() {
+    const g = grid.getBoundingClientRect(), a = (g.width + 8) / cols, b = row + 8;
+    if (resize) {
+      // The edges stay with the finger, and the spot shows the whole cells.
+      const down = main.scrollTop - top0;
+      const w = clamp(r.width + x - x0 + extra, a * .8, g.width), h = clamp(r.height + y - y0 + down, b * .7, b * 8 - 8);
+      Object.assign(box.style, { top: r.top - down + 'px', width: w + 'px', height: h + 'px' });
+      const want = least(spec.kind, clamp(Math.round((w + 8) / a), 1, Math.min(12, cols)), clamp(Math.round((h + 8) / b), 1, 8));
+      if (want.w !== Math.min(spec.w, cols) || want.h !== spec.h) slideTo(() => { Object.assign(spec, want); arrange(); });
+      return;
+    }
+    const X = r.left + x - x0, Y = r.top + y - y0;
+    box.style.transform = `translate(${x - x0}px, ${y - y0}px)`;
+    const under = document.elementFromPoint(x, y), over = under && under.closest('.tab');
+    if (over !== tab) {
+      if (tab) tab.classList.remove('aim');
+      tab = over && over.classList.contains('can') ? over : null;
+      if (tab) tab.classList.add('aim');
+      document.body.classList.toggle('away', !!tab);
+    }
+    if (over) return;
+    // The nearest of all places. It only changes when another is clearly nearer.
+    const far = p => Math.hypot(p.x * a - (X - g.left), p.y * b - (Y - g.top));
+    let best = now, d = far(now) - 12;
+    for (const p of spots) {
+      const f = far(p);
+      if (f < d - .5 || (same(p, best) && best !== now && Math.abs(p.i - from) < Math.abs(best.i - from))) { best = p; d = f; }
+    }
+    if (same(best, now)) return;
+    now = best;
+    slideTo(() => { list.splice(list.indexOf(spec), 1); list.splice(now.i, 0, spec); arrange(); });
+  }
+  /** Near an edge the page, or the row of pages, scrolls along: faster further out. */
+  function scroll() {
+    frame = requestAnimationFrame(scroll);
+    const e = main.getBoundingClientRect(), was = main.scrollTop, left = tabs[0].parentNode;
+    if (y < e.top - 4) { const t = left.getBoundingClientRect(); if (!resize) left.scrollLeft += x > t.right - 36 ? 6 : x < t.left + 36 ? -6 : 0; return; }
+    const up = e.top + 48 - y, down = y - (e.bottom - 56);
+    if (up > 0 && y < y0 + 4 || down > 0 && y > y0 - 4) main.scrollTop += up > 0 ? -Math.min(14, 1 + up / 4) : Math.min(14, 1 + down / 4);
+    // A tile at the right edge has no room to be pulled wider, so it goes on growing.
+    const push = resize && x > innerWidth - 16;
+    if (push) extra = Math.min(extra + 4, grid.clientWidth);
+    if (push || main.scrollTop !== was) follow();
+  }
+  function stop(keep) {
+    cancelAnimationFrame(frame);
+    for (const k of ['pointermove', 'pointerup', 'pointercancel']) removeEventListener(k, on);
+    removeEventListener('blur', lost);
+    tabs.forEach(b => b.classList.remove('can', 'cant', 'aim'));
+    document.body.classList.remove('moving', 'resizing', 'placing', 'away');
+    const to = keep && tab ? tabs.indexOf(tab) : -1, was = box.getBoundingClientRect();
+    dropped = Date.now();
+    slideTo(() => {
+      if (!keep) { list.splice(0, list.length, ...before.list); spec.w = before.w; spec.h = before.h; }
+      moving = null;
+      spot.remove();
+      if (last) last.remove();
+      box.classList.remove('lifted');
+      for (const k of ['left', 'top', 'width', 'height', 'transform']) box.style[k] = '';
+      if (to < 0) arrange();
+    });
+    if (to >= 0) {
+      list.splice(list.indexOf(spec), 1);
+      editing.pages[to].tiles.push(spec);
+      build();
+      return note(`Moved to ${editing.pages[to].name}`);
+    }
+    if (box.slide) box.slide.cancel();
+    glide(box, was.left - box.getBoundingClientRect().left, was.top - box.getBoundingClientRect().top);
+    mark();
+  }
+  const on = e => { if (e.pointerId === id) e.type === 'pointermove' ? move(e) : stop(e.type === 'pointerup'); };
+  const lost = () => stop(false);
+  for (const k of ['pointermove', 'pointerup', 'pointercancel']) addEventListener(k, on);
+  addEventListener('blur', lost);
+  frame = requestAnimationFrame(scroll);
+  follow();
+  return m;
 }
 
 function drag(handle, { start, move, end }) {

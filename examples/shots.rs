@@ -16,6 +16,8 @@ struct Shot {
     set: Box<dyn Fn(&State)>,
     /// Where to click before the picture, and where to leave the pointer.
     clicks: &'static [(f32, f32)],
+    /// What to drag where. Still held when the picture is taken.
+    drag: Option<[(f32, f32); 2]>,
 }
 
 const DEFAULT: (f32, f32) = (1240.0, 800.0);
@@ -23,7 +25,7 @@ const SMALL: (f32, f32) = (980.0, 660.0);
 const WIDE: (f32, f32) = (1880.0, 980.0);
 
 fn shots() -> Vec<Shot> {
-    let shot = |name: &str, page, size, zoom, channels, long| Shot { name: name.into(), page, size, zoom, channels, long, set: Box::new(|_| {}), clicks: &[] };
+    let shot = |name: &str, page, size, zoom, channels, long| Shot { name: name.into(), page, size, zoom, channels, long, set: Box::new(|_| {}), clicks: &[], drag: None };
     use Page::*;
     let mut all = vec![
         shot("mixer", Mixer, DEFAULT, 1.0, 4, false),
@@ -73,6 +75,16 @@ fn shots() -> Vec<Shot> {
         }),
         ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
     });
+    let stuck = |s: &State| {
+        if let Some(a) = s.status.lock().unwrap().apps.iter_mut().find(|a| a.channel.is_some()) {
+            a.stuck = true;
+        }
+    };
+    all.push(Shot { set: Box::new(stuck), ..shot("mixer-stuck-app", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { drag: Some([(300.0, 112.0), (600.0, 300.0)]), ..shot("drag-channel", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { drag: Some([(300.0, 112.0), (600.0, 300.0)]), set: Box::new(|s| s.edit(|c| c.looks.theme = sir_audio::looks::Theme::Light)), ..shot("drag-channel-light", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { drag: Some([(300.0, 573.0), (600.0, 400.0)]), ..shot("drag-app", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { drag: Some([(300.0, 573.0), (1000.0, 735.0)]), ..shot("drag-app-out", Mixer, DEFAULT, 1.0, 4, false) });
     use sir_audio::remote::{Access, Report};
     let mut dash = |name: &str, size, report: Report, offer: bool| {
         all.push(Shot {
@@ -146,6 +158,18 @@ impl eframe::App for Camera {
         input.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone));
         input.focused = true;
         input.predicted_dt = 1.0 / 30.0;
+        if let Some([from, to]) = shot.drag {
+            let (from, to) = (Pos2::from(from), Pos2::from(to));
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+            match self.frame {
+                11 => input.events.push(Event::PointerMoved(from)),
+                12 => input.events.push(button(from, true)),
+                f @ 13..=22 => input.events.push(Event::PointerMoved(from.lerp(to, (f - 12) as f32 / 10.0))),
+                // Escape first, so that nothing is moved for the next picture.
+                46 => input.events.extend([Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }, button(to, false)]),
+                _ => {}
+            }
+        }
         for (i, (x, y)) in shot.clicks.iter().enumerate() {
             let pos = pos2(*x, *y);
             let start = 12 + i as u32 * 6;
@@ -177,6 +201,7 @@ impl eframe::App for Camera {
             {
                 let mut s = self.state.status.lock().unwrap();
                 s.refused.clear();
+                s.apps.iter_mut().for_each(|a| a.stuck = false);
                 s.driver = DriverState::Ready;
             }
             (shot.set)(&self.state);

@@ -2,9 +2,27 @@
 
 All notable changes to SiR Audio are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-**There is no installer to download yet.** The USB ID of the app's sound devices is reserved for private tests, so an installer has to wait for an ID of our own. Versions 0.1.0 to 0.5.0 stay source only. The [README](README.md#build) says how to build the app for your own PC.
+**Installers are on the [releases page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases), from 0.8.0 on.** Up to 0.7.0 the USB ID of the app's sound devices was one that is reserved for private tests, so those versions stay source only. The [README](README.md#build) says how to build the app for your own PC.
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
+
+## [0.8.0] - 2026-12-29
+
+### Added
+- **You see where things can go while you drag them.** Every possible place gets a soft glowing outline, and the one it will land in a strong one. On the dashboard that is for tiles, also onto another page. In the app it is for channels, which now make room as you drag, and for apps. Places that can't take it are dimmed.
+- **Undo** while arranging the dashboard's pages. Escape puts back what you are dragging.
+
+### Changed
+- **Moving tiles on the dashboard is smooth.** The tile stays under your finger and the others slide out of its way. Hold a tile anywhere to pick it up, or use its handle; a swipe still scrolls. The handles are larger, and the page scrolls along near its edges.
+- **Tiles lay themselves out for their size** instead of shrinking. A tall, narrow ChatMix or slider stands upright, a wide one lies down, the choices for noise cancellation go below each other, and small tiles keep what matters most. Sliders can't be made too small to use.
+- **The sound devices have a new USB ID**, 16C0:27E0, which may be given to others under [its sharing rules](https://github.com/obdev/v-usb/blob/master/usbdrv/USB-IDs-for-free.txt). Their serial numbers start with `thesaltygamers.net:`, as those rules ask. Windows sees them as new devices once: channels, app choices and the app's settings stay, but an app where you picked SiR Mic or another SiR device by hand may need it picked again, and a volume set for one of them in Windows itself starts over.
+
+### Removed
+- The message above the mixer about apps that still play on their old output. Those apps are marked in yellow, and pointing at one says what to do.
+
+### Fixed
+- A device that was left in Advanced mode could show an empty page when the dashboard was opened again.
+- After turning a tablet, the tiles could keep the number of columns from before.
 
 ## [0.7.0] - 2026-12-29
 

@@ -4,6 +4,11 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [env]
 # USB vendor and product id of SiR Audio's own sound devices: the only place to
-# change it. 1209:000A is for private tests, and pid.codes doesn't allow it in
-# anything that is given to others. installer/publish-release.ps1 refuses it.
-SIR_AUDIO_USB_ID = "1209:000A"
+# change it. 16C0:27E0 is a shared id for audio class devices. Everybody who
+# uses it has to follow the rules in
+# https://github.com/obdev/v-usb/blob/master/usbdrv/USB-IDs-for-free.txt
+SIR_AUDIO_USB_ID = "16C0:27E0"
+# Those rules want every serial number to start with an Internet domain that
+# whoever hands out the program owns, and a colon. This one belongs to SiR
+# Audio's owner. If you give a program of your own to others, put your domain here.
+SIR_AUDIO_USB_OWNER = "thesaltygamers.net:"

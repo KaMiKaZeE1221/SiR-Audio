@@ -17,9 +17,14 @@ use usbip_audio::{MonotonicClock, Server};
 /// The USB vendor and product id of our cards, set in `.cargo/config.toml`.
 /// The serial number is what sets them apart from each other.
 const USB_ID: (u16, u16) = usb_id(env!("SIR_AUDIO_USB_ID"));
-/// Ids that earlier builds used. Never given to a card again, but still
-/// recognised, so that one left over from an update isn't taken for a real
-/// sound card. Up to 0.5.0 it was one of pid.codes' ids for private tests.
+/// What every serial number starts with. The id is shared by many makers'
+/// devices, and its rules tell them apart by this: an Internet domain and a
+/// colon, always compared from the first character up to the colon.
+const OWNER: &str = owner(env!("SIR_AUDIO_USB_OWNER"));
+/// Ids that earlier builds used, with serial numbers that had no owner. Never
+/// given to a card again, but still recognised, so that one left over from an
+/// update isn't taken for a real sound card. Up to 0.7.0 it was one of
+/// pid.codes' ids for private tests.
 /// Nothing else has to move to a new id: channels, apps and defaults are saved
 /// by channel and app, never by the Windows id of a card.
 const EARLIER_IDS: [(u16, u16); 1] = [(0x1209, 0x000A)];
@@ -43,6 +48,22 @@ const fn usb_id(text: &str) -> (u16, u16) {
         i += 1;
     }
     (parts[0], parts[1])
+}
+
+/// "example.org:", checked while compiling. Windows makes the serial number part
+/// of the device's id, where spaces, commas, backslashes and anything beyond
+/// ASCII aren't allowed.
+const fn owner(text: &'static str) -> &'static str {
+    let t = text.as_bytes();
+    assert!(t.len() > 4 && t.len() <= 80 && t[t.len() - 1] == b':', "SIR_AUDIO_USB_OWNER must look like example.org:");
+    let (mut i, mut dots) = (0, 0);
+    while i + 1 < t.len() {
+        assert!(matches!(t[i], b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.'), "SIR_AUDIO_USB_OWNER must be a domain in small letters");
+        dots += (t[i] == b'.') as usize;
+        i += 1;
+    }
+    assert!(dots > 0, "SIR_AUDIO_USB_OWNER must be a whole domain");
+    text
 }
 
 /// How Windows names a USB device with this id.
@@ -72,21 +93,26 @@ impl Key {
     /// same channel under the same name is always the same device; a new name
     /// makes a new one, so Windows can't go on showing the old name.
     ///
+    /// It says nothing about the PC or its user, so two PCs can have the same
+    /// ones: the cards never leave the PC they are on.
+    ///
     /// The leading "2" belongs to the names: up to 0.3.1 the main name was
     /// "Speakers", and Windows would have kept it under the old serial numbers.
     fn serial(self, name: &str) -> String {
         let hash = std::iter::once(b'2').chain(name.bytes()).fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
-        match self {
-            Self::Channel(id) => format!("SIRC{id:08X}{hash:08X}"),
-            Self::Mic => format!("SIRM{:08X}{hash:08X}", 0),
-            Self::Stream => format!("SIRS{:08X}{hash:08X}", 0),
-        }
+        let (kind, id) = match self {
+            Self::Channel(id) => ('C', id),
+            Self::Mic => ('M', 0),
+            Self::Stream => ('S', 0),
+        };
+        format!("{OWNER}SIR{kind}{id:08X}{hash:08X}")
     }
 
     /// The reverse, from the device id Windows gives a card.
     pub fn from_device_id(id: &str) -> Option<Self> {
         let id = id.to_ascii_uppercase();
-        let serial = std::iter::once(USB_ID).chain(EARLIER_IDS).find_map(|i| id.strip_prefix(&hardware(i)))?;
+        let own = |id: &str| id.strip_prefix(&hardware(USB_ID))?.strip_prefix(&OWNER.to_ascii_uppercase()).map(String::from);
+        let serial = own(&id).or_else(|| EARLIER_IDS.iter().find_map(|i| id.strip_prefix(&hardware(*i)).map(String::from)))?;
         let number = u32::from_str_radix(serial.get(4..12)?, 16).ok()?;
         match serial.get(..4)? {
             "SIRC" => Some(Self::Channel(number)),
@@ -650,14 +676,32 @@ mod tests {
         assert_eq!(game.text(1), "SiR Audio");
         assert_eq!(game.text(2), "SiR Spiel für zwei");
         let serial = game.text(3);
-        assert!(serial.chars().all(|c| c.is_ascii_alphanumeric()), "{serial}");
+        // The rules of the shared id, and what Windows takes in a device's id.
+        assert!(serial.starts_with("thesaltygamers.net:SIRC"), "{serial}");
+        assert!(serial.chars().all(|c| c.is_ascii_graphic() && !matches!(c, ',' | '\\' | '/' | '#')), "{serial}");
+        assert!(hardware(USB_ID).len() + serial.len() < 200 && serial.len() <= 126, "{serial}");
         assert_eq!(Key::from_device_id(&format!("{}{serial}", hardware(USB_ID))), Some(Key::Channel(GAME)));
         let serial = connect(&f, 1).text(3);
         assert_eq!(Key::from_device_id(&format!("{}{serial}", hardware(USB_ID))), Some(Key::Mic));
+        // As Windows writes it.
+        assert_eq!(Key::from_device_id(&format!("{}{}", hardware(USB_ID), serial.to_uppercase())), Some(Key::Mic));
         // One that an earlier version left behind.
-        assert_eq!(Key::from_device_id(&format!(r"USB\VID_1209&PID_000A\{serial}")), Some(Key::Mic));
+        let bare = serial.split_once(':').unwrap().1;
+        assert_eq!(Key::from_device_id(&format!(r"USB\VID_1209&PID_000A\{bare}")), Some(Key::Mic));
+        // Another maker's device with the shared id is never ours.
+        for other in [bare.to_string(), format!("example.org:{bare}"), format!("x{serial}"), format!("thesaltygamers.net.example.org:{bare}"), format!("thesaltygamers.net{bare}")] {
+            assert_eq!(Key::from_device_id(&format!("{}{other}", hardware(USB_ID))), None, "{other}");
+        }
         for other in [r"USB\VID_1209&PID_000A\0001", r"USB\VID_1038&PID_12AA\SIRC0000000000000000", "", r"USB\VID_1209&PID_000A\ÄÖÜ"] {
             assert_eq!(Key::from_device_id(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn reads_the_owner_setting() {
+        assert_eq!(owner("example.org:"), "example.org:");
+        for bad in ["example.org", "example:", "Example.org:", "exa mple.org:", "a,b.org:", ":", ""] {
+            assert!(std::panic::catch_unwind(|| owner(bad)).is_err(), "{bad}");
         }
     }
 
@@ -675,6 +719,19 @@ mod tests {
         assert_eq!(k.serial("SiR Game"), k.serial("SiR Game"));
         assert_ne!(k.serial("SiR Game"), k.serial("SiR Games"));
         assert_ne!(k.serial("SiR Game"), Key::Channel(8).serial("SiR Game"));
+        // The same in every version from now on, or Windows would forget what
+        // was set for the device.
+        assert_eq!(Key::Channel(1).serial("SiR Game"), "thesaltygamers.net:SIRC000000018C444F49");
+    }
+
+    #[test]
+    fn no_two_cards_share_a_serial() {
+        let mut all: Vec<String> = (0..2000).map(|i| Key::Channel(i).serial(&format!("SiR {i}"))).collect();
+        all.extend([Key::Mic.serial("SiR Mic"), Key::Stream.serial("SiR Mic"), Key::Channel(0).serial("SiR Mic")]);
+        let n = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), n);
     }
 
     #[test]

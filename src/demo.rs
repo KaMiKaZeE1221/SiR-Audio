@@ -73,8 +73,9 @@ const INPUTS: [&str; 2] = ["Microphone (USB Microphone)", "Webcam (HD Camera)"];
 pub fn fill_status(state: &State) {
     let dev = |n: &&str| DeviceRef { id: n.to_string(), name: n.to_string() };
     let config = state.get();
-    let app = |(exe, playing): (&str, bool)| AppInfo { exe: exe.into(), channel: config.channel_for(exe), playing, stuck: false };
     let mut s = state.status.lock().unwrap();
+    let stuck: Vec<String> = s.apps.iter().filter(|a| a.stuck).map(|a| a.exe.clone()).collect();
+    let app = |(exe, playing): (&str, bool)| AppInfo { exe: exe.into(), channel: config.channel_for(exe), playing, stuck: stuck.iter().any(|s| s == exe) };
     s.outputs = OUTPUTS.iter().map(dev).collect();
     s.inputs = INPUTS.iter().map(dev).collect();
     s.apps = [

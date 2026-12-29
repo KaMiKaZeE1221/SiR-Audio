@@ -47,7 +47,7 @@ header { display: flex; align-items: center; gap: 4px; flex: none; height: 50px;
 
 main { flex: 1; overflow: hidden auto; padding: 4px 8px calc(14px + env(safe-area-inset-bottom)); -webkit-overflow-scrolling: touch; }
 .grid { display: grid; grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); grid-auto-rows: var(--row); gap: var(--gap); grid-auto-flow: row dense; }
-.tile { position: relative; background: var(--panel); border-radius: var(--big); border: 1px solid var(--card); min-width: 0; min-height: 0; overflow: hidden; --c: var(--accent); display: flex; }
+.tile { position: relative; background: var(--panel); border-radius: var(--big); border: 1px solid var(--card); min-width: 0; min-height: 0; overflow: hidden; --c: var(--accent); display: flex; container-type: size; }
 .tile > .in { flex: 1; min-width: 0; min-height: 0; display: flex; }
 .name { font-weight: 600; font-size: 13.5px; line-height: 1.15; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .num { font-weight: 600; font-size: 14px; font-variant-numeric: tabular-nums; }
@@ -86,6 +86,8 @@ main { flex: 1; overflow: hidden auto; padding: 4px 8px calc(14px + env(safe-are
 .mid .fill { display: none; }
 .mid::after { content: ""; position: absolute; left: calc(50% - 1px); width: 2px; top: calc(50% - 9px); height: 18px; background: var(--edge); pointer-events: none; }
 
+.up.mid::after { left: calc(50% - 9px); width: 18px; top: calc(50% - 1px); height: 2px; }
+
 /* Moving bars. --l is the level and --h the short-lived peak, 0 to 1. */
 .level { --l: 0; --h: 0; --dir: to top; overflow: hidden; border-radius: 2px; }
 .flat .level, .level.flat { --dir: to right; margin: 0; }
@@ -104,56 +106,128 @@ main { flex: 1; overflow: hidden auto; padding: 4px 8px calc(14px + env(safe-are
 .bars-Line .up .level { width: 3px; }
 .bars-Line .flat .level { height: 3px; }
 
-.strip { flex-direction: column; align-items: center; padding: 9px 6px 6px; gap: 4px; }
+/* What is in a tile depends on the tile's own size, not on the screen's. The
+   script only decides which way a slider lies, because fingers need to know. */
+.tile > .vol { display: grid; }
+.strip { grid-template: auto auto minmax(0, 1fr) auto auto / minmax(0, 1fr); justify-items: center; padding: 9px 6px 6px; gap: 4px; }
 .strip::before { content: ""; position: absolute; top: 0; left: 14px; right: 14px; height: 3px; border-radius: 0 0 3px 3px; background: var(--c); opacity: .85; }
-.strip .fader { align-self: stretch; }
-.strip .key { align-self: stretch; height: 40px; }
-.strip.short .badge, .strip.short .num { display: none; }
-.slider { align-items: center; padding: 6px 8px 6px 10px; gap: 8px; }
-.slider .body { flex: 1; min-width: 0; align-self: stretch; display: flex; flex-direction: column; }
-.slider .top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
-.slider .key { width: 46px; align-self: stretch; }
-.slider.thin .badge { display: none; }
+/* Each has its own row, so nothing moves up when something above it is left out. */
+.strip .badge { grid-row: 1; }
+.strip .num { grid-row: 2; }
+.strip .fader { grid-row: 3; justify-self: stretch; }
+.strip .key { grid-row: 4; justify-self: stretch; height: 44px; }
+.strip .name { grid-row: 5; }
+.slider { grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr) auto auto; align-items: center; padding: 6px 8px 6px 10px; gap: 0 8px; }
+.slider .badge, .slider .key { grid-row: 1 / 3; }
+.slider .name { grid-area: 1 / 2; }
+.slider .num { grid-area: 1 / 3; }
+.slider .fader { grid-area: 2 / 2 / 3 / 4; align-self: stretch; }
+.slider .key { grid-column: 4; width: 46px; align-self: stretch; }
+/* Low strips lose the picture and the number, short sliders the picture and then the button. */
+@container (max-height: 235px) { .strip .badge, .strip .num { display: none; } }
+@container (max-height: 200px) { .strip, .mix.upright { gap: 1px; padding-top: 6px; } }
+@container (max-width: 250px) { .slider .badge { display: none; } .slider { grid-template-columns: 0 minmax(0, 1fr) auto auto; gap: 0 6px; padding-left: 4px; } }
+@container (max-width: 200px) { .slider .key { display: none; } .slider { grid-template-columns: 0 minmax(0, 1fr) auto; } }
+@container (min-width: 170px) and (min-height: 300px) { .strip .key { width: min(100%, 220px); justify-self: center; height: 52px; } .strip .name { font-size: 16px; } .strip .num { font-size: 18px; } }
+@container (min-width: 300px) and (min-height: 140px) { .slider .name { font-size: 16px; } .slider .num { font-size: 18px; } .slider .key { width: 64px; font-size: 26px; } .slider { padding: 12px; gap: 0 12px; } }
+/* With height to spare the words stay near their slider. */
+@container (min-height: 140px) { .slider, .mix:not(.upright) { grid-template-rows: 2fr 3fr; } .slider .name, .slider .num, .mix:not(.upright) > span, .mix:not(.upright) button { align-self: end; } }
 .big { flex-direction: column; align-items: center; justify-content: center; gap: 5px; padding: 6px; font-size: 26px; width: 100%; text-align: center; }
 .big .name, .big .sub { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
 .sub { font-size: 12.5px; line-height: 1.15; color: var(--dim); overflow: hidden; max-width: 100%; text-overflow: ellipsis; white-space: nowrap; }
 .wide.big { flex-direction: row; justify-content: flex-start; padding: 0 14px; gap: 12px; text-align: left; }
 .wide.big .words { min-width: 0; flex: 1; }
+/* The smallest buttons are a picture and one line. Large ones use their room. */
+@container (max-height: 104px) { .big .name { -webkit-line-clamp: 1; } }
+@container (max-height: 104px) and (max-width: 130px) { .big { gap: 4px; } .big .sub { display: none; } .big .name { font-size: 13px; } }
+@container (min-width: 160px) and (min-height: 150px) { .big { font-size: 40px; gap: 9px; } .big .name { font-size: 17px; -webkit-line-clamp: 3; } .big .sub { font-size: 14px; -webkit-line-clamp: 4; } }
+@container (min-width: 300px) and (min-height: 260px) { .big { font-size: 64px; gap: 14px; } .big .name { font-size: 22px; } .big .sub { font-size: 16px; } }
 .words { max-width: 100%; }
 .tile:has(.big.on) { background: color-mix(in srgb, var(--c) 24%, var(--panel)); border-color: color-mix(in srgb, var(--c) 60%, var(--panel)); }
 .big.on .i { color: var(--c); }
 .tile:has(.big.muted) { background: var(--mute); --panel: var(--mute); }
 .big.muted, .big.muted .sub, .big.muted .i { color: var(--on-mute); }
 .big:active { background: color-mix(in srgb, var(--text) 7%, transparent); }
-.mix { flex-direction: column; padding: 7px 12px 5px; }
-.mix .ends { display: flex; justify-content: space-between; align-items: center; font-size: 13px; gap: 6px; }
-.mix .ends > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mix .ends > span:last-child { text-align: right; }
-.mix .ends button { color: var(--dim); padding: 3px 9px; border-radius: var(--small); }
+.tile > .mix { display: grid; }
+.mix { grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; padding: 7px 12px 5px; font-size: 13px; gap: 0 6px; }
+.mix > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.mix .high { text-align: right; }
+.mix .fader { grid-column: 1 / 4; align-self: stretch; }
+.mix button { color: var(--dim); padding: 5px 9px; border-radius: var(--small); position: relative; z-index: 1; }
+.mix button::before { content: ""; position: absolute; inset: -8px -6px; }
+@container (max-width: 210px) { .mix:not(.upright) button { display: none; } .mix:not(.upright) { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+@container (min-width: 300px) and (min-height: 140px) { .mix:not(.upright) { font-size: 16px; padding: 12px 16px; } }
+/* Standing up: one name at each end, and the way back to the middle below. */
+.mix.upright { grid-template: auto minmax(0, 1fr) auto auto / minmax(0, 1fr); justify-items: center; padding: 9px 6px 6px; gap: 3px; text-align: center; }
+.mix.upright > * { grid-column: 1; }
+.mix.upright .high { grid-row: 1; text-align: center; }
+.mix.upright .fader { grid-row: 2; justify-self: stretch; }
+.mix.upright .low { grid-row: 3; }
+.mix.upright button { grid-row: 4; justify-self: stretch; min-height: 44px; background: var(--raised); padding: 3px; font-size: 13px; }
+@container (max-height: 235px) { .mix.upright button { display: none; } }
+@container (min-width: 170px) and (min-height: 300px) { .mix.upright { font-size: 16px; } .mix.upright button { width: min(100%, 220px); justify-self: center; font-size: 15px; } }
 .meter { flex-direction: column; align-items: center; padding: 9px; gap: 7px; }
 .meter .level { position: relative; flex: 1; width: 100%; --dir: to top; }
 .meter .level.flat { flex: none; height: 16px; }
 .meter.lying { justify-content: center; align-items: stretch; }
 .bars-Dots .meter .level { -webkit-mask: radial-gradient(circle, #000 4px, #0000 4.5px) center bottom / 11px 11px; mask: radial-gradient(circle, #000 4px, #0000 4.5px) center bottom / 11px 11px; }
+.slider-top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
 .noise { flex-direction: column; padding: 8px 10px; gap: 6px; }
 .seg { display: flex; gap: 3px; flex: 1; min-height: 0; background: var(--well); border-radius: var(--small); padding: 3px; }
 .seg button { flex: 1; min-width: 0; border-radius: calc(var(--small) - 1px); font-size: 13px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
 .seg button.on { background: var(--c); color: var(--ink-c, var(--ink)); font-weight: 600; }
+.noise.down .seg { flex-direction: column; }
+.noise.down .seg button { min-height: 44px; }
+.noise.down .slider-top { flex-direction: column; align-items: center; text-align: center; gap: 2px; }
+.noise.down .name { white-space: normal; }
+@container (max-width: 130px) { .noise.down { padding: 8px 5px; } .noise.down .slider-top { display: none; } .noise.down::before { content: attr(data-g); font: 400 22px/1 var(--icons); color: var(--c); text-align: center; } }
+@container (min-width: 300px) and (min-height: 140px) { .noise .name { font-size: 16px; } .noise .seg button { font-size: 15px; } }
 .label { align-items: end; padding: 6px 4px; }
 .label .name { font-size: 18px; }
+@container (max-width: 130px) { .label .name { font-size: 15px; } }
+@container (min-height: 104px) { .label .name { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; } }
+@container (min-width: 300px) and (min-height: 140px) { .label .name { font-size: 28px; } }
 .tile.bare { background: none; border-color: transparent; }
 .gone { flex: 1; display: grid; place-items: center; text-align: center; font-size: 12.5px; padding: 6px; }
 .viewer .tile .in { pointer-events: none; }
 .lost main { opacity: .45; pointer-events: none; }
 
 .edit .tile { outline: 1.5px dashed var(--edge); outline-offset: -2px; }
-.edit .tile .in { pointer-events: none; opacity: .5; }
+.edit .tile .in { pointer-events: none; opacity: .72; }
 .edit .tile.space { background: color-mix(in srgb, var(--panel) 40%, transparent); }
-.over { position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; }
-.grab, .size { position: absolute; z-index: 3; display: grid; place-items: center; touch-action: none; background: var(--raised); color: var(--text); box-shadow: 0 1px 6px #0008; }
-.grab { width: 44px; height: 44px; border-radius: 50%; font-size: 21px; left: calc(50% - 22px); top: calc(50% - 22px); cursor: grab; }
-.size { right: 0; bottom: 0; width: 34px; height: 34px; font-size: 17px; border-radius: var(--big) 0 var(--big) 0; cursor: nwse-resize; }
-.lifted { z-index: 5; outline: 2px solid var(--accent) !important; box-shadow: 0 8px 26px #000a; opacity: .92; }
+.over { position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; cursor: grab; touch-action: pan-y; }
+/* Large enough for a finger, with a smaller picture so they hide less. */
+.grab, .size { position: absolute; z-index: 3; display: grid; place-items: center; touch-action: none; width: 44px; height: 44px; color: var(--text); font-size: 17px; isolation: isolate; }
+.grab { left: 0; top: 0; cursor: grab; }
+.size { right: 0; bottom: 0; cursor: nwse-resize; }
+.grab::before, .size::before { content: ""; position: absolute; z-index: -1; width: 32px; height: 32px; background: var(--raised); box-shadow: 0 0 0 1px var(--edge); }
+.grab::before { left: 5px; top: 5px; border-radius: 50%; }
+.size::before { right: 0; bottom: 0; border-radius: var(--big) 0 var(--big) 0; }
+.grab .i { transform: translate(-1px, -1px); }
+.size .i { transform: translate(6px, 6px); }
+
+/* While a tile is held: a soft outline on every place it can take, a strong one
+   where it will be. Only opacity is animated, so phones keep up. */
+.moving, .moving * { cursor: grabbing !important; }
+.resizing, .resizing * { cursor: nwse-resize !important; }
+.tile.lifted { position: fixed; z-index: 25; margin: 0; pointer-events: none; outline: 2px solid var(--accent); box-shadow: 0 10px 28px #000a; opacity: .93; will-change: transform; }
+.lifted .in { opacity: 1 !important; }
+.moving .grab, .moving .tile:not(.lifted) .size, .placing .size { visibility: hidden; }
+.spot, .free, .placing .tile:not(.lifted)::after { pointer-events: none; border-radius: var(--big); }
+.placing .tile:not(.lifted) { outline-color: transparent; }
+.placing .tile:not(.lifted)::after, .free { content: ""; border: 1.5px solid color-mix(in srgb, var(--accent) 65%, transparent); box-shadow: inset 0 0 14px color-mix(in srgb, var(--accent) 38%, transparent); animation: appear .16s both; }
+.placing .tile:not(.lifted)::after { position: absolute; inset: 0; z-index: 4; will-change: opacity; }
+.spot { position: relative; border: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 20%, transparent); box-shadow: 0 0 0 1px var(--back), 0 0 20px 3px color-mix(in srgb, var(--accent) 65%, transparent); animation: appear .16s both; }
+.spot::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 26px var(--accent); animation: breathe 1.3s ease-in-out infinite alternate; will-change: opacity; }
+.away .tile.lifted { opacity: .4; }
+.away .spot { opacity: .3 !important; animation: none; }
+.tab.can { box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 65%, transparent), inset 0 0 12px color-mix(in srgb, var(--accent) 35%, transparent); color: var(--text); }
+.tab.aim { background: var(--accent); color: var(--ink); box-shadow: 0 0 16px 2px color-mix(in srgb, var(--accent) 65%, transparent); }
+.tab.cant { opacity: .35; text-decoration: line-through; }
+@keyframes appear { from { opacity: 0; } }
+@keyframes breathe { from { opacity: .35; } to { opacity: .85; } }
+@media (prefers-reduced-motion: reduce) { .spot, .free, .placing .tile:not(.lifted)::after, .spot::after { animation: none; } }
+@media (forced-colors: active) { .spot { border: 4px solid Highlight; } .free, .placing .tile:not(.lifted)::after { border: 2px solid LinkText; } .tab.can { outline: 2px solid LinkText; } .tab.aim { outline: 4px solid Highlight; } }
 .empty { text-align: center; color: var(--dim); padding: 60px 20px; }
 
 .shade { position: fixed; inset: 0; background: #0009; z-index: 20; display: flex; align-items: flex-end; justify-content: center; }
@@ -197,24 +271,23 @@ textarea { height: 130px; font: 13px/1.4 ui-monospace, monospace; }
 header .do { height: 38px; font-size: 14px; margin: 0 4px; }
 .basic .name { font-size: 16px; }
 .basic .num { font-size: 18px; }
-.basic .slider { padding: 8px 8px 8px 12px; gap: 12px; }
+.basic .slider { padding: 8px 8px 8px 12px; gap: 0 12px; }
 .basic .slider .key { width: 64px; font-size: 26px; }
 .basic .strip { padding: 12px 8px 8px; }
 .basic .strip .key { height: 56px; font-size: 26px; }
 .basic .badge { width: 44px; height: 44px; font-size: 24px; }
 .basic .mix { padding: 9px 14px 7px; }
-.basic .mix .ends { font-size: 15px; }
+.basic .mix { font-size: 15px; }
 /* A phone on its side: the faders get the room. */
 @media (max-height: 430px) and (min-width: 560px) {
   .basic .strip { padding: 8px 6px 6px; }
   .basic .strip .badge { display: none; }
   .basic .strip .key { height: 42px; }
-  .basic .mix { flex-direction: row; align-items: center; gap: 8px; padding: 0 14px; }
-  .basic .mix .ends { display: contents; }
-  .basic .mix .ends > span { flex: none; max-width: 24%; }
-  .basic .mix .ends > span:last-child, .basic .mix .ends button { order: 2; }
-  .basic .mix .fader { order: 1; align-self: stretch; }
-  .basic .mix .ends button { display: none; }
+  .basic .mix { grid-template: minmax(0, 1fr) / auto minmax(0, 1fr) auto; padding: 0 14px; gap: 8px; }
+  .basic .mix > span { max-width: 24vw; }
+  .basic .mix .fader { grid-area: 1 / 2; }
+  .basic .mix .high { grid-area: 1 / 3; }
+  .basic .mix button { display: none; }
 }
 
 /* Advanced mode: the list of sections beside the open one, or before it on a phone. */

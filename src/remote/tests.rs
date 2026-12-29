@@ -118,6 +118,25 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
     }
 }
 
+/// Both scripts share one page, where a second function of the same name would
+/// silently replace the first.
+#[test]
+fn the_scripts_have_no_names_in_common() {
+    let mut names: Vec<&str> = [include_str!("page/app.js"), include_str!("page/panel.js")]
+        .into_iter()
+        .flat_map(str::lines)
+        .filter_map(|l| {
+            let l = l.strip_prefix("async ").unwrap_or(l);
+            let rest = ["function ", "const ", "let "].iter().find_map(|k| l.strip_prefix(k))?;
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().filter(|n| !n.is_empty())
+        })
+        .collect();
+    assert!(names.len() > 100);
+    names.sort();
+    let twice: Vec<_> = names.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
+    assert!(twice.is_empty(), "{twice:?}");
+}
+
 #[test]
 fn only_a_fresh_code_pairs_and_only_once() {
     let r = Rig::new();

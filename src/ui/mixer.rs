@@ -41,6 +41,32 @@ fn over<T: Send + Sync + 'static>(ui: &Ui, rect: Rect) -> bool {
     DragAndDrop::has_payload_of_type::<T>(ui.ctx()) && ui.rect_contains_pointer(rect)
 }
 
+fn dragging<T: Send + Sync + 'static>(ui: &Ui) -> bool {
+    DragAndDrop::has_payload_of_type::<T>(ui.ctx())
+}
+
+/// Marks a place where what is being dragged can go: a soft glow for every one,
+/// and a strong one for the place it would go to now.
+fn place(ui: &Ui, rect: Rect, round: f32, color: Color32, here: bool) {
+    let t = here as u8 as f32;
+    let p = ui.painter();
+    if here {
+        p.rect_filled(rect, round, color.gamma_multiply(0.12));
+    }
+    let edge = 1.5 + 1.5 * t;
+    for i in (1..=5).rev() {
+        let i = i as f32;
+        let r = rect.shrink(edge + i * 1.5);
+        p.rect_stroke(r, (round - i * 1.5).max(0.0), Stroke::new(1.5, color.gamma_multiply((0.10 + 0.25 * t) * (1.0 - i / 6.0))), StrokeKind::Inside);
+    }
+    p.rect_stroke(rect.shrink(0.5), round, Stroke::new(edge, color.gamma_multiply(0.6 + 0.4 * t)), StrokeKind::Inside);
+}
+
+/// Dims a place where what is being dragged can't go.
+fn no_place(ui: &Ui, rect: Rect, round: CornerRadius, back: Color32) {
+    ui.painter().rect_filled(rect, round, back.gamma_multiply(0.6));
+}
+
 /// Follows the pointer while something is dragged.
 fn ghost(ui: &Ui, id: Id, glyph: &str, name: &str, color: Color32) {
     let Some(at) = ui.input(|i| i.pointer.interact_pos()) else { return };
@@ -50,6 +76,11 @@ fn ghost(ui: &Ui, id: Id, glyph: &str, name: &str, color: Color32) {
     p.rect(rect, rd(8.0), pal().hover, Stroke::new(1.0, color), StrokeKind::Inside);
     icon(&p, pos2(rect.left() + 18.0, rect.center().y), glyph, 18.0, color);
     p.galley(rect.min + vec2(34.0, 7.0), g, pal().text);
+}
+
+/// Which of `n` places, each `width` wide, is at `x`.
+fn landing_at(x: f32, width: f32, n: usize) -> usize {
+    ((x / width).max(0.0) as usize).min(n.saturating_sub(1))
 }
 
 impl App {
@@ -95,8 +126,6 @@ impl App {
             }
         } else if status.other_mixer {
             (icons::WARN, pal().warn, "SteelSeries GG is running too. Two mixers will fight over your apps, so close GG while you use this one.".into())
-        } else if status.apps.iter().any(|a| a.stuck) {
-            (icons::WARN, pal().warn, "Some apps are still playing on their old output. Restart the ones marked in yellow.".into())
         } else {
             return;
         };
@@ -141,16 +170,28 @@ impl App {
         let out = ScrollArea::horizontal().id_salt("strips").auto_shrink(false).show(&mut inside, |ui| {
             let (all, _) = ui.allocate_exact_size(vec2(width * n as f32 + slot, area.height()), Sense::hover());
             let ids: Vec<_> = c.params.channels.iter().map(|ch| ch.id).collect();
+            let landing = self.drop_channel(ui, all, width, &ids, c);
             for (i, id) in ids.iter().enumerate() {
-                let strip = Rect::from_min_size(all.min + vec2(i as f32 * width, 0.0), vec2(width, all.height()));
+                // While one is dragged, the others already make room for it.
+                let i = match landing {
+                    Some((from, to)) if i == from => to,
+                    Some((from, to)) if i > from && i <= to => i - 1,
+                    Some((from, to)) if i < from && i >= to => i + 1,
+                    _ => i,
+                };
+                let x = ui.ctx().animate_value_with_time(Id::unique(("strip place", *id)), i as f32, 0.12);
+                let strip = Rect::from_min_size(all.min + vec2(x * width, 0.0), vec2(width, all.height()));
                 // Off-screen strips cost nothing, unless they are being dragged.
                 if ui.is_rect_visible(strip) || ui.ctx().is_being_dragged(Id::unique(("strip head", Target::Channel(*id)))) {
                     self.strip(ui, strip, c, status, Target::Channel(*id));
                 }
                 let line = pos2(strip.right(), strip.top());
                 ui.painter().vline(line.x, Rangef::new(line.y + 1.0, strip.bottom() - 1.0), Stroke::new(1.0, pal().line));
+                if dragging::<DraggedChannel>(ui) {
+                    let here = landing.is_some_and(|(from, _)| ids[from] == *id);
+                    place(ui, strip.shrink2(vec2(3.0, 4.0)), rd(10.0), pal().accent, here);
+                }
             }
-            self.drop_channel(ui, all, width, &ids, c);
             let slot = Rect::from_min_max(pos2(all.left() + width * n as f32, all.top()), all.max);
             self.add_slot(ui, slot, c);
         });
@@ -174,24 +215,29 @@ impl App {
         for (i, target) in [Target::Mic, Target::Master].into_iter().enumerate() {
             let strip = Rect::from_min_size(end.min + vec2(i as f32 * half, 0.0), vec2(half, end.height()));
             self.strip(ui, strip, c, status, target);
+            if dragging::<DraggedApp>(ui) || dragging::<DraggedChannel>(ui) {
+                let end = if i == 1 { rd(12.0) as u8 } else { 0 };
+                no_place(ui, strip, CornerRadius { ne: end, se: end, ..Default::default() }, pal().fixed);
+            }
             ui.painter().vline(strip.left(), Rangef::new(strip.top() + 1.0, strip.bottom() - 1.0), Stroke::new(1.0, if i == 0 { pal().edge } else { pal().line }));
         }
         ui.painter().rect_stroke(rect, rd(12.0), Stroke::new(1.0, pal().card_edge), StrokeKind::Inside);
     }
 
-    /// Shows where a dragged channel would land, and puts it there.
-    fn drop_channel(&mut self, ui: &Ui, all: Rect, width: f32, ids: &[ChannelId], c: &mut Config) {
+    /// Where a dragged channel comes from and where it would land. Puts it there
+    /// when it is let go.
+    fn drop_channel(&mut self, ui: &Ui, all: Rect, width: f32, ids: &[ChannelId], c: &mut Config) -> Option<(usize, usize)> {
         if !over::<DraggedChannel>(ui, all) {
-            return;
+            return None;
         }
-        let Some(at) = ui.input(|i| i.pointer.interact_pos()) else { return };
-        let gap = (((at.x - all.left()) / width).round().max(0.0) as usize).min(ids.len());
-        let x = all.left() + gap as f32 * width;
-        ui.painter().vline(x.max(all.left() + 2.0), Rangef::new(all.top() + 8.0, all.bottom() - 8.0), Stroke::new(3.0, pal().accent));
-        if let Some(d) = dropped::<DraggedChannel>(ui, all) {
-            let from = ids.iter().position(|id| *id == d.0).unwrap_or(0);
-            c.params.move_channel(d.0, if gap > from { gap - 1 } else { gap });
+        let at = ui.input(|i| i.pointer.interact_pos())?;
+        let id = DragAndDrop::payload::<DraggedChannel>(ui.ctx())?.0;
+        let from = ids.iter().position(|i| *i == id)?;
+        let to = landing_at(at.x - all.left(), width, ids.len());
+        if dropped::<DraggedChannel>(ui, all).is_some() {
+            c.params.move_channel(id, to);
         }
+        Some((from, to))
     }
 
     /// The space after the last channel.
@@ -206,6 +252,10 @@ impl App {
         let b = r.rect.shrink(0.5);
         let round = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom(), b.left_top()];
         p.extend(Shape::dashed_line(&round, edge, 6.0, 5.0));
+        if dragging::<DraggedApp>(ui) {
+            place(ui, r.rect, rd(10.0), pal().accent, hot);
+        }
+        let p = ui.painter();
         let mid = r.rect.center();
         p.circle_filled(mid - vec2(0.0, 22.0), 20.0, pal().raised.lerp_to_gamma(pal().accent, t));
         icon(p, mid - vec2(0.0, 22.0), icons::ADD, 20.0, pal().text.lerp_to_gamma(ink_on(pal().accent), t));
@@ -243,9 +293,8 @@ impl App {
 
         // Apps can be dropped anywhere on the strip.
         if let Some(ch) = channel {
-            if over::<DraggedApp>(ui, rect) {
-                ui.painter().rect_filled(rect, 0.0, color.gamma_multiply(0.10));
-                ui.painter().rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(2.0, color), StrokeKind::Inside);
+            if dragging::<DraggedApp>(ui) {
+                place(ui, rect.shrink2(vec2(3.0, 4.0)), rd(10.0), pal().accent, over::<DraggedApp>(ui, rect));
             }
             if let Some(d) = dropped::<DraggedApp>(ui, rect) {
                 c.rules.insert(d.0.to_lowercase(), Some(ch));
@@ -521,8 +570,8 @@ impl App {
 
     fn left_out(&mut self, ui: &mut Ui, rect: Rect, c: &mut Config, status: &Status) {
         ui.painter().rect(rect, rd(10.0), pal().panel, Stroke::new(1.0, pal().card_edge), StrokeKind::Inside);
-        if over::<DraggedApp>(ui, rect) {
-            ui.painter().rect(rect, rd(10.0), pal().raised, Stroke::new(2.0, pal().text), StrokeKind::Inside);
+        if dragging::<DraggedApp>(ui) {
+            place(ui, rect, rd(10.0), pal().accent, over::<DraggedApp>(ui, rect));
         }
         if let Some(d) = dropped::<DraggedApp>(ui, rect) {
             c.rules.insert(d.0.to_lowercase(), None);
@@ -653,6 +702,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dragged_channel_lands_under_the_pointer() {
+        let at = |x| landing_at(x, 200.0, 4);
+        assert_eq!([at(-30.0), at(0.0), at(199.0), at(201.0), at(790.0), at(5000.0)], [0, 0, 0, 1, 3, 3]);
+        assert_eq!(landing_at(10.0, 200.0, 0), 0);
+    }
 
     #[test]
     fn app_names_lose_only_the_extension() {
