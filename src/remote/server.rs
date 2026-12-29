@@ -14,7 +14,7 @@ use tungstenite::{Error, Message, WebSocket};
 const HEAD: usize = 8 * 1024;
 const BODY: usize = 1024;
 const MESSAGE: usize = 64 * 1024;
-/// Anything but a layout is shorter than this. The longest is a whole voice.
+/// Anything but a page's layout is shorter than this. The longest is a whole voice.
 const COMMAND: usize = 1024;
 /// The largest sound file a page may send, and how long that may take.
 pub const UPLOAD: usize = 25 * 1024 * 1024;
@@ -297,6 +297,7 @@ fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/" => ("text/html; charset=utf-8", include_bytes!("page/index.html")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("page/app.js")),
         "/play.js" => ("text/javascript; charset=utf-8", include_bytes!("page/play.js")),
+        "/layouts.js" => ("text/javascript; charset=utf-8", include_bytes!("page/layouts.js")),
         "/panel.js" => ("text/javascript; charset=utf-8", include_bytes!("page/panel.js")),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("page/app.css")),
         "/manifest.json" => ("application/manifest+json", include_bytes!("page/manifest.json")),
@@ -586,7 +587,7 @@ impl Visit<'_> {
             }
             return Err(());
         }
-        if text.len() > COMMAND {
+        if text.len() > COMMAND && !matches!(cmd, Command::Savelayout { page: Some(_), .. }) {
             return Err(());
         }
         if remote.device(id).is_some_and(|d| !d.view_only) {

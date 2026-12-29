@@ -60,7 +60,7 @@ impl Part {
             Self::Keys => "Keyboard shortcuts",
             Self::Looks => "Appearance and volume display",
             Self::Devices => "Headphones, mic and SiR devices",
-            Self::Pages => "Pages of the web dashboard",
+            Self::Pages => "Pages and layouts of the web dashboard",
             Self::General => "General settings",
         }
     }
@@ -459,6 +459,7 @@ fn clean(c: &mut Config) {
     if let Spot::At(x, y) = &mut c.popup.spot {
         (*x, *y) = ((*x).min(2), (*y).min(2));
     }
+    crate::remote::Saved::clean(&mut c.layouts);
     if c.dashboard.port < 1024 {
         c.dashboard.port = crate::remote::Settings::default().port;
     }
@@ -772,6 +773,10 @@ fn blend(mine: &Config, found: &Found, choice: &Choice, here: &Here, files: &Has
         c.guessed = true;
         (c.cards.on, c.cards.mic, c.cards.stream, c.cards.take_defaults) = (from.cards.on, from.cards.mic, from.cards.stream, from.cards.take_defaults);
     }
+    // Files from before there were any leave those that are here.
+    if choice.has(Part::Pages) && !from.layouts.is_empty() {
+        c.layouts = from.layouts.clone();
+    }
     if choice.has(Part::General) {
         (c.check_updates, c.close_to_tray, c.minimize_to_tray, c.start_minimized) = (from.check_updates, from.close_to_tray, from.minimize_to_tray, from.start_minimized);
         (c.logging, c.keep_voice, c.dashboard.port) = (from.logging, from.keep_voice, from.dashboard.port);
@@ -805,7 +810,10 @@ impl Found {
             Part::Keys => many(c.hotkeys.len(), "shortcut", "shortcuts"),
             Part::Looks => c.looks.theme.label().into(),
             Part::Devices => c.devices.output.as_ref().map_or("None chosen".into(), |d| d.name.clone()),
-            Part::Pages => many(self.pages.len(), "device", "devices"),
+            Part::Pages => {
+                let n = c.layouts.len();
+                format!("{}{}", many(self.pages.len(), "device", "devices"), if n == 0 { String::new() } else { format!(", {}", many(n, "layout", "layouts")) })
+            }
             Part::General => String::new(),
         }
     }
@@ -1169,6 +1177,7 @@ mod tests {
             c.cards.set_format(crate::cards::Key::Channel(band), Some(crate::cards::Format { bits: 16, ..Default::default() }));
             c.keep_voice = true;
             c.minimize_to_tray = true;
+            c.layouts = vec![crate::remote::Saved { id: 3, name: "Couch".into(), page: serde_json::json!({ "tiles": [] }) }].into();
             c.dashboard = crate::remote::Settings { on: true, port: 50_000 };
             c.moved = [(r"C:\Users\Secret\game.exe".to_string(), Default::default())].into();
         });

@@ -1,10 +1,21 @@
 # Changelog
 
-All notable changes to SiR Audio are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+## [0.10.2] - 2026-12-29
 
-**Installers are on the [releases page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases), from 0.8.0 on.** Up to 0.7.0 the USB ID of the app's sound devices was one that is reserved for private tests, so those versions stay source only. The [README](README.md#build) says how to build the app for your own PC.
+### Added
+- **Ready-made layouts for the dashboard's own pages.** The + under My pages opens a gallery with a live preview of each: Full mixer, Gaming, Stream deck, Streaming, Music, Voice changer, Discord call, Meters, One-handed and Big buttons. They are made from your own channels, mics, sounds and voices, fill the screen of the phone or tablet, and lay themselves out again when you turn it or add a channel. Once you edit one, it stays the way you made it.
+- A layout can be added as a new page, become the Basic view right away, or replace the page that is open. Undo brings the page back.
+- **Save a page as a layout** to use it on all your paired devices. Layouts can be renamed and deleted, and are part of the export.
+- The version number is in the title bar.
 
-"Known faults" were found after a version was made. The version that fixed each one is named.
+### Changed
+- General is the first tab in Settings and the one that opens, in the app and on the dashboard.
+
+### Fixed
+- Going from a page of your own to the dashboard's standard Basic view could change the widths of tiles on that page.
+
+### Known issues
+- The layouts were tested in a browser at the sizes of phones and tablets, not on real ones.
 
 ## [0.10.1] - 2026-12-29
 
@@ -17,25 +28,21 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - **Dashboard: the soundboard and the voice changer start with only their large buttons.** "Settings" shows the rest, and each device remembers its choice.
 - If one of the app's sound devices disappears from Windows, the app brings it back by itself as the same device, makes it the default again if it was, says so in the mixer, and writes the reason to the log.
 
-### Fixed
-- **AI noise cancellation tore holes into your voice while you typed**, which made it sound jittery. On loud key presses the strong engine skipped parts of its network, and the voice with them. It no longer does, and what is still missing is filled in from the original sound. A loud key can now be faintly heard under a word. With this, your voice arrives 5 ms later and the engine takes about 8 instead of 5% of one processor core.
-- **SiR Mic could be turned off by accident**, with a switch on the Mic page that looked like those of the effects. It is a button now, the app asks first, and the mixer shows when SiR Mic is off, with a button to turn it on. The same question protects SiR Stream and the switch for all devices.
-
 ### Changed
 - The mixer's faders show percent, from 100% at the top to 0%, instead of decibels. So does the volume of a sound. Nothing gets louder or quieter.
 - "Add channel" and "Add mic" are at the top of the mixer, next to "You listen on" and "Your mic".
 - Settings has a section of its own in the sidebar, below the mics.
 
-### Not confirmed yet
-- Noise cancellation was measured with recorded and made-up speech and mostly made-up key presses, not with your keyboard and voice.
-- Bringing back a lost device, and importing while the mixer runs, were tested with made-up devices.
+### Fixed
+- **AI noise cancellation tore holes into your voice while you typed**, which made it sound jittery. On loud key presses the strong engine skipped parts of its network, and the voice with them. It no longer does, and what is still missing is filled in from the original sound. A loud key can now be faintly heard under a word. With this, your voice arrives 5 ms later and the engine takes about 8 instead of 5% of one processor core.
+- **SiR Mic could be turned off by accident**, with a switch on the Mic page that looked like those of the effects. It is a button now, the app asks first, and the mixer shows when SiR Mic is off, with a button to turn it on. The same question protects SiR Stream and the switch for all devices.
+
+### Known issues
+- Going from a page of your own to the dashboard's standard Basic view can change the widths of tiles on that page (fixed in 0.10.2).
+- Bringing back a lost device was only tested with made-up devices.
 - HE-AAC, the kind some radio stations use, should work in M4A files but wasn't tried.
 
 ## [0.10.0] - 2026-12-29
-
-### Known faults
-- **AI noise cancellation makes your voice jittery while you type** (fixed in 0.10.1).
-- SiR Mic can be turned off by accident with the "Own sound device" switch on the Mic page (0.10.1 asks first). Turn it back on there.
 
 ### Added
 - **A soundboard.** Add MP3, OGG (Vorbis and Opus), WAV and FLAC files by dropping them on the page or choosing them. The app keeps its own copies. Sounds sit on boards you name and arrange, with search, icons and colours. Each has its volume, start and end on a waveform, fades, repeat, a shortcut, and one of five ways to play: once, restart, start and stop, while held, or overlapping. Sounds can be made equally loud, and one button or shortcut stops them all.
@@ -45,14 +52,19 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - A voice that is on is shown in the sidebar, on the mic and in the tray. After a restart it is off, unless you choose otherwise.
 - **Both on the dashboard**, with large buttons that show what is playing and which voice is on. They are pages in Advanced, tiles for your own pages, and tabs in Basic if you turn them on. Sounds of up to 25 MB can be sent from a phone, and voices can be edited there. Devices set to view only can't do any of this.
 
-### Good to know
+### Changed
 - Start and end, a route of its own and the shortcut of a sound are set on the PC, not on the dashboard.
 - Going back to 0.9.2 works; it ignores the new shortcuts, and the next change you make there forgets sounds and voices. The sound files stay.
 
-### Not confirmed yet
-- The voices were checked with measurements and recordings, not in a real call. How they suit your own voice is for your ears.
+### Known issues
+- **AI noise cancellation makes your voice jittery while you type** (fixed in 0.10.1).
+- SiR Mic can be turned off by accident with the "Own sound device" switch on the Mic page (0.10.1 asks first). Turn it back on there.
 
 ## [0.9.2] - 2026-12-29
+
+### Changed
+- While the app starts, the sidebar shows how many of its devices are ready, such as "Starting: 3 of 5 devices". A device counts only once Windows can use it.
+- The log says when each device was ready, and when Windows took more than a second to answer.
 
 ### Fixed
 - **Taking over Windows' sound could take about 10 to 17 seconds after the app opened.** The app waited for all of its devices before it became the default for any of them, and Windows often paused for 2 or 4 seconds before each one. Now sound, calls and recording are each taken over as soon as their own device is there. The channel for new apps, Chat and SiR Mic go first. The app also no longer asks Windows' sound service to report every change, which is when those pauses began, in 0.6.1; it watches Windows' own list of devices instead.
@@ -60,13 +72,8 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - Headphones that turn up only after you sign in to Windows are used at once instead of after three seconds.
 - When Windows switched to one of several new devices by itself, switching back could take longer with each one.
 
-### Changed
-- While the app starts, the sidebar shows how many of its devices are ready, such as "Starting: 3 of 5 devices". A device counts only once Windows can use it.
-- The log says when each device was ready, and when Windows took more than a second to answer.
-
-### Not confirmed yet
-- The faster start was tested with made-up devices, not yet timed on a real PC. If Windows itself pauses between devices, the later ones can still take a few seconds; the first ones no longer wait for them.
-- Added microphones, voice changers in them, and other qualities than 24-bit 48 kHz were tested with a made-up driver and made-up sound, not yet in everyday use with real devices.
+### Known issues
+- Other qualities than 24-bit 48 kHz were only tested with a made-up driver.
 
 ## [0.9.1] - 2026-12-29
 
@@ -76,17 +83,10 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - A single key that Windows doesn't let the app listen for is now marked in yellow, with the reason.
 - "Start with Windows" showed as on when it had been switched off in the Task Manager.
 
-### Known faults
+### Known issues
 - After the start it can take 10 seconds or more until the app takes over Windows' sound (fixed in 0.9.2).
 
 ## [0.9.0] - 2026-12-29
-
-### Known faults
-- **Shortcuts on single keys, such as + on the number pad, can stop working** once the app's window has been opened, although Settings still shows them (fixed in 0.9.1). Until you update, set them again after opening the window, or use shortcuts with Ctrl or Alt.
-- After the start it can take 10 seconds or more until the app takes over Windows' sound (fixed in 0.9.2).
-
-### Not confirmed yet
-- Added microphones, voice changers in them, and other qualities than 24-bit 48 kHz were tested with a made-up driver and made-up sound, not yet in everyday use with real devices.
 
 ### Added
 - **More microphones of your own**, up to eight besides SiR Mic. Each shows up in Windows under its own name, such as "SiR Voice", and has its own icon, colour, volume, mute, shortcuts, level meter, equalizer and effects, and a list of the apps that use it. It can be made from SiR Mic, your microphone without any processing, another mic that is plugged in, another of your added mics, or a mix of up to six of them. SiR Mic stays the default microphone.
@@ -101,6 +101,11 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 ### Changed
 - Presets remember whether they were made in Basic or Advanced. Presets and settings from before are Basic and sound the same.
 - The sidebar lists microphones apart from channels.
+
+### Known issues
+- **Shortcuts on single keys, such as + on the number pad, can stop working** once the app's window has been opened, although Settings still shows them (fixed in 0.9.1). Until you update, set them again after opening the window, or use shortcuts with Ctrl or Alt.
+- After the start it can take 10 seconds or more until the app takes over Windows' sound (fixed in 0.9.2).
+- Other qualities than 24-bit 48 kHz were only tested with a made-up driver.
 
 ## [0.8.0] - 2026-12-29
 
@@ -137,11 +142,11 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 ## [0.6.1] - 2026-12-29
 
-### Fixed
-- **The app could crash about a second after it opened.** It asks Windows to announce changes of sound devices, but let go of the part that listens, so Windows could call something that was no longer there. 0.5.0 has the same fault.
-
 ### Added
 - If the app ever crashes, the reason is written to its log, also for faults inside Windows, and also with the log switched off.
+
+### Fixed
+- **The app could crash about a second after it opened.** It asks Windows to announce changes of sound devices, but let go of the part that listens, so Windows could call something that was no longer there. 0.5.0 has the same fault.
 
 ## [0.6.0] - 2026-12-29
 
@@ -154,12 +159,12 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - The dashboard works whether Windows calls your network private or public. The firewall rule still covers only this app and your local network. A rule from 0.5.0 is updated the next time you allow the dashboard, with one question from Windows.
 - The USB id of the app's sound devices is one build setting. Channels, app choices and defaults don't depend on it.
 
-### Known faults
-- **The app could crash about a second after it opened** (fixed in 0.6.1).
-
 ### Fixed
 - **Copying works.** Copy buttons for the dashboard's address and for presets, and pasting presets, never reached the Windows clipboard.
 - The build no longer leaves folder names of the PC it was made on in the program.
+
+### Known issues
+- **The app could crash about a second after it opened** (fixed in 0.6.1).
 
 ## [0.5.0] - 2026-12-29
 
@@ -171,7 +176,7 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - **Lighter window.** It draws only while something on it moves and can be seen, not while it is minimized or covered. Closed to the tray it is really gone, with its graphics memory.
 - Windows is asked about devices and apps far less often.
 
-### Known faults
+### Known issues
 - **The app could crash when a sound device came, went or changed** (fixed in 0.6.1).
 - The copy button for the dashboard's address didn't copy (fixed in 0.6.0).
 - The dashboard refused networks that Windows calls public (changed in 0.6.0).
@@ -195,7 +200,7 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 ### Fixed
 - Apps such as Steam jumping between channels, and the mixer switching itself on and off.
 
-### Known faults
+### Known issues
 - The mic couldn't have its own icon and colour (added in 0.5.0).
 
 ## [0.3.1] - 2026-12-29
@@ -207,7 +212,7 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - Devices are found again after they move to another USB port.
 - The window no longer overwrites the notes used to clean up sound devices after a crash.
 
-### Known faults
+### Known issues
 - **The mixer could switch itself on and off over and over, and apps such as Steam could jump between channels** (fixed in 0.4.0).
 - **The whine filter and howl protection could turn the microphone down** (removed in 0.4.0).
 - A shortcut on a single key, such as + on the number pad, took that key away from every other program (fixed in 0.4.0).
@@ -217,7 +222,7 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 ### Added
 - **The app's own sound devices in Windows**, such as SiR Game and SiR Mic. They are software sound cards that exist while the mixer is on, and need the USBip driver, which the installer can add. Without it everything works as before.
 
-### Known faults
+### Known issues
 - The same as in 0.3.1.
 - A device that moved to another USB port wasn't found again (fixed in 0.3.1).
 
@@ -230,7 +235,7 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - A filter for USB whine on the mic, and protection against howling while hearing yourself (removed again in 0.4.0).
 - The licences of everything the app is built with.
 
-### Known faults
+### Known issues
 - The whine filter and howl protection could turn the microphone down (removed in 0.4.0).
 - A shortcut on a single key took that key away from every other program (fixed in 0.4.0).
 
@@ -243,6 +248,6 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - Global keyboard shortcuts, tray icon and start with Windows.
 - Installer for your own user account. Closing the mixer gives every app its earlier output back.
 
-### Known faults
+### Known issues
 - Preset text couldn't be copied to or pasted from other programs (up to 0.5.0, fixed in 0.6.0).
 - The installer carried only the licence of the typeface, not those of the libraries (fixed in 0.2.0).

@@ -5,9 +5,9 @@ param(
 # Publishes the installer that build.ps1 made as a GitHub release, with the
 # GitHub CLI (gh). The updater in the app reads latest.yml from the newest
 # release, so every release needs both files. The tag must be pushed already.
-# The notes are release-notes.md, this version's section in CHANGELOG.md and the
-# installer's checksum.
+# release-text.mjs makes the notes from this version's part of CHANGELOG.md.
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
 $root = Split-Path -Parent $PSScriptRoot
 $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 
@@ -28,13 +28,10 @@ $yml = Get-Content $latest -Raw
 if ($yml -notmatch "(?m)^version: $([regex]::Escape($version))\r?$" -or $yml -notmatch "sha256: $sum") { throw 'latest.yml does not belong to this installer' }
 if ((Get-Item $installer).LastWriteTime -lt (Get-Item "$root\.cargo\config.toml").LastWriteTime) { throw 'The build settings changed after this installer was made. Build it again.' }
 
-$changelog = [IO.File]::ReadAllText("$root\CHANGELOG.md", [Text.Encoding]::UTF8)
-if ($changelog -notmatch "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## |\z)") { throw "CHANGELOG.md has nothing about $version" }
+$text = & node "$PSScriptRoot\release-text.mjs" $version $sum
+if ($LASTEXITCODE -ne 0) { throw 'The text of the release could not be made' }
 $notes = Join-Path ([IO.Path]::GetTempPath()) "sir-audio-notes-$version.md"
-$about = [IO.File]::ReadAllText("$PSScriptRoot\release-notes.md", [Text.Encoding]::UTF8).Trim().Replace('{version}', $version)
-$fence = '```'
-$text = "$about`n`n## What's new in $version`n`n$($Matches[1].Trim())`n`n## Checksum`n`nSHA-256 of SiR-Audio-Setup-$version.exe:`n`n$fence`n$sum`n$fence`n"
-[IO.File]::WriteAllText($notes, $text, (New-Object Text.UTF8Encoding $false))
+[IO.File]::WriteAllText($notes, ($text -join "`n") + "`n", (New-Object Text.UTF8Encoding $false))
 
 $tag = "V${version}_Release"
 & gh release create $tag $installer $latest --repo $Repository --title "SiR Audio $version" --notes-file $notes --verify-tag --latest

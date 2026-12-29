@@ -92,6 +92,37 @@ pub struct Device {
     pub layout: Value,
 }
 
+/// A page that was kept as a layout, for every paired device to use.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub id: u32,
+    pub name: String,
+    /// Its tiles, made and read by the page.
+    pub page: Value,
+}
+
+pub const MAX_SAVED: usize = 24;
+
+impl Saved {
+    /// Whether a page could have made this: the largest takes about 6 KB.
+    pub fn fits(page: &Value) -> bool {
+        page.is_object() && page.to_string().len() <= 16 * 1024
+    }
+
+    /// Brings a list from somewhere else into order.
+    pub fn clean(list: &mut Vec<Self>) {
+        let mut seen = Vec::new();
+        list.retain_mut(|l| {
+            let ok = l.id < 1_000_000_000 && !seen.contains(&l.id) && Self::fits(&l.page);
+            seen.push(l.id);
+            l.name = protocol::tidy(&l.name, 24).unwrap_or_else(|| "Layout".into());
+            ok
+        });
+        list.truncate(MAX_SAVED);
+    }
+}
+
 const WAITING: &str = "dashboard-pages.json";
 pub const MAX_DEVICES: usize = 32;
 /// How long a code can be used, and how many wrong ones end it early.

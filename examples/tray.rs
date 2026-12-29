@@ -60,14 +60,13 @@ mod inside {
     use sir_audio::win::system;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::ProcessStatus::*;
     use windows::Win32::System::Threading::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     fn found() -> Option<HWND> {
-        unsafe { FindWindowW(None, w!("SiR Audio")) }.ok()
+        unsafe { FindWindowW(None, &windows::core::HSTRING::from(concat!("SiR Audio ", env!("CARGO_PKG_VERSION")))) }.ok()
     }
 
     /// On this desktop as a normal, open window.

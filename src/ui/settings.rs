@@ -8,11 +8,11 @@ impl App {
             ui.label(RichText::new("Settings").font(strong(24.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let tabs = [
+                    (Tab::General, icons::SETTINGS, "General"),
                     (Tab::Devices, icons::OUTPUT, "Devices"),
                     (Tab::Appearance, icons::LOOKS, "Appearance"),
                     (Tab::Shortcuts, icons::KEYS, "Shortcuts"),
                     (Tab::Dashboard, icons::PHONE, "Dashboard"),
-                    (Tab::General, icons::SETTINGS, "General"),
                 ];
                 segments(ui, &mut now, &tabs, 640.0f32.min(ui.available_width()), pal().accent);
             });
@@ -24,11 +24,11 @@ impl App {
         ScrollArea::vertical().auto_shrink(false).id_salt(tab as u8).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = gap();
             match tab {
+                Tab::General => self.general(ui, c),
                 Tab::Devices => self.devices(ui, c, status),
                 Tab::Shortcuts => self.shortcuts(ui, c, status),
                 Tab::Appearance => self.appearance(ui, c),
                 Tab::Dashboard => self.dashboard(ui, c),
-                Tab::General => self.general(ui, c),
             }
         });
     }

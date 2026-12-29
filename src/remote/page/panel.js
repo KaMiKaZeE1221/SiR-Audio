@@ -45,10 +45,10 @@ function sections() {
     { id: 'mic', name: 'Microphone', glyph: find('mic').icon, color: find('mic').color, sound: true },
     ...state.mics.map(m => ({ id: m.id, name: m.name, glyph: m.icon, color: rgb(m.color), sound: true })),
     { head: 'Settings' },
+    { id: 'general', name: 'General', glyph: g.gear },
     { id: 'devices', name: 'Devices', glyph: g.output },
     { id: 'look', name: 'Appearance', glyph: g.looks },
     { id: 'popup', name: 'Pop-up', glyph: g.screen },
-    { id: 'general', name: 'General', glyph: g.gear },
   ];
 }
 const sectionName = () => (inside() || sections().find(s => s.id === at) || { name: 'SiR Audio' }).name;

@@ -470,6 +470,22 @@ main > .set { margin-bottom: 8px; --c: var(--accent); }
 .viewer .pad { cursor: default; }
 @media (forced-colors: active) { .pad.playing, .voicepad.on { outline: 3px solid Highlight; } }
 
+/* The gallery of layouts, with small pages that work like the real ones. */
+.sheet.gallery { width: min(980px, 100%); }
+.cards { display: grid; gap: 14px 12px; grid-template-columns: repeat(auto-fill, minmax(min(240px, 44%), 1fr)); align-items: start; }
+.card { display: flex; flex-direction: column; gap: 3px; text-align: left; border-radius: var(--big); min-width: 0; }
+.card small, .shot + .hint { color: var(--dim); }
+.card b { margin-top: 5px; }
+.shot { position: relative; overflow: hidden; width: 100%; background: var(--back); border: 1px solid var(--edge); border-radius: var(--small); }
+.card:hover .shot, .card:focus-visible .shot { border-color: var(--accent); }
+.shot > .mini { position: absolute; left: 0; top: 0; margin: 0; padding: 8px 0 0 8px; box-sizing: content-box; transform-origin: 0 0; pointer-events: none; }
+.edit .mini .tile { outline: none; }
+.edit .mini .tile .in { opacity: 1; }
+.shot.empty { display: grid; place-items: center; font-size: 34px; color: var(--dim); border-style: dashed; padding: 0; }
+.picked .shot { width: auto; height: min(46vh, 420px); max-width: 100%; align-self: center; flex: none; }
+.empty p { margin-bottom: 14px; }
+#note .do { min-height: 36px; }
+
 /* Above a page of one's own: whether Basic shows it. */
 .homerow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 0 0 8px; padding: 8px 10px 8px 14px; border-radius: var(--big); background: var(--panel); color: var(--dim); font-size: 14px; }
 .homerow .grow { flex: 1 1 180px; }

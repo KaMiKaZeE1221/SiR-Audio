@@ -1,71 +1,92 @@
 # SiR Audio
 
-An audio mixer for Windows. Give games, chat, music and anything else a channel of their own, with volume, equalizer and shortcuts, clean up your microphone, play sounds and change your voice, and control it all from your phone. Free, without an account, and written in Rust.
+A free audio mixer for Windows, without an account, ads or limits. Games, chat, music and anything else each get a channel of their own, with volume, equalizer and shortcuts. Clean up your microphone, play sounds from a soundboard, change your voice, and control it all from your phone or tablet. Written in Rust.
 
 ![Mixer](docs/screenshots/mixer.png)
 
-| Channel | Mic |
+## Download
+
+**[Get the newest installer](https://github.com/KaMiKaZeE1221/SiR-Audio/releases/latest)** for 64-bit Windows 10 or 11.
+
+1. Download `SiR-Audio-Setup-….exe` and run it. `latest.yml` next to it is only for the app's update checker.
+2. **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
+3. For its own sound devices the app needs a free driver, USBip, which the installer brings along. Windows asks for permission once. **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. It may ask for a restart, but nothing restarts by itself.
+4. Close other mixers, such as SteelSeries GG, while you use this one. Two of them fight over your apps.
+
+You can leave the driver out. The rest works without it, with a spare output or a virtual cable. Everything but the driver installs for your own user account only.
+
+After that the app tells you when there is a new version, and installs it when you click. An update keeps your settings.
+
+**To check a download**, run `Get-FileHash .\SiR-Audio-Setup-0.10.2.exe` in PowerShell, with the name of your file, and compare the result with the SHA-256 on its [release page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases). Versions before 0.8.0 are source only. You can also [build it yourself](#build).
+
+**To remove it**, use **Settings > Apps > Installed apps** in Windows. Apps get their earlier outputs back. The driver has an entry of its own there, as other programs may use it. Your settings stay in `%APPDATA%\SiR Audio`.
+
+**If an app is marked in yellow**, it is holding on to the output it started with. Restart that app once.
+
+## What it does
+
+### Mixer
+
+- As many channels as you like, each with its own name, icon, colour, volume, mute, level meter and shortcuts. Drag apps between them, and move channels, mics and Master to where you want them.
+- Its own sound devices in Windows, such as SiR Game and SiR Mic, with the quality you choose, from 16-bit 44.1 kHz to 32-bit 192 kHz.
+- ChatMix, and a stream mix with a second set of faders for what your stream hears.
+- An equalizer for every channel and mic, with a live spectrum: 10 bands in Basic, or 32 to draw a curve with in Advanced. Save presets and share them as text.
+- Spatial audio, smart volume, volume boost, a compressor, a gate and a light noise cancellation for channels.
+
+| Channel | Equalizer with 32 bands |
 | --- | --- |
-| ![Channel with equalizer](docs/screenshots/channel.png) | ![Mic with noise cancellation](docs/screenshots/mic.png) |
+| ![Channel with equalizer](docs/screenshots/channel.png) | ![The advanced equalizer](docs/screenshots/equalizer-advanced.png) |
+
+### Microphone
+
+- AI noise cancellation with two engines and presets, a noise gate, a compressor, and filters for background and impact noise. Hear yourself if you want to.
+- Up to eight more microphones, each with its own name, sources, effects and shortcuts.
+- The mixer lists the apps that are using the mic.
+
+| Mic | A mic for another voice changer |
+| --- | --- |
+| ![Mic with noise cancellation](docs/screenshots/mic.png) | ![Setting up another voice changer](docs/screenshots/voice-changer.png) |
+
+### Soundboard and voice changer
+
+- A [soundboard](#the-soundboard) for MP3, M4A, OGG (Vorbis and Opus), WAV and FLAC files, on boards of your own, with a shortcut for every sound.
+- A [voice changer](#the-voice-changer) with 20 ready-made voices and an editor for your own.
 
 | Soundboard | Voice changer |
 | --- | --- |
 | ![Soundboard](docs/screenshots/soundboard.png) | ![Voice changer](docs/screenshots/voices.png) |
+| **Editing a voice** | **Shortcuts** |
+| ![Voice editor](docs/screenshots/voice.png) | ![Shortcuts](docs/screenshots/settings-shortcuts.png) |
 
-| Equalizer with 32 bands | A mic for another voice changer |
+### On your phone or tablet
+
+A remote control in the browser, with nothing to install on the phone. It is off until you turn it on in **Settings > Dashboard**, where a QR code pairs your phone.
+
+- **Basic** has large volumes and mutes, and buttons for sounds and voices if you want them.
+- **Advanced** has the app's settings, from the equalizer to where each app plays.
+- **My pages** are pages of your own. Press **+** for ten ready-made layouts, such as Gaming, Stream deck, Discord call and One-handed. They are built from your own channels, sounds and voices, and fit themselves to the screen. Change anything, save a page as a layout for all your devices, or make it the Basic view.
+- Drag a tile and every place it can go lights up. Pull its corner and it lays itself out for its new size.
+
+| Basic | A page as the Basic view | Advanced | Voices |
+| --- | --- | --- | --- |
+| <img src="docs/screenshots/dashboard-phone-basic.png" width="200" alt="Basic on a phone"> | <img src="docs/screenshots/dashboard-phone-page.png" width="200" alt="The Gaming layout on a phone"> | <img src="docs/screenshots/dashboard-phone-advanced.png" width="200" alt="Advanced on a phone"> | <img src="docs/screenshots/dashboard-phone-voices.png" width="200" alt="Voice buttons on a phone"> |
+
+| Ready-made layouts | The equalizer on a tablet |
 | --- | --- |
-| ![The advanced equalizer](docs/screenshots/equalizer-advanced.png) | ![Setting up another voice changer](docs/screenshots/voice-changer.png) |
+| ![The gallery of layouts, each with a preview](docs/screenshots/dashboard-layouts.png) | ![The equalizer of a channel on a tablet](docs/screenshots/dashboard-tablet-advanced.png) |
+| **Moving a tile** | **Soundboard** |
+| ![Every place a tile can go has a glowing outline](docs/screenshots/dashboard-tablet-moving.png) | ![The soundboard in a browser](docs/screenshots/dashboard-soundboard.png) |
 
-| Themes, styles, icons and graphs | Shortcuts |
-| --- | --- |
-| ![Appearance](docs/screenshots/settings-appearance.png) | ![Shortcuts](docs/screenshots/settings-shortcuts.png) |
+### And
 
-## On your phone or tablet
-
-A remote control for the mixer, in the browser, with nothing to install on the phone. **Basic** is large volumes and mutes. **Advanced** has the app's settings, from the equalizer to where each app plays, and pages of tiles you arrange yourself. Any of those pages can become the Basic view of a device: open it under **My pages** and choose **Use as my Basic view**. Drag a tile and every place it can go lights up; pull its corner and it lays itself out for its new size.
-
-| Basic | Advanced | On a tablet |
-| --- | --- | --- |
-| <img src="docs/screenshots/dashboard-phone-basic.png" width="220" alt="Basic on a phone"> | <img src="docs/screenshots/dashboard-phone-advanced.png" width="220" alt="Advanced on a phone"> | <img src="docs/screenshots/dashboard-tablet-advanced.png" width="460" alt="The equalizer of a channel on a tablet"> |
-
-<img src="docs/screenshots/dashboard-tablet-moving.png" width="620" alt="Moving a tile on a tablet: every place it can go has a glowing outline">
-
-| Soundboard | Voices on a phone |
-| --- | --- |
-| <img src="docs/screenshots/dashboard-soundboard.png" width="620" alt="The soundboard in a browser"> | <img src="docs/screenshots/dashboard-phone-voices.png" width="220" alt="Voice buttons on a phone"> |
-
-## Download
-
-**[Download the newest installer](https://github.com/KaMiKaZeE1221/SiR-Audio/releases/latest)** for 64-bit Windows 10 or 11. Take `SiR-Audio-Setup-….exe` and run it. After that the app tells you when there is a new version.
-
-- **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
-- **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
-- **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. The driver may ask for a restart, but nothing restarts by itself.
-- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.10.1.exe` in PowerShell.
-
-Versions before 0.8.0 are source only. You can also [build it yourself](#build).
-
-To remove it, use **Settings > Apps > Installed apps** in Windows. Apps get their earlier outputs back. The driver has its own entry there, as other programs may use it, and your settings stay in `%APPDATA%\SiR Audio`.
-
-## What it does
-
-- As many channels as you like, each with its own name, icon, volume, mute, level meter and shortcuts. Drag apps between them.
-- Its own sound devices in Windows (SiR Game, SiR Mic and so on), with an optional driver.
-- ChatMix slider, and a streamer mode with a second set of faders for what your stream hears.
-- Up to eight more microphones, each with its own name, sources, volume, effects and shortcuts, and a guide for [other voice changers](#more-microphones-and-other-voice-changers).
-- A [soundboard](#the-soundboard) for MP3, M4A, OGG (Vorbis and Opus), WAV and FLAC files, on boards of your own, with a shortcut for every sound.
-- A [voice changer](#the-voice-changer) with 20 ready-made voices and an editor for your own.
-- A quality of your choice for each of those devices, from 16-bit 44.1 kHz to 32-bit 192 kHz.
-- Parametric equalizer per channel and mic with live spectrum: 10 bands and bass/voice/treble sliders in Basic, 32 bands to draw a curve with in Advanced. Presets you can save and share as text.
-- Spatial audio, smart volume and volume boost.
-- Mic: AI noise cancellation with two engines and presets, noise gate, compressor, background and impact noise reduction, and hearing yourself. The mixer lists the apps that are using the mic. Channels have a lighter noise cancellation, a gate and a compressor.
-- Global keyboard shortcuts, tray icon, start with Windows, start minimized. Single keys on the number pad, function and media keys work as shortcuts without being taken from other programs.
-- Eight themes, an accent colour, four styles, five icon sets, five level bars and five equalizer graphs.
+- Keyboard shortcuts that work everywhere. Single keys on the number pad, function keys and media keys work too, without being taken from other programs.
 - A small display for volume changes, anywhere on any screen.
-- A dashboard for phones and tablets, off until you turn it on.
+- Eight themes, an accent colour, four styles, five icon sets, five level bars and five equalizer graphs.
 - [Export and import](#export-and-import) of all settings, sounds included, in one file.
-- Updates: it tells you about a new version, and downloads and installs it only when you click.
+- A tray icon, start with Windows, and start minimized.
 - A log with two levels, in `%APPDATA%\SiR Audio\logs`, never larger than 5 MB.
+
+<img src="docs/screenshots/settings-appearance.png" width="620" alt="Themes, styles, icons and graphs">
 
 ## Privacy
 
@@ -105,7 +126,7 @@ It changes your voice with effects. It doesn't imitate a particular person and u
 
 ### Export and import
 
-**Settings > General > Export** writes all settings to one `.siraudio` file: channels, mics, effects, presets, apps, shortcuts, voices, soundboard, appearance and dashboard pages, with the audio of your sounds unless you leave it out. **Import** shows what is in a file, what would change in Windows and what doesn't fit this PC, and lets you take all of it or only parts. Your settings are backed up first, and **Undo the import** brings them back. Headphones and mics that aren't on the new PC are replaced by its own.
+**Export** in **Settings > General** writes all settings to one `.siraudio` file: channels, mics, effects, presets, apps, shortcuts, voices, soundboard, appearance, dashboard pages and layouts, with the audio of your sounds unless you leave it out. **Import** shows what is in a file, what would change in Windows and what doesn't fit this PC, and lets you take all of it or only parts. Your settings are backed up first, and **Undo the import** brings them back. Headphones and mics that aren't on the new PC are replaced by its own.
 
 Paired phones and tablets, logs and Windows' device ids aren't in the file; the names of your devices and apps are. A phone has to be paired again on another PC and then gets its pages back. The format is described in `src/backup.rs`: a checksummed description followed by the sound files as they are, not compressed. Every value is checked, and nothing in a file is used as a path.
 
@@ -125,7 +146,7 @@ Loud key presses can hide a voice from the network for a few hundredths of a sec
 
 ### The dashboard
 
-A small web server in the app (`src/remote`), off by default. It only answers devices with a private address in your own network. The firewall rule covers this app and the local subnet; Windows asks before it is added, and the uninstaller removes it. A device pairs once, with a QR code or six digits that work once and for three minutes; the PC keeps only a hash of its key. It can use a fixed list of mixer commands and send sound files of up to 25 MB, and nothing else. A device set to view only can do neither. The page loads nothing from the internet. The connection is plain HTTP, so it is not encrypted.
+A small web server in the app (`src/remote`), off by default. It only answers devices with a private address in your own network. The firewall rule covers this app and the local subnet; Windows asks before it is added, and the uninstaller removes it. A device pairs once, with a QR code or six digits that work once and for three minutes; the PC keeps only a hash of its key. It can use a fixed list of mixer commands and send sound files of up to 25 MB, and nothing else. A device set to view only can do neither. A ready-made page (`layouts.js`) is worked out anew for the screen it is on and the channels there are, until someone edits it. The page loads nothing from the internet. The connection is plain HTTP, so it is not encrypted.
 
 ### The window
 

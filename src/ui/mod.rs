@@ -46,11 +46,11 @@ pub enum Page {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
+    General,
     Devices,
     Appearance,
     Shortcuts,
     Dashboard,
-    General,
 }
 
 enum Gone {
@@ -429,7 +429,7 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("Settings").font(strong(12.5)).color(pal().faint));
         });
-        let r = self.rail_item(ui, Page::Settings(if news { Tab::General } else { Tab::Devices }), icons::SETTINGS, "All settings", pal().accent, false);
+        let r = self.rail_item(ui, Page::Settings(Tab::General), icons::SETTINGS, "All settings", pal().accent, false);
         if news {
             ui.painter().circle_filled(pos2(r.rect.right() - 18.0, r.rect.center().y), 4.0, pal().live);
             r.on_hover_text("A new version is available");
@@ -815,7 +815,7 @@ mod tests {
                 w.state.edit(crate::demo::play_things);
                 for stream in [false, true] {
                     w.state.edit(|c| c.params.streamer_mode = stream);
-                    let tabs = [Tab::Devices, Tab::Appearance, Tab::Shortcuts, Tab::Dashboard, Tab::General].map(Page::Settings);
+                    let tabs = [Tab::General, Tab::Devices, Tab::Appearance, Tab::Shortcuts, Tab::Dashboard].map(Page::Settings);
                     for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME), Page::Soundboard, Page::Sound(2), Page::Voices, Page::Disguise(1000), Page::Disguise(3)].into_iter().chain(tabs) {
                         w.app.page = page;
                         (0..3).for_each(|_| w.frame(vec![]));

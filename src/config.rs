@@ -370,6 +370,8 @@ pub struct Config {
     /// A voice that is on stays on after a restart.
     pub keep_voice: bool,
     pub dashboard: crate::remote::Settings,
+    /// Pages of the dashboard that were kept as layouts.
+    pub layouts: crate::kept::Kept<Vec<crate::remote::Saved>>,
     /// Apps sent to one of our devices or the spare output, by exe path, with what they used before.
     /// Windows only lets an app be put back while it runs, so closed ones wait
     /// here until they are next opened.
@@ -403,6 +405,7 @@ impl Default for Config {
             sounds: Default::default(),
             keep_voice: false,
             dashboard: Default::default(),
+            layouts: Default::default(),
             moved: BTreeMap::new(),
         }
     }

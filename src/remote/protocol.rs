@@ -1,6 +1,7 @@
 //! What the page and the mixer say to each other. The page can only ask for what
 //! is listed in `Command`.
 use super::catalog::{self, APP, STRIP, VOICE};
+use super::{Saved, MAX_SAVED};
 use crate::cards::{CardState, Format, Key};
 use crate::config::{Action, Ask, Config, DeviceRef, DriverState, Spot, State, Status, Target};
 use crate::dsp::eq::Curve;
@@ -222,6 +223,9 @@ pub enum Command {
     /// One thing about a voice of one's own.
     Voice { id: DisguiseId, k: String, v: Value },
     Voicedrop { id: DisguiseId },
+    /// Keeps a page as a layout for all devices, or gives one a new name.
+    Savelayout { id: Option<u32>, v: String, page: Option<Value> },
+    Droplayout { id: u32 },
     /// The device's own pages. Kept, never looked into.
     Layout { v: Value },
 }
@@ -295,7 +299,7 @@ fn voice_of(id: Home, p: &mut Params) -> Option<&mut Voice> {
 }
 
 /// A name without anything odd in it.
-fn tidy(s: &str, most: usize) -> Option<String> {
+pub(super) fn tidy(s: &str, most: usize) -> Option<String> {
     let s: String = s.chars().filter(|c| !c.is_control()).take(most).collect();
     (!s.trim().is_empty()).then(|| s.trim().to_string())
 }
@@ -654,6 +658,28 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
             p.remove_disguise(id);
             c.tidy_keys();
         }
+        Command::Savelayout { id: None, v, page: Some(page) } => {
+            let name = tidy(&v, 24)?;
+            if !Saved::fits(&page) {
+                *why = "That page is too large to keep as a layout.";
+                return None;
+            }
+            if c.layouts.len() >= MAX_SAVED {
+                *why = "24 layouts is the most there can be. Delete one first.";
+                return None;
+            }
+            let id = c.layouts.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+            c.layouts.push(Saved { id, name, page });
+        }
+        Command::Savelayout { id: Some(id), v, page: None } => {
+            let i = c.layouts.iter().position(|l| l.id == id)?;
+            c.layouts[i].name = tidy(&v, 24)?;
+        }
+        Command::Savelayout { .. } => return None,
+        Command::Droplayout { id } => {
+            c.layouts.iter().position(|l| l.id == id)?;
+            c.layouts.retain(|l| l.id != id);
+        }
         Command::Accent { v } => c.looks.accent = v,
         Command::Spot { x, y } if x < 3 && y < 3 => c.popup.spot = Spot::At(x, y),
         Command::Spot { .. } => return None,
@@ -755,8 +781,8 @@ pub struct Cache {
     edits: Option<u32>,
     /// Working out the curve of 32 bands takes a moment, so it is kept.
     curves: Vec<(String, Eq, Value)>,
-    /// The boards and voices the parts were made from.
-    played: Option<(Shelf, crate::kept::Kept<Vec<Disguise>>)>,
+    /// The boards, voices and layouts the parts were made from.
+    played: Option<(Shelf, crate::kept::Kept<Vec<Disguise>>, crate::kept::Kept<Vec<Saved>>)>,
 }
 
 impl Default for Cache {
@@ -796,13 +822,14 @@ impl Cache {
                     parts.push((id, about_sound(values, eq, curve)));
                 }
                 // Boards can be long, so they are only written out when they changed.
-                let played = Some((c.sounds.clone(), c.params.disguises.clone()));
+                let played = Some((c.sounds.clone(), c.params.disguises.clone(), c.layouts.clone()));
                 if self.played != played {
                     parts.push(("sounds".into(), about_sounds(&c.sounds)));
                     parts.push(("voices".into(), about_voices(&c.params)));
+                    parts.push(("layouts".into(), json!({ "own": *c.layouts })));
                     self.played = played;
                 }
-                self.parts.retain(|old| matches!(old.0.as_str(), "sounds" | "voices") || parts.iter().any(|new| new.0 == old.0));
+                self.parts.retain(|old| matches!(old.0.as_str(), "sounds" | "voices" | "layouts") || parts.iter().any(|new| new.0 == old.0));
                 self.edits = edits;
             }
             for (id, v) in parts {

@@ -37,10 +37,13 @@ pub fn run(state: Arc<State>, desktop: bool, place: fn(ViewportBuilder) -> Viewp
     }
 }
 
+/// What the title bar and the taskbar show. Nothing may look for the window by it.
+const TITLE: &str = concat!("SiR Audio ", env!("CARGO_PKG_VERSION"));
+
 /// Opens the window and stays here until it closes.
 fn open(state: Arc<State>, desktop: bool, lowered: bool, direct3d: bool, place: fn(ViewportBuilder) -> ViewportBuilder) -> eframe::Result {
     let viewport = ViewportBuilder::default()
-        .with_title("SiR Audio")
+        .with_title(TITLE)
         .with_inner_size([1240.0, 800.0])
         .with_min_inner_size([980.0, 660.0])
         .with_icon(crate::ui::app_mark());

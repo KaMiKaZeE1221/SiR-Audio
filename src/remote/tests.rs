@@ -127,7 +127,7 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
 /// silently replace the first.
 #[test]
 fn the_scripts_have_no_names_in_common() {
-    let mut names: Vec<&str> = [include_str!("page/app.js"), include_str!("page/play.js"), include_str!("page/panel.js")]
+    let mut names: Vec<&str> = [include_str!("page/app.js"), include_str!("page/play.js"), include_str!("page/layouts.js"), include_str!("page/panel.js")]
         .into_iter()
         .flat_map(str::lines)
         .filter_map(|l| {
@@ -199,7 +199,7 @@ fn other_sites_and_strangers_stay_out() {
 #[test]
 fn only_the_page_itself_is_served() {
     let r = Rig::new();
-    for path in ["/", "/app.js", "/play.js", "/app.css", "/manifest.json", "/icon.png", "/text.ttf", "/icons.ttf"] {
+    for path in ["/", "/app.js", "/play.js", "/layouts.js", "/app.css", "/manifest.json", "/icon.png", "/text.ttf", "/icons.ttf"] {
         let a = r.get(path);
         assert!(a.starts_with("HTTP/1.1 200") && a.contains("frame-ancestors 'none'"), "{path}");
         // Nothing comes from the internet.
@@ -588,6 +588,7 @@ fn a_viewer_sees_but_cannot_touch() {
     say(&mut ws, r#"{"t":"level","id":"c0","v":0.01}"#);
     say(&mut ws, r#"{"t":"run","v":false}"#);
     ALL.iter().for_each(|t| say(&mut ws, t));
+    say(&mut ws, r#"{"t":"savelayout","v":"Mine","page":{}}"#);
     // Its own pages are still its own.
     say(&mut ws, r#"{"t":"layout","v":{"pages":[]}}"#);
     wait("layout kept", || r.state.remote.devices()[0].0.layout.is_object());
@@ -714,6 +715,35 @@ fn new_devices_start_simple_and_older_ones_keep_what_they_had() {
     assert_eq!(layouts(&r), [Value::Null, serde_json::json!({ "mode": "basic" })]);
     assert_eq!(layouts(&Remote::new(Some(file.clone()))), layouts(&r));
     std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn layouts_are_kept_for_every_device() {
+    let state = crate::demo::state();
+    let ok = |t: &str| assert_eq!(put(&state, t), Ok(()), "{t}");
+    ok(r#"{"t":"savelayout","v":"  Couch\u0007 ","page":{"tiles":[{"kind":"mute","of":"mic"}],"c":4}}"#);
+    ok(r#"{"t":"savelayout","v":"Desk","page":{"tiles":[]}}"#);
+    ok(r#"{"t":"savelayout","id":2,"v":"Desk at work"}"#);
+    let names = || state.peek(|c| c.layouts.iter().map(|l| (l.id, l.name.clone())).collect::<Vec<_>>());
+    assert_eq!(names(), [(1, "Couch".into()), (2, "Desk at work".into())]);
+    let told = || state.remote.cache.lock().unwrap().look(&state).parts.into_iter().find(|p| p.0 == "layouts").unwrap().1;
+    assert!(told().contains("Desk at work"));
+    let before = names();
+    let large = format!(r#"{{"t":"savelayout","v":"Big","page":{{"a":"{}"}}}}"#, "x".repeat(17_000));
+    for t in [r#"{"t":"savelayout","v":"A"}"#, r#"{"t":"savelayout","v":" ","page":{}}"#, r#"{"t":"savelayout","v":"A","page":[1]}"#, r#"{"t":"savelayout","id":1,"v":"A","page":{}}"#, r#"{"t":"savelayout","id":9,"v":"A"}"#, r#"{"t":"droplayout","id":9}"#, &large] {
+        assert!(put(&state, t).is_err() && names() == before, "{}", &t[..t.len().min(80)]);
+    }
+    ok(r#"{"t":"droplayout","id":1}"#);
+    while names().len() < MAX_SAVED {
+        ok(r#"{"t":"savelayout","v":"More","page":{}}"#);
+    }
+    assert!(put(&state, r#"{"t":"savelayout","v":"More","page":{}}"#).unwrap_err().contains("most"));
+    // From somewhere else, nothing is believed.
+    let mut list: Vec<Saved> = (0..60).map(|i| Saved { id: i / 2, name: "\n".into(), page: serde_json::json!({}) }).collect();
+    list[0].page = serde_json::json!("x".repeat(9));
+    list[4].page = serde_json::json!({ "a": "x".repeat(20_000) });
+    Saved::clean(&mut list);
+    assert!(list.len() == MAX_SAVED && list.iter().all(|l| l.name == "Layout" && l.page.is_object()) && list.windows(2).all(|w| w[0].id < w[1].id));
 }
 
 #[test]

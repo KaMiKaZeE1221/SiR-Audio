@@ -35,6 +35,7 @@ let det = {}, parts = [], nav = null, revision = 0;
 function refresh() {
   tiles.forEach(t => t.update());
   parts.forEach(p => p());
+  updateMinis();
   if (nav) nav.update();
   const title = bar.querySelector('.title');
   if (title && !simple()) title.textContent = sectionName();
@@ -119,7 +120,8 @@ function hear(m) {
   if (m.t === 'part') {
     const turned = det[m.id] && det[m.id].wide !== m.v.wide;
     det[m.id] = m.v;
-    if (m.id === 'sounds' || m.id === 'voices') { m.v.rev = ++revision; if (state) { newThings(); waiting ? build() : refresh(); } return; }
+    if (m.id === 'sounds' || m.id === 'voices') { m.v.rev = ++revision; if (state) { newThings(); waiting || stale() ? build() : refresh(); } return; }
+    if (m.id === 'layouts') { if (galleryOpen) gallery(); return; }
     if (!state) return;
     if (turned && m.id === at) return build();
     if (waiting) return build();
@@ -269,20 +271,27 @@ function skin() {
 
 /** How many cells fit. A strip four cells high also fits a phone on its side. */
 let cols = 4, row = 84, lying = true;
+/** The same for pages that don't have a grid of their own. */
+let across = 4, cell = 84;
 let room = 0;
+function gridFor(width) {
+  const size = { small: .8, normal: 1, large: 1.3 }[layout ? layout.look.size : 'normal'], w = width - 16;
+  const n = clamp(Math.round(w / (92 * size)), w < 340 ? 3 : 4, BROAD);
+  return [n, clamp(Math.min(w / n, (innerHeight - 96) / 4), 62, 130)];
+}
 function measure() {
   room = main.clientWidth;
   // Turning the screen can change what is shown as well as how much fits.
   const other = state && !editing && look();
   if (state && flat()) { measurePlain(); if (other) build(); return; }
-  const size = { small: .8, normal: 1, large: 1.3 }[layout ? layout.look.size : 'normal'];
-  const w = main.clientWidth - 16, h = innerHeight - 50;
-  cols = clamp(Math.round(w / (92 * size)), w < 340 ? 3 : 4, 24);
-  row = clamp(Math.min(w / cols, (h - 46) / 4), 62, 130);
+  [across, cell] = gridFor(room);
+  cols = across;
+  row = cell;
   const root = document.documentElement.style;
   root.setProperty('--cols', cols);
   root.setProperty('--row', row + 'px');
-  if (other) return build();
+  fitGrid(state && here());
+  if (other || stale()) return build();
   if (editing) arrange(); else for (const t of tiles) place(t.box, t.spec);
 }
 function measurePlain() {
@@ -298,10 +307,11 @@ function measurePlain() {
   root.setProperty('--cols', cols);
   root.setProperty('--row', row + 'px');
   if (turned !== lying && tiles.length) return build();
-  for (const t of tiles) { if (t.spec.kind !== 'strip') t.spec.w = cols; place(t.box, t.spec); }
+  // What is still shown may be a page of someone's own, which keeps its widths.
+  if (tiles.plain) for (const t of tiles) { if (t.spec.kind !== 'strip') t.spec.w = cols; place(t.box, t.spec); }
 }
 let resizing = 0;
-addEventListener('resize', () => { cancelAnimationFrame(resizing); resizing = requestAnimationFrame(() => { if (state) { measure(); tiles.forEach(t => t.fit && t.fit()); } }); });
+addEventListener('resize', () => { cancelAnimationFrame(resizing); resizing = requestAnimationFrame(() => { if (state) { measure(); tiles.forEach(t => t.fit && t.fit()); if (galleryOpen) gallery(); else showMinis(); } }); });
 
 // ---------------------------------------------------------------- Pages and tiles, as saved
 
@@ -327,7 +337,7 @@ const EFFECTS = {
   denoise: ['Noise cancellation', 'denoise'], gate: ['Noise gate', 'gate'], compressor: ['Compressor', 'compressor'], smart: ['Smart volume', 'smart'],
   spatial: ['Spatial audio', 'spatial'], background: ['Background noise', 'background'], impact: ['Impact noise', 'impact'], sidetone: ['Hear yourself', 'sidetone'],
 };
-const MOST = { pages: 12, tiles: 80 };
+const MOST = { pages: 12, tiles: 80 }, BROAD = 24, HIGH = 12;
 /** The smallest that still works with a finger: a slider needs two cells one way. */
 function least(kind, w, h) {
   w = Math.max(1, w);
@@ -365,8 +375,10 @@ function clean(v) {
     held: v.held === true,
     pages: Array.isArray(v.pages) && v.pages.length ? v.pages.slice(0, MOST.pages).map((p, i) => ({
       name: text(p && p.name, 24, 'Page ' + (i + 1)),
+      // Ready-made and not changed; fills the screen; and made for how many columns and rows.
+      made: known(p && p.made), fill: p && p.fill === true || undefined, c: p && whole(p.c, 3, BROAD, undefined), r: p && whole(p.r, 3, 24, undefined),
       tiles: (p && Array.isArray(p.tiles) ? p.tiles : []).filter(t => t && Object.hasOwn(KINDS, t.kind)).slice(0, MOST.tiles).map(t => {
-        const k = KINDS[t.kind], o = { kind: t.kind, w: whole(t.w, 1, 12, k.w), h: whole(t.h, 1, 8, k.h) };
+        const k = KINDS[t.kind], o = { kind: t.kind, w: whole(t.w, 1, BROAD, k.w), h: whole(t.h, 1, HIGH, k.h) };
         Object.assign(o, least(o.kind, o.w, o.h));
         if (k.of) o.of = target(t.of);
         if (k.num) o.num = whole(t.num, 0, 4294967295, 0);
@@ -380,19 +392,19 @@ function clean(v) {
 }
 
 /** The pages until someone makes their own. They follow the channels. */
-function usual() {
+function usual(every) {
   const t = (kind, more) => ({ kind, w: KINDS[kind].w, h: KINDS[kind].h, ...more });
   const all = state.order;
   const pages = [
-    { name: 'Mixer', tiles: [...all.map(of => t('strip', { of })), t('mix')] },
-    { name: 'Mic', tiles: [t('slider', { of: 'mic' }), t('noise'), t('mute', { of: 'mic', h: 2 }), t('preset', { of: 'mic', h: 2 }),
+    { name: 'Mixer', made: 'u:Mixer', tiles: [...all.map(of => t('strip', { of })), t('mix')] },
+    { name: 'Mic', made: 'u:Mic', tiles: [t('slider', { of: 'mic' }), t('noise'), t('mute', { of: 'mic', h: 2 }), t('preset', { of: 'mic', h: 2 }),
       ...['gate', 'compressor', 'smart', 'sidetone'].map(fx => t('fx', { of: 'mic', fx }))] },
-    { name: 'Presets', tiles: [...state.channels.map(c => t('preset', { of: c.id })), t('power')] },
+    { name: 'Presets', made: 'u:Presets', tiles: [...state.channels.map(c => t('preset', { of: c.id })), t('power')] },
   ];
-  if (state.stream) pages.splice(1, 0, { name: 'Stream', tiles: all.map(of => t('strip', { of: 's:' + of })) });
+  if (state.stream || every) pages.splice(1, 0, { name: 'Stream', made: 'u:Stream', tiles: all.map(of => t('strip', { of: 's:' + of })) });
   return pages;
 }
-const pages = () => flat() ? [plain()] : (editing || layout).pages || usual();
+const pages = () => flat() ? [plain()] : editing ? editing.pages : (layout.pages || usual()).map(live);
 
 /** Which of one's own pages Basic shows, or -1 for the standard view. */
 function home() {
@@ -761,15 +773,16 @@ function big(box, go) {
   };
 }
 
-function place(box, spec) {
-  box.style.gridColumn = `span ${Math.min(spec.w, cols)}`;
+function place(box, spec, most = cols) {
+  box.style.gridColumn = `span ${Math.min(spec.w, most)}`;
   box.style.gridRow = `span ${spec.h}`;
 }
 
 /** Where each tile goes: the same rule as the grid in the style sheet, so that
  *  nothing moves when editing ends. With `extra` also every place where one more
  *  tile of that size could be put, and at which position in the list. */
-function pack(list, extra) {
+function pack(list, extra, across = cols) {
+  const cols = across;
   const rows = [], at = [], spots = [];
   const first = (w, h, take) => {
     const mask = 2 ** w - 1;
@@ -803,6 +816,29 @@ function arrange() {
 // Tiles lay themselves out again whenever their size changes, for any reason.
 const sizes = new ResizeObserver(list => { for (const { target } of list) { const t = tiles.find(t => t.box === target); if (t) t.fit(); } });
 
+/** A tile that keeps itself up to date. `dress` adds what it needs where it is. */
+function makeTile(spec, dress, most) {
+  const box = el('div.tile'), t = { spec, box };
+  place(box, spec, most);
+  let made = null;
+  t.update = () => {
+    const k = KINDS[spec.kind], it = k.of ? find(spec.of) : k.num ? thing(k.num, spec.num) : {};
+    // A channel can go away and come back.
+    if (!it !== !made || !box.firstChild || (!it && k.num)) {
+      box.replaceChildren();
+      made = it ? MAKE[spec.kind](spec, box) : null;
+      if (!it) box.append(el('div.gone', {}, k.num ? det.sounds && det.voices ? `This ${k.num} was removed` : '' : spec.of.includes('v') ? 'This mic was removed' : 'This channel was removed'));
+      dress(t, made);
+      if (box.isConnected) { if (made && made.fit) made.fit(); gather(); }
+    }
+    if (!made) return;
+    if (it.color) box.style.setProperty('--c', it.color);
+    made.update(it);
+  };
+  t.fit = () => made && made.fit && made.fit();
+  return t;
+}
+
 let shownPage = null;
 function build() {
   if (moving) moving.stop(false);
@@ -833,33 +869,17 @@ function build() {
   if (custom()) page = tab ? +tab.slice(1) : home();
   page = clamp(page, 0, list.length - 1);
   shownPage = list[page];
+  fitGrid(shownPage);
   const grid = el('div.grid'), top = main.scrollTop;
-  tiles = list[page].tiles.map(spec => {
-    const box = el('div.tile'), t = { spec, box };
-    place(box, spec);
-    let made = null;
-    t.update = () => {
-      const k = KINDS[spec.kind], it = k.of ? find(spec.of) : k.num ? thing(k.num, spec.num) : {};
-      // A channel can go away and come back.
-      if (!it !== !made || !box.firstChild || (!it && k.num)) {
-        box.replaceChildren();
-        made = it ? MAKE[spec.kind](spec, box) : null;
-        if (!it) box.append(el('div.gone', {}, k.num ? det.sounds && det.voices ? `This ${k.num} was removed` : '' : spec.of.includes('v') ? 'This mic was removed' : 'This channel was removed'));
-        if (editing) handles(t); else if (made && flat()) spec.kind === 'mix' ? box.classList.add('stay') : movable(t);
-        if (box.isConnected) { if (made && made.fit) made.fit(); gather(); }
-      }
-      if (!made) return;
-      if (it.color) box.style.setProperty('--c', it.color);
-      made.update(it);
-    };
-    t.fit = () => made && made.fit && made.fit();
-    return t;
-  });
+  tiles = list[page].tiles.map(spec => makeTile(spec, (t, made) => {
+    if (editing) handles(t); else if (made && flat()) spec.kind === 'mix' ? t.box.classList.add('stay') : movable(t);
+  }));
+  tiles.plain = flat();
   grid.append(...tiles.map(t => t.box));
   main.replaceChildren(grid);
   if (!simple() && !editing && at === 'mixer' && det.app) { const seg = mixerTop(); if (seg) main.prepend(seg); main.append(mixerExtras()); }
   if (!simple() && !editing && at === 'tiles') main.prepend(homeRow());
-  if (!tiles.length) main.append(el('div.empty', {}, editing ? 'Nothing here yet. Press + to add something.' : 'This page is empty.'));
+  if (!tiles.length) main.append(el('div.empty', {}, el('p', {}, editing ? 'Nothing here yet. Press + to add something, or start from a layout.' : 'This page is empty.'), el('button.do.main', { onclick: gallery }, sign('board'), 'Choose a layout')));
   if (editing) arrange();
   refresh();
   tiles.forEach(t => { t.fit(); sizes.observe(t.box); });
@@ -872,7 +892,7 @@ function build() {
 
 let bars = [];
 function gather() {
-  bars = [...main.querySelectorAll('.level')].map(e => ({ e, id: e.dataset.meter }));
+  bars = [...main.querySelectorAll('.level'), ...minis.flatMap(m => [...m.box.querySelectorAll('.level')])].map(e => ({ e, id: e.dataset.meter }));
 }
 const shown = {};
 let drawn = 0;
@@ -922,16 +942,16 @@ function header() {
       page = i; main.scrollTop = 0; header(); build();
     }, title: !editing && i === home() ? 'Your Basic view' : null }, p.name, editing && i === page ? sign('edit') : !editing && i === home() ? sign('phone') : null)));
   if (editing) bar.replaceChildren(tabs, undoer(), tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
-  else bar.replaceChildren(...[back, tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), other('basic', 'Basic')].filter(Boolean));
+  else bar.replaceChildren(...[back, tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), tool('add', 'Add a page', gallery), other('basic', 'Basic')].filter(Boolean));
   tabs.scrollLeft = left;
   const on = tabs.querySelector('.on');
   if (on && (on.offsetLeft < tabs.scrollLeft || on.offsetLeft + on.offsetWidth > tabs.scrollLeft + tabs.clientWidth)) tabs.scrollLeft = on.offsetLeft - 20;
 }
 
 let hush = 0;
-function note(words, ms = 2600) {
+function note(words, ms = 2600, more) {
   clearTimeout(hush);
-  $('#note').textContent = words;
+  $('#note').replaceChildren(words, ...more ? [el('button.do', { onclick: more.go }, more.label)] : []);
   $('#note').hidden = false;
   if (ms) hush = setTimeout(quiet, ms);
 }
@@ -1063,8 +1083,15 @@ function importSheet() {
 
 const copy = v => JSON.parse(JSON.stringify(v));
 /** While editing, the page for Basic carries a mark, so it can move and be removed. */
-const marked = () => { const p = copy(layout.pages || usual()), i = home(); if (i >= 0) p[i].home = true; return p; };
-function startEdit() { const p = marked(); editing = { pages: p, past: [], now: JSON.stringify(p) }; header(); build(); }
+function startEdit() {
+  const src = (layout.pages || usual()).map(page => { const { tiles, c, r } = live(page); return { page, tiles: JSON.stringify(tiles), c, r }; }), i = home();
+  // What is edited is what is seen. `key` leads back to how the page was saved.
+  const p = src.map((s, key) => ({ name: s.page.name, tiles: JSON.parse(s.tiles), fill: s.page.fill, c: s.c, r: s.r, key, home: key === i || undefined }));
+  editing = { pages: p, src, past: [], now: JSON.stringify(p), start: JSON.stringify(p) };
+  header();
+  measure();
+  build();
+}
 /** Remembers how it was before the last change, if there was one. */
 function mark() {
   const now = JSON.stringify(editing.pages);
@@ -1087,8 +1114,8 @@ function undo() {
 }
 const undoer = () => el('button.tool', { id: 'undo', onclick: undo, disabled: !editing.past.length, 'aria-label': 'Undo', title: 'Undo' }, sign('undo'));
 function cancelEdit() {
-  const leave = () => { editing = null; header(); build(); };
-  if (JSON.stringify(editing.pages) === JSON.stringify(marked())) return leave();
+  const leave = () => { editing = null; header(); measure(); build(); };
+  if (JSON.stringify(editing.pages) === editing.start) return leave();
   choice('Throw your changes away?', [
     { label: 'Throw them away', glyph: hello.glyphs.remove, go: leave },
     { label: 'Keep editing', glyph: hello.glyphs.edit, go() {} },
@@ -1096,15 +1123,20 @@ function cancelEdit() {
 }
 function finishEdit() {
   // Untouched pages keep following the channels.
-  if (JSON.stringify(editing.pages) !== JSON.stringify(marked())) {
-    if (new Blob([JSON.stringify(editing.pages)]).size > 60000) return note('That is too much for one device');
+  if (JSON.stringify(editing.pages) !== editing.start) {
+    const all = editing.pages.map(({ name, tiles, fill, c, r, key }) => {
+      const s = editing.src[key];
+      return s && s.tiles === JSON.stringify(tiles) ? { ...s.page, name } : { name, tiles, fill, c: fill && c || across, r };
+    });
+    if (new Blob([JSON.stringify(all)]).size > 60000) return note('That is too much for one device');
     const had = home() >= 0, i = editing.pages.findIndex(p => p.home);
-    layout.pages = editing.pages.map(({ name, tiles }) => ({ name, tiles }));
+    layout.pages = all;
     setHome(i);
     note(had && i < 0 ? 'Saved. Basic shows the standard view again' : i >= 0 && !layout.pages[i].tiles.length ? 'Saved. Your Basic page is empty, so Basic shows the standard view' : 'Saved', had && i < 0 ? 5000 : 2600);
   }
   editing = null;
   header();
+  measure();
   build();
 }
 
@@ -1168,7 +1200,7 @@ function stepper(label, get, set) {
 function tileSheet(t) {
   const s = t.spec, k = KINDS[s.kind], list = here().tiles, at = list.indexOf(s);
   const again = () => { build(); tileSheet(tiles[list.indexOf(s)]); };
-  const size = (key, most) => stepper(key === 'w' ? 'Width' : 'Height', () => s[key], v => { const n = least(s.kind, key === 'w' ? v : s.w, key === 'h' ? v : s.h); s.w = Math.min(n.w, 12); s.h = Math.min(n.h, 8); if (key === 'w') s.w = Math.min(s.w, most); slideTo(arrange); });
+  const size = (key, most) => stepper(key === 'w' ? 'Width' : 'Height', () => s[key], v => { const n = least(s.kind, key === 'w' ? v : s.w, key === 'h' ? v : s.h); s.w = Math.min(n.w, BROAD); s.h = Math.min(n.h, HIGH); if (key === 'w') s.w = Math.min(s.w, most); slideTo(arrange); });
   const body = [];
   if (s.kind === 'label') body.push(el('input', { type: 'text', maxlength: 40, value: s.text, 'aria-label': 'Text', oninput: e => { s.text = e.target.value || ' '; t.box.querySelector('.name').textContent = s.text; } }));
   if (k.of) {
@@ -1181,7 +1213,7 @@ function tileSheet(t) {
     body.push(el('div.list', {}, line({ label: it ? it.name : `Removed ${k.num}`, about: k.name, glyph: it ? it.icon : hello.glyphs.warn, color: it && it.color, go: () => pickThing(k.num, s.num, num => { s.num = num; again(); }) })));
     if (s.kind === 'voice') body.push(chips([[false, 'On and off'], [true, 'Only while held']], !!s.held, v => { s.held = v; again(); }));
   }
-  body.push(size('w', 12), size('h', 8));
+  body.push(size('w', cols), size('h', HIGH));
   const shift = d => { const n = clamp(list.indexOf(s) + d, 0, list.length - 1); list.splice(list.indexOf(s), 1); list.splice(n, 0, s); again(); };
   const doing = [
     el('button.do', { onclick: () => shift(-1), disabled: at === 0 }, sign('left'), 'Earlier'),
@@ -1202,7 +1234,8 @@ function pageSheet() {
     el('div.actions', {},
       el('button.do', { onclick: () => shift(-1), disabled: page === 0 }, sign('left'), 'Earlier'),
       el('button.do', { onclick: () => shift(1), disabled: page === all.length - 1 }, 'Later', sign('right')),
-      el('button.do', { disabled: all.length >= MOST.pages, onclick: () => { all.splice(++page, 0, { name: 'New page', tiles: [] }); redo(); pageSheet(); } }, sign('add'), 'New page'),
+      el('button.do', { disabled: all.length >= MOST.pages, onclick: gallery }, sign('add'), 'New page'),
+      viewer ? null : el('button.do', { onclick: keepSheet }, sign('save'), 'Save as a layout'),
       el('button.do.bad', { disabled: all.length < 2, onclick: () => { closeSheet(); all.splice(page, 1); redo(); } }, sign('remove'), 'Remove')));
 }
 
@@ -1306,9 +1339,9 @@ function lift(t, e, resize) {
     if (resize) {
       // The edges stay with the finger, and the spot shows the whole cells.
       const down = main.scrollTop - top0;
-      const w = clamp(r.width + x - x0 + extra, a * .8, g.width), h = clamp(r.height + y - y0 + down, b * .7, b * 8 - 8);
+      const w = clamp(r.width + x - x0 + extra, a * .8, g.width), h = clamp(r.height + y - y0 + down, b * .7, b * HIGH - 8);
       Object.assign(box.style, { top: r.top - down + 'px', width: w + 'px', height: h + 'px' });
-      const want = least(spec.kind, clamp(Math.round((w + 8) / a), 1, Math.min(12, cols)), clamp(Math.round((h + 8) / b), 1, 8));
+      const want = least(spec.kind, clamp(Math.round((w + 8) / a), 1, cols), clamp(Math.round((h + 8) / b), 1, HIGH));
       if (want.w !== Math.min(spec.w, cols) || want.h !== spec.h) slideTo(() => { Object.assign(spec, want); arrange(); });
       return;
     }
