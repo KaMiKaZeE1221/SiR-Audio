@@ -24,7 +24,8 @@ let hello = null, state = null, viewer = false, ws = null;
 let layout = null, page = 0, editing = null, tiles = [];
 /** Advanced mode: the open section, '' for the list of them on a phone. */
 let at = '', wide = false, dual = false;
-/** Basic mode: '' for the mixer, or 'sounds' or 'voices' if this device shows them. */
+/** Basic mode: '' for the first page, 'sounds' or 'voices' if this device shows
+ *  them, or 'p1' and so on for another page of one's own. */
 let tab = '';
 const where = () => simple() ? tab : at;
 /** In the mixer: '' for what you hear, 's:' for the stream. */
@@ -137,6 +138,7 @@ function hear(m) {
       skin();
       header();
       build();
+      if (first) emptyHome();
     } else {
       if (looks !== JSON.stringify(m.looks)) { skin(); }
       if (before !== shape()) { header(); measure(); build(); greet(); }
@@ -146,7 +148,7 @@ function hear(m) {
 }
 
 /** What decides which tiles there are, as long as no own pages were made. */
-const shape = () => state.channels.map(c => c.id + (c.side || '')).join() + state.stream + state.mics.map(m => m.id).join();
+const shape = () => state.order.join() + state.channels.map(c => c.side || '').join() + state.stream;
 
 // ---------------------------------------------------------------- Pairing
 
@@ -353,7 +355,13 @@ function clean(v) {
       accent: colour, size: ['small', 'large'].includes(l.size) ? l.size : 'normal', awake: l.awake !== false,
     },
     // Off until someone wants them: Basic stays basic.
-    basic: { sounds: !!(v.basic && v.basic.sounds === true), voices: !!(v.basic && v.basic.voices === true) },
+    basic: {
+      sounds: !!(v.basic && v.basic.sounds === true), voices: !!(v.basic && v.basic.voices === true), tabs: !!(v.basic && v.basic.tabs === true),
+      // The page of one's own that Basic shows. By name as long as none was changed.
+      page: v.basic && v.basic.page && typeof v.basic.page === 'object' ? { i: whole(v.basic.page.i, 0, MOST.pages - 1, 0), name: text(v.basic.page.name, 24, '') } : null,
+    },
+    // Whether the soundboard and the voice changer show their settings too.
+    more: { sounds: !!(v.more && v.more.sounds === true), voices: !!(v.more && v.more.voices === true) },
     held: v.held === true,
     pages: Array.isArray(v.pages) && v.pages.length ? v.pages.slice(0, MOST.pages).map((p, i) => ({
       name: text(p && p.name, 24, 'Page ' + (i + 1)),
@@ -374,7 +382,7 @@ function clean(v) {
 /** The pages until someone makes their own. They follow the channels. */
 function usual() {
   const t = (kind, more) => ({ kind, w: KINDS[kind].w, h: KINDS[kind].h, ...more });
-  const all = ['master', ...state.channels.map(c => c.id), 'mic', ...state.mics.map(m => m.id)];
+  const all = state.order;
   const pages = [
     { name: 'Mixer', tiles: [...all.map(of => t('strip', { of })), t('mix')] },
     { name: 'Mic', tiles: [t('slider', { of: 'mic' }), t('noise'), t('mute', { of: 'mic', h: 2 }), t('preset', { of: 'mic', h: 2 }),
@@ -386,9 +394,32 @@ function usual() {
 }
 const pages = () => flat() ? [plain()] : (editing || layout).pages || usual();
 
+/** Which of one's own pages Basic shows, or -1 for the standard view. */
+function home() {
+  const p = layout.basic.page;
+  if (!p) return -1;
+  return layout.pages ? p.i < layout.pages.length ? p.i : -1 : usual().findIndex(u => u.name === p.name);
+}
+function setHome(i) {
+  const all = layout.pages || usual();
+  layout.basic = { ...layout.basic, page: all[i] ? { i, name: all[i].name } : null };
+  save();
+}
+/** An empty page would leave nothing to use, so it doesn't count. */
+const custom = () => { if (!simple()) return false; const i = home(); return i >= 0 && (layout.pages || usual())[i].tiles.length > 0; };
+function emptyHome() {
+  if (simple() && home() >= 0 && !custom()) note('Your Basic page is empty, so this is the standard view', 5000);
+}
+/** The tabs in Basic mode: what they are called and what they show. */
+function basicTabs() {
+  const own = custom(), all = own ? layout.pages || usual() : [], first = home();
+  return [['', own ? all[first].name : 'Mixer'], ...own && layout.basic.tabs ? all.map((p, i) => ['p' + i, p.name]).filter((p, i) => i !== first) : [],
+    ...layout.basic.sounds ? [['sounds', 'Sounds']] : [], ...layout.basic.voices ? [['voices', 'Voices']] : []];
+}
+
 /** Basic mode: volumes, mutes, ChatMix and mic, as large as they fit. */
 const simple = () => !editing && !!layout && layout.mode === 'basic';
-const flat = () => simple() || (!editing && at === 'mixer');
+const flat = () => simple() ? !custom() : !editing && at === 'mixer';
 /** Whether the list fits beside the page. True if that has just changed. */
 function look() {
   const now = !simple() && innerWidth >= 700, was = [wide, dual].join();
@@ -400,7 +431,7 @@ function look() {
 /** What the mixer shows. In Basic mode only a few added mics, to stay simple. */
 function strips() {
   const n = state.channels.length + state.mics.length;
-  return ['master', ...state.channels.map(c => c.id), 'mic', ...(simple() && n > 6 ? [] : state.mics.map(m => m.id))];
+  return state.order.filter(id => id[0] !== 'v' || !simple() || n <= 6);
 }
 function plain() {
   const all = strips().map(id => (simple() || !state.stream ? '' : ear) + id);
@@ -409,15 +440,19 @@ function plain() {
   if ([-1, 1].every(s => state.channels.some(c => c.side === s))) tiles.push({ kind: 'mix', w: cols, h: 1 });
   return { name: 'Mixer', tiles };
 }
+/** From the soundboard or the voice changer, the other mode shows the same. */
 function setMode(mode) {
+  const same = [simple() ? tab : above() || at].find(k => k === 'sounds' || k === 'voices') || '';
   layout.mode = mode;
-  at = tab = '';
+  if (mode === 'basic') { at = ''; tab = same; if (same) layout.basic = { ...layout.basic, [same]: true }; }
+  else { tab = ''; at = same; if (same && innerWidth < 700) history.pushState({ inside: true }, ''); }
   page = 0;
   main.scrollTop = 0;
   save();
   skin();
   header();
   build();
+  emptyHome();
 }
 
 function save() {
@@ -768,6 +803,7 @@ function arrange() {
 // Tiles lay themselves out again whenever their size changes, for any reason.
 const sizes = new ResizeObserver(list => { for (const { target } of list) { const t = tiles.find(t => t.box === target); if (t) t.fit(); } });
 
+let shownPage = null;
 function build() {
   if (moving) moving.stop(false);
   if (editing) mark();
@@ -778,7 +814,7 @@ function build() {
   if (/^[cv]\d/.test(at) && !find(at)) at = wide ? 'mixer' : '';
   const inner = /^(sound|voice):(\d+)$/.exec(at);
   if (inner && det.sounds && det.voices && !thing(inner[1], +inner[2])) at = inner[1] + 's';
-  if (tab && !layout.basic[tab]) tab = '';
+  if (tab && !basicTabs().some(t => t[0] === tab)) tab = '';
   endCompare(at.startsWith('voice:') ? +at.slice(6) : 0);
   letGo();
   const listed = !simple() && !editing && wide;
@@ -791,10 +827,12 @@ function build() {
   // The list takes room from the page.
   if (main.clientWidth !== room) measure();
   document.body.classList.toggle('edit', !!editing);
-  if (!editing && (simple() ? tab : at !== 'mixer' && at !== 'tiles')) { tiles = []; return buildPanel(); }
+  if (!editing && (simple() ? tab === 'sounds' || tab === 'voices' : at !== 'mixer' && at !== 'tiles')) { tiles = []; return buildPanel(); }
   waiting = !simple() && at === 'mixer' && !det.app;
   const list = pages();
+  if (custom()) page = tab ? +tab.slice(1) : home();
   page = clamp(page, 0, list.length - 1);
+  shownPage = list[page];
   const grid = el('div.grid'), top = main.scrollTop;
   tiles = list[page].tiles.map(spec => {
     const box = el('div.tile'), t = { spec, box };
@@ -807,7 +845,7 @@ function build() {
         box.replaceChildren();
         made = it ? MAKE[spec.kind](spec, box) : null;
         if (!it) box.append(el('div.gone', {}, k.num ? det.sounds && det.voices ? `This ${k.num} was removed` : '' : spec.of.includes('v') ? 'This mic was removed' : 'This channel was removed'));
-        if (editing) handles(t);
+        if (editing) handles(t); else if (made && flat()) spec.kind === 'mix' ? box.classList.add('stay') : movable(t);
         if (box.isConnected) { if (made && made.fit) made.fit(); gather(); }
       }
       if (!made) return;
@@ -820,6 +858,7 @@ function build() {
   grid.append(...tiles.map(t => t.box));
   main.replaceChildren(grid);
   if (!simple() && !editing && at === 'mixer' && det.app) { const seg = mixerTop(); if (seg) main.prepend(seg); main.append(mixerExtras()); }
+  if (!simple() && !editing && at === 'tiles') main.prepend(homeRow());
   if (!tiles.length) main.append(el('div.empty', {}, editing ? 'Nothing here yet. Press + to add something.' : 'This page is empty.'));
   if (editing) arrange();
   refresh();
@@ -869,9 +908,9 @@ function header() {
   look();
   document.body.classList.toggle('basic', flat());
   bar.hidden = false;
-  const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only volumes, mutes, ChatMix and mic' : 'All settings, and pages of your own' }, label);
-  const shows = simple() ? ['sounds', 'voices'].filter(k => layout.basic[k]) : [];
-  const title = shows.length ? el('div.tabs', { role: 'tablist' }, ['', ...shows].map(k => el('button.tab' + (k === tab ? '.on' : ''), { role: 'tab', 'aria-selected': k === tab, onclick: () => { tab = k; main.scrollTop = 0; header(); measure(); build(); } }, k === 'sounds' ? 'Sounds' : k ? 'Voices' : 'Mixer'))) : el('div.title', {}, 'SiR Audio');
+  const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only what you use every day' : 'All settings, and pages of your own' }, label);
+  const shows = simple() ? basicTabs() : [];
+  const title = shows.length > 1 ? el('div.tabs', { role: 'tablist' }, shows.map(([k, label]) => el('button.tab' + (k === tab ? '.on' : ''), { role: 'tab', 'aria-selected': k === tab, onclick: () => { tab = k; main.scrollTop = 0; header(); measure(); build(); } }, label))) : el('div.title', {}, 'SiR Audio');
   if (simple()) return bar.replaceChildren(...[title, viewer ? el('span.chip', {}, 'View only') : null, other('advanced', 'Advanced')].filter(Boolean));
   const tool = (name, label, go) => el('button.tool', { onclick: go, 'aria-label': label, title: label }, sign(name));
   const back = wide || !at || editing ? null : el('button.tool', { onclick: () => go(above()), 'aria-label': 'Back to all sections', title: 'Back' }, sign('left'));
@@ -881,7 +920,7 @@ function header() {
     el('button.tab' + (i === page ? '.on' : ''), { role: 'tab', 'aria-selected': i === page, onclick: () => {
       if (i === page) return editing ? pageSheet() : main.scrollTo({ top: 0, behavior: 'smooth' });
       page = i; main.scrollTop = 0; header(); build();
-    } }, p.name, editing && i === page ? sign('edit') : null)));
+    }, title: !editing && i === home() ? 'Your Basic view' : null }, p.name, editing && i === page ? sign('edit') : !editing && i === home() ? sign('phone') : null)));
   if (editing) bar.replaceChildren(tabs, undoer(), tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
   else bar.replaceChildren(...[back, tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), other('basic', 'Basic')].filter(Boolean));
   tabs.scrollLeft = left;
@@ -972,7 +1011,8 @@ function deviceLook() {
     el('h3', {}, 'Icons'), chips(like(hello.sets), l.icons, set('icons')),
     el('h3', {}, 'Level bars'), chips(like(hello.bars), l.bars, set('bars')),
     el('h3', {}, 'Size'), chips([['small', 'Small'], ['normal', 'Normal'], ['large', 'Large']], l.size, set('size')),
-    el('h3', {}, 'Also in Basic mode'), basicChoice(),
+    el('h3', {}, 'Basic shows'), homeChoice(),
+    el('h3', {}, 'Also in Basic'), basicChoice(),
     el('h3', {}, 'Keep the screen on'), chips([[true, 'Yes'], [false, 'No']], l.awake, set('awake')),
     el('div.hint', {}, "Not every browser allows this. If the screen still turns off, change it in the device's own settings."),
     el('h3', {}, 'Pages and look'),
@@ -987,7 +1027,8 @@ function deviceLook() {
 }
 
 function exportSheet() {
-  const words = JSON.stringify({ app: 'SiR Audio dashboard', ...layout, pages: pages() });
+  const all = pages(), first = home();
+  const words = JSON.stringify({ app: 'SiR Audio dashboard', ...layout, basic: { ...layout.basic, page: first < 0 ? null : { i: first, name: all[first].name } }, pages: all });
   const area = el('textarea', { readonly: true, 'aria-label': 'Your pages as text' });
   area.value = words;
   sheet('Export', el('div.hint', {}, 'Your pages and look, to use on another device. It holds no codes or passwords.'), area, el('div.actions', {},
@@ -1021,7 +1062,9 @@ function importSheet() {
 // ---------------------------------------------------------------- Editing
 
 const copy = v => JSON.parse(JSON.stringify(v));
-function startEdit() { const p = copy(pages()); editing = { pages: p, past: [], now: JSON.stringify(p) }; header(); build(); }
+/** While editing, the page for Basic carries a mark, so it can move and be removed. */
+const marked = () => { const p = copy(layout.pages || usual()), i = home(); if (i >= 0) p[i].home = true; return p; };
+function startEdit() { const p = marked(); editing = { pages: p, past: [], now: JSON.stringify(p) }; header(); build(); }
 /** Remembers how it was before the last change, if there was one. */
 function mark() {
   const now = JSON.stringify(editing.pages);
@@ -1045,7 +1088,7 @@ function undo() {
 const undoer = () => el('button.tool', { id: 'undo', onclick: undo, disabled: !editing.past.length, 'aria-label': 'Undo', title: 'Undo' }, sign('undo'));
 function cancelEdit() {
   const leave = () => { editing = null; header(); build(); };
-  if (JSON.stringify(editing.pages) === JSON.stringify(layout.pages || usual())) return leave();
+  if (JSON.stringify(editing.pages) === JSON.stringify(marked())) return leave();
   choice('Throw your changes away?', [
     { label: 'Throw them away', glyph: hello.glyphs.remove, go: leave },
     { label: 'Keep editing', glyph: hello.glyphs.edit, go() {} },
@@ -1053,18 +1096,36 @@ function cancelEdit() {
 }
 function finishEdit() {
   // Untouched pages keep following the channels.
-  if (JSON.stringify(editing.pages) !== JSON.stringify(layout.pages || usual())) {
+  if (JSON.stringify(editing.pages) !== JSON.stringify(marked())) {
     if (new Blob([JSON.stringify(editing.pages)]).size > 60000) return note('That is too much for one device');
-    layout.pages = editing.pages;
-    save();
-    note('Saved');
+    const had = home() >= 0, i = editing.pages.findIndex(p => p.home);
+    layout.pages = editing.pages.map(({ name, tiles }) => ({ name, tiles }));
+    setHome(i);
+    note(had && i < 0 ? 'Saved. Basic shows the standard view again' : i >= 0 && !layout.pages[i].tiles.length ? 'Saved. Your Basic page is empty, so Basic shows the standard view' : 'Saved', had && i < 0 ? 5000 : 2600);
   }
   editing = null;
   header();
   build();
 }
 
-const here = () => editing.pages[page];
+const here = () => editing ? editing.pages[page] : shownPage;
+
+/** Above a page of one's own: whether Basic shows it. */
+function homeRow() {
+  const yes = home() === page, empty = !shownPage.tiles.length;
+  const use = i => () => { setHome(i); header(); build(); note(i < 0 ? 'Basic shows the standard view again' : `Basic now shows ${shownPage.name}`); };
+  return el('div.homerow' + (yes ? '.on' : ''), {}, sign('phone'), el('span.grow', {}, yes ? empty ? 'This is your Basic view, but it is empty. Until something is on it, Basic shows the standard view.' : 'This is your Basic view.' : empty ? 'Put something on this page first to use it as your Basic view.' : 'Basic can show this page instead of the standard view.'),
+    yes ? el('button.do', { onclick: use(-1) }, 'Use the standard view') : el('button.do.main', { onclick: use(page), disabled: empty }, 'Use as my Basic view'));
+}
+/** The same choice, for the Appearance section. */
+function homeChoice() {
+  const all = layout.pages || usual(), i = home();
+  const out = [chips([[-1, 'Standard view'], ...all.map((p, n) => [n, p.name])], i, n => { setHome(n); refresh(); })];
+  if (i >= 0 && !all[i].tiles.length) out.push(el('div.hint', {}, 'That page is empty, so Basic shows the standard view for now.'));
+  if (i >= 0 && all.length > 1) out.push(el('h3', {}, 'Tabs for my other pages in Basic'), chips([[true, 'Yes'], [false, 'No']], layout.basic.tabs, v => { layout.basic = { ...layout.basic, tabs: v }; save(); refresh(); }));
+  out.push(el('div.hint', {}, 'The standard view has volumes, mutes, ChatMix and the mic. Make pages of your own under My pages.'));
+  return out;
+}
 
 /** Which targets a kind of tile can have. */
 function targets(kind) {
@@ -1155,23 +1216,32 @@ function handles(t) {
   const start = (e, resize) => { if (e.button || moving) return; e.preventDefault(); lift(t, e, resize); };
   grab.addEventListener('pointerdown', e => start(e, false));
   size.addEventListener('pointerdown', e => start(e, true));
-  over.addEventListener('pointerdown', e => {
-    if (e.button || moving) return;
-    const from = e;
-    let timer = 0;
-    const off = () => { clearTimeout(timer); for (const k of ['pointermove', 'pointerup', 'pointercancel']) removeEventListener(k, watch); };
-    const watch = e => {
-      if (e.pointerId !== from.pointerId) return;
-      const far = Math.hypot(e.clientX - from.clientX, e.clientY - from.clientY);
-      if (e.type !== 'pointermove') off();
-      else if (from.pointerType === 'mouse') { if (far > 5) { off(); lift(t, from, false); moving.move(e); } }
-      else if (far > 9) off();
-    };
-    for (const k of ['pointermove', 'pointerup', 'pointercancel']) addEventListener(k, watch);
-    if (from.pointerType !== 'mouse') timer = setTimeout(() => { off(); if (t.box.isConnected && !moving) lift(t, from, false); }, 280);
-  });
+  over.addEventListener('pointerdown', e => holdToMove(t, e));
   // Once a tile is held, the finger moves it and no longer the page.
   over.addEventListener('touchmove', e => { if (moving) e.preventDefault(); }, { passive: false });
+}
+/** In the mixer a strip is moved by its picture, name or number. */
+function movable(t) {
+  const inside = t.box.firstChild, on = e => e.target.closest('.badge, .name, .num');
+  inside.classList.add('movable');
+  inside.querySelector('.badge').title = inside.querySelector('.name').title = viewer ? '' : 'Hold and drag to move';
+  inside.addEventListener('pointerdown', e => { if (!viewer && on(e)) holdToMove(t, e); });
+  inside.addEventListener('touchmove', e => { if (moving) e.preventDefault(); }, { passive: false });
+  inside.addEventListener('contextmenu', e => { if (on(e)) e.preventDefault(); });
+}
+function holdToMove(t, from) {
+  if (from.button || moving) return;
+  let timer = 0;
+  const off = () => { clearTimeout(timer); for (const k of ['pointermove', 'pointerup', 'pointercancel']) removeEventListener(k, watch); };
+  const watch = e => {
+    if (e.pointerId !== from.pointerId) return;
+    const far = Math.hypot(e.clientX - from.clientX, e.clientY - from.clientY);
+    if (e.type !== 'pointermove') off();
+    else if (from.pointerType === 'mouse') { if (far > 5) { off(); lift(t, from, false); moving.move(e); } }
+    else if (far > 9) off();
+  };
+  for (const k of ['pointermove', 'pointerup', 'pointercancel']) addEventListener(k, watch);
+  if (from.pointerType !== 'mouse') timer = setTimeout(() => { off(); if (t.box.isConnected && !moving) lift(t, from, false); }, 280);
 }
 
 let moving = null, dropped = 0;
@@ -1204,9 +1274,11 @@ function lift(t, e, resize) {
   const top0 = main.scrollTop;
   let x = x0, y = y0, extra = 0, frame = 0, tab = null, now = null;
   // The other tiles don't depend on where this one is, so this is done once.
-  const others = list.filter(s => s !== spec), spots = pack(others, spec).spots;
+  const others = list.filter(s => s !== spec), mixer = !editing;
+  // In the mixer, ChatMix stays below the strips.
+  const spots = pack(others, spec).spots.filter(p => !mixer || p.i < others.length || others.every(s => s.kind !== 'mix'));
   const same = (a, b) => a && b && a.x === b.x && a.y === b.y;
-  const tabs = [...bar.querySelectorAll('.tab')];
+  const tabs = mixer ? [] : [...bar.querySelectorAll('.tab')];
   const full = i => editing.pages[i].tiles.length >= MOST.tiles;
 
   const m = moving = { t, spot, move, stop };
@@ -1264,8 +1336,8 @@ function lift(t, e, resize) {
   /** Near an edge the page, or the row of pages, scrolls along: faster further out. */
   function scroll() {
     frame = requestAnimationFrame(scroll);
-    const e = main.getBoundingClientRect(), was = main.scrollTop, left = tabs[0].parentNode;
-    if (y < e.top - 4) { const t = left.getBoundingClientRect(); if (!resize) left.scrollLeft += x > t.right - 36 ? 6 : x < t.left + 36 ? -6 : 0; return; }
+    const e = main.getBoundingClientRect(), was = main.scrollTop, left = tabs.length && tabs[0].parentNode;
+    if (y < e.top - 4 && left) { const t = left.getBoundingClientRect(); if (!resize) left.scrollLeft += x > t.right - 36 ? 6 : x < t.left + 36 ? -6 : 0; return; }
     const up = e.top + 48 - y, down = y - (e.bottom - 56);
     if (up > 0 && y < y0 + 4 || down > 0 && y > y0 - 4) main.scrollTop += up > 0 ? -Math.min(14, 1 + up / 4) : Math.min(14, 1 + down / 4);
     // A tile at the right edge has no room to be pulled wider, so it goes on growing.
@@ -1298,7 +1370,8 @@ function lift(t, e, resize) {
     }
     if (box.slide) box.slide.cancel();
     glide(box, was.left - box.getBoundingClientRect().left, was.top - box.getBoundingClientRect().top);
-    mark();
+    if (editing) return mark();
+    if (keep) reorder(before.list, list);
   }
   const on = e => { if (e.pointerId === id) e.type === 'pointermove' ? move(e) : stop(e.type === 'pointerup'); };
   const lost = () => stop(false);
@@ -1307,6 +1380,20 @@ function lift(t, e, resize) {
   frame = requestAnimationFrame(scroll);
   follow();
   return m;
+}
+
+/** Tells the PC where a strip went. Some mics may not be shown here, so its place
+ *  is found by the strip after it. */
+function reorder(was, now) {
+  const ids = l => l.filter(s => s.of).map(s => s.of.replace('s:', '')), a = ids(was), b = ids(now);
+  if (a.join() === b.join()) return;
+  const id = b.find(id => { const rest = l => l.filter(x => x !== id).join(); return rest(a) === rest(b); });
+  const next = b[b.indexOf(id) + 1], rest = state.order.filter(x => x !== id);
+  const to = next ? rest.indexOf(next) : rest.indexOf(b[b.indexOf(id) - 1]) + 1;
+  rest.splice(to, 0, id);
+  // Shown at once. If the PC sees it differently, its news puts that right.
+  state.order = rest;
+  send({ t: 'move', id, to });
 }
 
 function drag(handle, { start, move, end }) {

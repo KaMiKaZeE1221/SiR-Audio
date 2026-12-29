@@ -16,7 +16,7 @@ const MOST: usize = 256 * 1024 * 1024;
 const AHEAD: usize = 64 * 1024 * 1024;
 /// Longer ones are read when they are first played.
 const AHEAD_MS: u32 = 30_000;
-const ENDINGS: [&str; 8] = ["mp3", "ogg", "oga", "opus", "wav", "wave", "flac", "mpga"];
+const ENDINGS: [&str; 12] = ["mp3", "m4a", "m4r", "mp4", "aac", "ogg", "oga", "opus", "wav", "wave", "flac", "mpga"];
 
 /// What came of bringing files in.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,10 +88,13 @@ impl Store {
     }
 
     /// Deletes our copies of sounds that were removed before the last exit.
-    pub fn clean_up(&self, b: &mut Soundboard) {
+    /// Those in `keep` have to wait.
+    pub fn clean_up(&self, b: &mut Soundboard, keep: &[String]) {
         let Some(folder) = &self.folder else { return };
         for f in std::mem::take(&mut b.gone) {
-            if plain(&f) && b.sounds().all(|s| s.file != f) {
+            if keep.contains(&f) {
+                b.gone.push(f);
+            } else if plain(&f) && b.sounds().all(|s| s.file != f) {
                 let _ = std::fs::remove_file(folder.join(f));
             }
         }
@@ -142,6 +145,20 @@ impl Store {
         let stem = if stem.trim().is_empty() { "sound" } else { stem.trim() };
         // Windows has devices called "con" and "nul".
         (1..).map(|n| folder.join(format!("{stem}-{n}.{ending}"))).find(|p| !p.exists()).unwrap_or_default()
+    }
+
+    /// A free name for a file that was called `name` somewhere else.
+    pub(crate) fn free_for(&self, folder: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
+        let p = Path::new(name);
+        let ending = p.extension().map(|e| e.to_string_lossy().to_lowercase()).filter(|e| ENDINGS.contains(&e.as_str())).unwrap_or("sound".into());
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        // Ours end in a number already.
+        let base = stem.rsplit_once('-').filter(|(a, n)| !a.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(stem.as_str(), |s| s.0);
+        let first = self.free(folder, base, &ending);
+        if !taken.contains(&first) {
+            return first;
+        }
+        (1..).map(|n| self.free(folder, &format!("{base}-{n}"), &ending)).find(|p| !taken.contains(p)).unwrap_or_default()
     }
 
     /// Copies one file into our folder and looks at the copy.

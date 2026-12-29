@@ -8,7 +8,9 @@ const isMic = id => id === 'mic' || id[0] === 'v';
 const isAdded = id => /^v\d+$/.test(id);
 const isSound = id => id === 'mic' || /^[cv]\d+$/.test(id);
 /** Those a channel or an added mic can be moved among. */
-const bases = id => (id && isAdded(id) ? state.mics : state.channels).map(c => c.id);
+const bases = () => state.channels.map(c => c.id);
+/** Two buttons that move a strip in the mixer. */
+const movers = id => { const shift = d => () => send({ t: 'move', id, to: clamp(state.order.indexOf(id) + d, 0, state.order.length - 1) }); return [button('left', 'Move left', shift(-1)), button('right', 'Move right', shift(1))]; };
 const everyone = () => [...bases(), ...state.mics.map(m => m.id)];
 /** An added mic is made from other things than a microphone. */
 const voiceCards = id => id === 'mic' ? hello.voice : hello.voice.filter(c => c.id !== 'input' && c.id !== 'send');
@@ -734,7 +736,7 @@ function wideEqualizer(id, kind) {
 function face(of) {
   const own = of === 'mic' || of === 'master';
   return [marks(() => find(of), v => send({ t: 'color', id: of, v }), v => send({ t: 'icon', id: of, v })),
-    own ? el('div.actions', {}, button('undo', 'Use the usual ones again', () => { send({ t: 'icon', id: of, v: null }); send({ t: 'color', id: of, v: null }); })) : null];
+    own ? el('div.actions', {}, movers(of), button('undo', 'Use the usual ones again', () => { send({ t: 'icon', id: of, v: null }); send({ t: 'color', id: of, v: null }); })) : null];
 }
 function marks(now, setColor, setIcon) {
   const colours = el('div.chips.colours'), glyphs = el('div.icons');
@@ -751,20 +753,20 @@ function marks(now, setColor, setIcon) {
 function identity(id) {
   const name = el('input', { type: 'text', maxlength: 32, 'aria-label': 'Name', enterkeyhint: 'done', onchange: () => { const v = name.value.trim(); if (v && can()) send({ t: 'name', id, v }); else name.value = find(id).name; }, onkeydown: e => { if (e.key === 'Enter') name.blur(); } });
   on(() => { if (document.activeElement !== name) name.value = find(id).name; name.readOnly = viewer; });
-  const place = () => bases(id).indexOf(id), shift = d => () => send({ t: 'move', id, to: clamp(place() + d, 0, bases(id).length - 1) });
   return box({ card: 'face', glyph: 'edit', title: 'Name, icon and colour' }, name, face(id), el('div.actions', {},
-    button('left', 'Move left', shift(-1)), button('right', 'Move right', shift(1)),
+    movers(id),
     button('copy', 'Duplicate', () => { newcomers = new Set(everyone()); send({ t: 'copy', id }); }),
     button('remove', 'Remove', () => ask(`Remove ${find(id).name}?`, isAdded(id) ? 'Its settings are gone for good, and Windows loses that microphone. Apps that use it need another one.' : 'Its settings are gone for good. Its apps go to the channel for new apps.', 'Remove it', () => { go(wide ? 'mixer' : ''); send({ t: 'remove', id }); }), '.bad')));
 }
 
-const CARD_TEXT = { on: n => `In Windows as ${n}`, off: n => `${n} is in Windows while the mixer is on.`, coming: n => `Adding ${n} to Windows…`, failed: n => `Windows didn't take ${n}. The mixer works without it.` };
+const CARD_TEXT = { on: n => `In Windows as ${n}`, off: n => `${n} is in Windows while the mixer is on.`, coming: n => `Adding ${n} to Windows…`, failed: n => `Windows didn't take ${n}. The mixer works without it.`,
+  lost: n => `${n} is gone from Windows. Bringing it back…`, turnedoff: n => `${n} is turned off in the sound settings of Windows on the PC.` };
 function cardLine(id) {
   const c = det.app.cards[id];
   if (!det.app.cards_on) return ['info', 'Sound devices are turned off on the PC.'];
   if (!det.app.driver) return ['info', 'The sound device driver isn’t installed on the PC.'];
-  if (!c) return ['info', 'Turned off on the PC.'];
-  return [c[1] === 'on' ? 'check' : c[1] === 'failed' ? 'warn' : 'info', CARD_TEXT[c[1]](c[0])];
+  if (!c) return ['warn', id === 'mic' ? 'SiR Mic is turned off, so apps can’t choose it. Turn it on in the app on the PC, on the Mic page.' : 'Turned off on the PC.'];
+  return [c[1] === 'on' ? 'check' : ['failed', 'lost', 'turnedoff'].includes(c[1]) ? 'warn' : 'info', CARD_TEXT[c[1]](c[0])];
 }
 const statusLine = key => watch(el('div.status'), key, () => { const [g, t] = key(); return [icon(hello.glyphs[g]), el('span', {}, t)]; });
 
@@ -970,7 +972,7 @@ function mixerTop() {
 function lookPage() {
   const mine = el('div.inside');
   // Only for this phone or tablet, so not part of the table.
-  watch(mine, () => layout.look, () => deviceLook());
+  watch(mine, () => [layout.look, layout.basic, (layout.pages || usual()).map(p => [p.name, p.tiles.length])], () => deviceLook());
   const accent = watch(el('div'), () => [det.app.accent, det.app.theme, det.app.style], () => {
     const theme = hello.themes.find(t => t.id === det.app.theme), own = theme.styles[det.app.style].accent;
     return [el('h3', { 'data-card': 'accent' }, 'Accent colour'), chips([[null, "The theme's own", own], ...hello.colors.map(c => [c, 'Colour ' + c.join(' '), rgb(c)])], det.app.accent, act(v => send({ t: 'accent', v })), true)];

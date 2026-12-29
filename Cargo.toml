@@ -1,6 +1,6 @@
 [package]
 name = "sir-audio"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2021"
 description = "Audio mixer for Windows: a channel for each kind of sound, with a native Rust window"
 license = "GPL-3.0-only"
@@ -59,7 +59,7 @@ tray-icon = { version = "0.29", default-features = false }
 # The macro for answering Windows' calls needs it by name.
 windows-core = "0.101"
 windows = { version = "0.101", features = [
-  "Win32_Foundation", "Win32_System_IO", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com",
+  "Win32_Foundation", "Win32_System_IO", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_Media_Audio_Endpoints", "Win32_System_Com",
   "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Registry",
   "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging", "Win32_Security", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_Shell_Common", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Security_Cryptography", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Storage_FileSystem",
   "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WindowsFirewall", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_System_Ole",

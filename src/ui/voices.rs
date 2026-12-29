@@ -166,7 +166,6 @@ impl App {
     pub(super) fn voice_menu(&mut self, ui: &mut Ui, c: &mut Config, id: ChannelId) {
         menu_fit(ui, 200.0, []);
         let n = c.params.voices.len();
-        let Some(at) = c.params.voices.iter().position(|v| v.id == id) else { return };
         if menu_row(ui, icons::EDIT, "Name, icon and colour", false).clicked() {
             self.page = Page::Channel(id);
             self.naming = true;
@@ -176,16 +175,7 @@ impl App {
                 c.params.duplicate_voice(id);
             }
         });
-        ui.add_enabled_ui(at > 0, |ui| {
-            if menu_row(ui, icons::LEFT, "Move left", false).clicked() {
-                c.params.move_voice(id, at - 1);
-            }
-        });
-        ui.add_enabled_ui(at + 1 < n, |ui| {
-            if menu_row(ui, icons::RIGHT, "Move right", false).clicked() {
-                c.params.move_voice(id, at + 1);
-            }
-        });
+        mixer::move_rows(ui, c, Target::Voice(id));
         if menu_row(ui, icons::REMOVE, "Remove", false).clicked() {
             self.remove_voice(ui, c, id);
         }

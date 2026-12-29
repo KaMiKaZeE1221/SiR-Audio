@@ -384,17 +384,13 @@ pub fn fader(ui: &mut Ui, rect: Rect, id: Id, f: &mut Fader, meter: Meter, color
     r.widget_info(|| WidgetInfo::slider(true, level, name));
     let p = ui.painter();
 
-    let mut last = f32::NEG_INFINITY;
-    for db in [0.0, -6.0, -12.0, -20.0, -30.0, -45.0f32] {
-        let at = y(height_of(db));
-        if at - last < 12.0 {
-            continue;
-        }
-        last = at;
+    let steps = if bottom - top < 80.0 { 2 } else if bottom - top < 420.0 { 5 } else { 10 };
+    for i in 0..=steps {
+        let level = i as f32 / steps as f32;
+        let at = y(level);
         p.hline(Rangef::new(mid - 17.0 * big, mid - 9.0 * big), at, Stroke::new(1.0, pal().edge));
         if scale {
-            let label = if db == 0.0 { "0".into() } else { format!("{:.0}", -db) };
-            p.text(pos2(mid - 17.0 * big - 5.0, at), Align2::RIGHT_CENTER, label, plain(11.0), pal().faint);
+            p.text(pos2(mid - 17.0 * big - 5.0, at), Align2::RIGHT_CENTER, percent(level), plain(11.0), pal().faint);
         }
     }
     let lit = if f.mute { pal().faint } else { color };
@@ -415,8 +411,7 @@ pub fn fader(ui: &mut Ui, rect: Rect, id: Id, f: &mut Fader, meter: Meter, color
     if r.has_focus() {
         p.rect_stroke(cap.expand(2.0), rd(7.0), Stroke::new(1.5, pal().accent), StrokeKind::Outside);
     }
-    let db = if f.level < 0.02 { "silent".into() } else { format!("{:.1} dB", 40.0 * f.level.log10() + 0.0) };
-    r.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text(format!("{db}. Drag or scroll; double-click for 100%."))
+    r.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text(format!("{}. Drag or scroll; double-click for 100%.", percent(f.level)))
 }
 
 // ---- settings ----

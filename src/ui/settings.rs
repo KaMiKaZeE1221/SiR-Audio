@@ -93,7 +93,13 @@ impl App {
         card(ui, |ui| {
             let shade = if c.cards.on { pal().accent } else { pal().dim };
             heading(ui, icons::CARD, "SiR Audio's own sound devices", "One for every channel, in Windows while the mixer is on. Apps play straight into them, and your treated mic is one too.", shade, |ui| {
-                switch(ui, &mut c.cards.on, pal().accent, "SiR Audio's own sound devices");
+                let mut on = c.cards.on;
+                switch(ui, &mut on, pal().accent, "SiR Audio's own sound devices");
+                if on {
+                    c.cards.on = true;
+                } else if c.cards.on {
+                    self.turning_off = Some(None);
+                }
             });
             if !c.cards.on {
                 return;
@@ -158,7 +164,7 @@ impl App {
                         });
                     });
                     if on != card_wanted(c, key) {
-                        c.want_card(key, on);
+                        self.switch_card(c, key, on);
                     }
                 });
             }
@@ -469,6 +475,7 @@ impl App {
                 }
             }),
         ]);
+        self.moving_card(ui);
         self.updates(ui, c);
         card(ui, |ui| {
             heading(ui, icons::LOG, "Log", "Notes for finding out what went wrong. They stay on this PC, never contain sound or what you type, and old ones are deleted.", pal().accent, |_| {});

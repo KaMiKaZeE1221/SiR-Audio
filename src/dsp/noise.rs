@@ -38,7 +38,12 @@ struct Strong {
 impl Strong {
     /// Takes about half a second.
     fn new() -> Option<Self> {
-        let made = DfTract::new(DfParams::default(), &RuntimeParams::default_with_ch(1));
+        // By itself it leaves parts of the network out while it is very sure of
+        // a voice or of noise. Those parts remember what came before, and what
+        // they missed made holes in the voice for a while: up to half of it
+        // dropped out when somebody typed. So nothing is ever left out.
+        let whole = RuntimeParams::default_with_ch(1).with_thresholds(-100.0, 100.0, 100.0);
+        let made = DfTract::new(DfParams::default(), &whole);
         let model = made.map_err(|e| note!("The strong noise cancellation couldn't start: {e}")).ok()?;
         (model.hop_size == FRAME).then(|| Self { model, input: Array2::zeros((1, FRAME)), output: Array2::zeros((1, FRAME)) })
     }
@@ -60,17 +65,122 @@ impl Strong {
     }
 }
 
+/// A loud key press makes the networks turn a voice down together with it, for
+/// a few hundredths of a second: words get holes. This one knows how loud the
+/// voice was right before, and fills a hole up to that from the original. What
+/// is left of the key press is then never louder than the voice that covers it.
+/// Where nobody spoke there is nothing to fill, so the key press stays away.
+struct Bridge {
+    fwd: Arc<dyn RealToComplex<f32>>,
+    inv: Arc<dyn ComplexToReal<f32>>,
+    window: Vec<f32>,
+    /// Original and cleaned, the last `BRIDGE` samples of each.
+    from: [Vec<f32>; 2],
+    spec: [Vec<Complex32>; 2],
+    overlap: Vec<f32>,
+    edges: Vec<usize>,
+    /// How loud the voice was lately, in each band.
+    voice: Vec<f32>,
+    high: f32,
+    left: u32,
+}
+
+const BRIDGE: usize = 480;
+const HALF: usize = BRIDGE / 2;
+
+impl Bridge {
+    fn new() -> Self {
+        let mut pl = RealFftPlanner::new();
+        let bins = HALF + 1;
+        // 100 Hz each; wider further up, as we hear.
+        let mut edges = vec![1];
+        while *edges.last().unwrap() < bins {
+            let e = *edges.last().unwrap();
+            edges.push((e + 1).max((e as f32 * 1.25) as usize).min(bins));
+        }
+        let n = edges.len() - 1;
+        Self {
+            fwd: pl.plan_fft_forward(BRIDGE),
+            inv: pl.plan_fft_inverse(BRIDGE),
+            window: (0..BRIDGE).map(|i| (std::f32::consts::PI * i as f32 / BRIDGE as f32).sin()).collect(),
+            from: [vec![0.0; BRIDGE], vec![0.0; BRIDGE]],
+            spec: [vec![Complex32::default(); bins], vec![Complex32::default(); bins]],
+            overlap: vec![0.0; BRIDGE],
+            edges,
+            voice: vec![0.0; n],
+            high: 0.0,
+            left: 0,
+        }
+    }
+
+    /// `dry` and `x` belong to the same moment. What comes back is `HALF` later.
+    fn run(&mut self, dry: &[f32; FRAME], x: &mut [f32; FRAME]) {
+        for h in 0..FRAME / HALF {
+            let part = h * HALF..(h + 1) * HALF;
+            for (from, new) in self.from.iter_mut().zip([&dry[part.clone()], &x[part.clone()]]) {
+                from.copy_within(HALF.., 0);
+                from[HALF..].copy_from_slice(new);
+            }
+            for (from, spec) in self.from.iter().zip(&mut self.spec) {
+                let mut t: [f32; BRIDGE] = std::array::from_fn(|i| from[i] * self.window[i]);
+                let _ = self.fwd.process(&mut t, spec);
+            }
+            self.fill();
+            let mut t = [0.0f32; BRIDGE];
+            self.spec[1][0].im = 0.0;
+            self.spec[1][HALF].im = 0.0;
+            let _ = self.inv.process(&mut self.spec[1], &mut t);
+            for ((o, t), w) in self.overlap.iter_mut().zip(&t).zip(&self.window) {
+                *o += t * w / BRIDGE as f32;
+            }
+            x[part].copy_from_slice(&self.overlap[..HALF]);
+            self.overlap.copy_within(HALF.., 0);
+            self.overlap[HALF..].fill(0.0);
+        }
+    }
+
+    fn fill(&mut self) {
+        let [dry, clean] = &mut self.spec;
+        let sum = |s: &[Complex32]| s.iter().map(|c| c.norm_sqr()).sum::<f32>();
+        // A key press is a jump in the highs, above 2 kHz.
+        let high = sum(&dry[20..]);
+        if high > self.high * 4.0 + 1e-4 {
+            self.left = 8;
+        }
+        self.high += (high.min(self.high * 4.0 + 1e-3) - self.high) * 0.2;
+        let click = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        for (b, e) in self.edges.windows(2).enumerate() {
+            let (d, c) = (sum(&dry[e[0]..e[1]]), sum(&clean[e[0]..e[1]]));
+            let v = &mut self.voice[b];
+            if !click {
+                *v += (c - *v) * 0.35;
+                continue;
+            }
+            // It may be the end of the word.
+            *v = c.min(*v * 2.0).max(*v * 0.88);
+            let want = v.min(d);
+            if want > c {
+                let more = (want / d).sqrt() - (c / d).sqrt();
+                clean[e[0]..e[1]].iter_mut().zip(&dry[e[0]..e[1]]).for_each(|(c, d)| *c += d * more);
+            }
+        }
+    }
+}
+
 /// AI noise cancellation for your own voice, mono.
 #[derive(Default)]
 pub struct MicCleaner {
     /// What the rest was made for.
-    made: Option<(Engine, bool)>,
+    made: Option<(Engine, bool, bool)>,
     strong: Option<Strong>,
     light: Option<Rnn>,
     second: Option<Rnn>,
+    bridge: Option<Bridge>,
     input: Vec<f32>,
     /// The original, waiting for the networks to catch up.
     dry: VecDeque<f32>,
+    late: VecDeque<f32>,
     output: VecDeque<f32>,
     /// Time since the last word, and how open the mic is.
     quiet_ms: f32,
@@ -79,9 +189,9 @@ pub struct MicCleaner {
 
 impl MicCleaner {
     fn make(&mut self, p: Denoise) {
-        // The big one is kept when only the second pass changes.
+        // The big one is kept when only something after it changes.
         let strong = self.strong.take();
-        *self = Self { made: Some((p.engine, p.cleanup)), open: 1.0, ..Default::default() };
+        *self = Self { made: Some((p.engine, p.cleanup, p.smooth)), open: 1.0, ..Default::default() };
         if p.engine == Engine::Strong {
             self.strong = strong.or_else(Strong::new);
         }
@@ -89,6 +199,8 @@ impl MicCleaner {
             self.light = Some(Rnn::new());
         }
         self.second = p.cleanup.then(Rnn::new);
+        self.bridge = p.smooth.then(Bridge::new);
+        self.late.extend(std::iter::repeat_n(0.0, if self.bridge.is_some() { HALF } else { 0 }));
         let delay = if self.strong.is_some() { 3 } else { 1 } + p.cleanup as usize;
         self.dry.extend(std::iter::repeat_n(0.0, delay * FRAME));
         self.output.extend(std::iter::repeat_n(0.0, FRAME));
@@ -102,7 +214,7 @@ impl MicCleaner {
             }
             return;
         }
-        if self.made != Some((p.engine, p.cleanup)) {
+        if self.made != Some((p.engine, p.cleanup, p.smooth)) {
             self.make(p);
         }
         for f in buf.chunks_exact_mut(2) {
@@ -125,13 +237,18 @@ impl MicCleaner {
         if let Some(s) = &mut self.second {
             s.run(&mut x);
         }
+        let dry: [f32; FRAME] = std::array::from_fn(|_| self.dry.pop_front().unwrap_or(0.0));
+        if let Some(b) = &mut self.bridge {
+            b.run(&dry, &mut x);
+        }
+        self.late.extend(dry);
         self.quiet_ms = if speaks || p.voice <= 0.0 { 0.0 } else { self.quiet_ms + 10.0 };
         // Opens in 5 ms, closes in 30.
         let step = if self.quiet_ms <= p.hold_ms { 1.0 / 240.0 } else { -1.0 / 1440.0 };
         let wet = p.amount.clamp(0.0, 1.0);
         for clean in x {
             self.open = (self.open + step).clamp(0.0, 1.0);
-            let dry = self.dry.pop_front().unwrap_or(0.0);
+            let dry = self.late.pop_front().unwrap_or(0.0);
             self.output.push_back(dry * (1.0 - wet) + clean * self.open * wet);
         }
     }
@@ -358,6 +475,45 @@ mod tests {
             .collect()
     }
 
+    /// Something like a voice with key presses in it: what is heard of the voice
+    /// may not change from one moment to the next.
+    #[test]
+    fn key_presses_make_no_holes_in_a_voice() {
+        let n = 48_000 * 6;
+        // A buzz with the resonances of vowels that change, in syllables.
+        let (mut phase, mut ring) = (0.0f32, [[0.0f32; 2]; 3]);
+        let voice: Vec<f32> = (0..n).map(|i| {
+            let t = i as f32 / 48_000.0;
+            phase += (120.0 + 25.0 * (t * 2.3).sin()) / 48_000.0;
+            let push = if phase >= 1.0 { phase -= 1.0; 1.0 } else { 0.0 };
+            let hz = [500.0 + 220.0 * (t * 7.0).sin(), 1500.0 + 500.0 * (t * 5.0).cos(), 2600.0];
+            let y: f32 = ring.iter_mut().zip(hz).map(|(r, f)| {
+                let y = push + 1.985 * (std::f32::consts::TAU * f / 48_000.0).cos() * r[0] - 0.985 * r[1];
+                *r = [y, r[0]];
+                y
+            }).sum();
+            y * 0.03 * (0.6 + 0.4 * (t * 25.0).sin())
+        }).collect();
+        let typed = keys(6);
+        let run = |p: Denoise, with: f32| {
+            let mut b: Vec<f32> = voice.iter().zip(typed.chunks(2)).flat_map(|(v, k)| [v + k[0] * with; 2]).collect();
+            let mut c = MicCleaner::default();
+            b.chunks_mut(960).for_each(|b| c.process(p, b));
+            // The part below 1 kHz, where the voice is and the keys hardly are.
+            let mut low = 0.0;
+            b.iter().step_by(2).map(|v| { low += (v - low) * 0.12; low }).collect::<Vec<f32>>()
+        };
+        for (name, p) in Denoise::PRESETS {
+            let (plain, typed) = (run(p, 0.0), run(p, 0.5));
+            let loud: Vec<(f32, f32)> = plain.chunks(480).zip(typed.chunks(480)).skip(150).map(|(a, b)| (rms(a), rms(b))).collect();
+            let top = loud.iter().fold(0.0f32, |m, v| m.max(v.0));
+            let spoken: Vec<_> = loud.iter().filter(|v| v.0 > top * 0.1).collect();
+            let holes = spoken.iter().filter(|v| v.1 < v.0 * 0.5).count() as f32 / spoken.len() as f32;
+            println!("{name}: {:.1}% of {} moments lose half", holes * 100.0, spoken.len());
+            assert!(spoken.len() > 200 && holes < 0.03, "{name}: {holes}");
+        }
+    }
+
     /// What the owner heard: at 100% the light one lets key presses through.
     #[test]
     fn the_strong_engine_removes_key_presses() {
@@ -387,11 +543,11 @@ mod tests {
 
     #[test]
     fn strength_mixes_in_the_original_at_the_right_moment() {
-        for (engine, cleanup, frames) in [(Engine::Strong, true, 5), (Engine::Strong, false, 4), (Engine::Light, true, 3), (Engine::Light, false, 2)] {
+        for (smooth, (engine, cleanup, frames)) in [false, true].into_iter().flat_map(|s| [s; 4]).zip([0, 1].iter().flat_map(|_| [(Engine::Strong, true, 5), (Engine::Strong, false, 4), (Engine::Light, true, 3), (Engine::Light, false, 2)])) {
             let x = noise(1, 0.1);
             let mut b = x.clone();
-            MicCleaner::default().process(Denoise { amount: 0.0, engine, cleanup, ..Default::default() }, &mut b);
-            let shift = FRAME * 2 * frames;
+            MicCleaner::default().process(Denoise { amount: 0.0, engine, cleanup, smooth, ..Default::default() }, &mut b);
+            let shift = FRAME * 2 * frames + if smooth { HALF * 2 } else { 0 };
             assert!((5000..20_000).all(|i| (b[i + shift] - x[i]).abs() < 1e-6), "{engine:?} {cleanup}");
         }
     }

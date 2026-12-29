@@ -1,6 +1,6 @@
 //! Every setting the user can change. This is what gets saved to disk and what
 //! the audio engine reads.
-use crate::config::DeviceRef;
+use crate::config::{DeviceRef, Target};
 use crate::disguises::{self, Disguise, DisguiseId, Worn};
 use crate::kept::Kept;
 use serde::{Deserialize, Serialize};
@@ -288,18 +288,20 @@ pub struct Denoise {
     pub voice: f32,
     /// How long the mic stays open after the last word.
     pub hold_ms: f32,
+    /// Fills the holes that loud key presses tear into a voice.
+    pub smooth: bool,
 }
 
 impl Default for Denoise {
     fn default() -> Self {
-        Self { on: true, amount: 1.0, engine: Engine::Strong, cleanup: true, voice: 0.25, hold_ms: 400.0 }
+        Self { on: true, amount: 1.0, engine: Engine::Strong, cleanup: true, voice: 0.25, hold_ms: 400.0, smooth: true }
     }
 }
 
 impl Denoise {
     pub const PRESETS: [(&'static str, Self); 4] = {
         const fn p(engine: Engine, cleanup: bool, voice: f32, hold_ms: f32) -> Denoise {
-            Denoise { on: true, amount: 1.0, engine, cleanup, voice, hold_ms }
+            Denoise { on: true, amount: 1.0, engine, cleanup, voice, hold_ms, smooth: true }
         }
         [
             ("Light", p(Engine::Light, false, 0.0, 400.0)),
@@ -552,6 +554,16 @@ pub struct Params {
     pub master_mark: Mark,
     /// Voices that people made themselves.
     pub disguises: Kept<Vec<Disguise>>,
+    /// Where the strips are in the mixer, from left to right, once one was
+    /// moved. See `strips`.
+    #[serde(deserialize_with = "whatever_fits")]
+    pub order: Kept<Vec<Target>>,
+}
+
+/// Leaves out what this version doesn't know.
+fn whatever_fits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Kept<Vec<Target>>, D::Error> {
+    let all = Vec::<serde_json::Value>::deserialize(d).unwrap_or_default();
+    Ok(all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect::<Vec<_>>().into())
 }
 
 impl Default for Params {
@@ -573,6 +585,7 @@ impl Default for Params {
             mic_mark: Mark::default(),
             master_mark: Mark::default(),
             disguises: Kept::default(),
+            order: Kept::default(),
         }
     }
 }
@@ -637,6 +650,59 @@ impl Params {
         let new = copy.id;
         self.voices.insert(at + 1, copy);
         Some(new)
+    }
+
+    /// Everything in the mixer, from left to right: channels, added mics, the mic
+    /// and Master, unless they were moved. Channels stay in the order of
+    /// `channels` among themselves, and added mics in that of `voices`.
+    pub fn strips(&self) -> Vec<Target> {
+        let mut all: Vec<Target> = Vec::new();
+        for t in self.order.iter().copied().chain([Target::Mic, Target::Master]) {
+            let there = match t {
+                Target::Channel(id) => self.channel(id).is_some(),
+                Target::Voice(id) => self.voice(id).is_some(),
+                Target::Mic | Target::Master => true,
+            };
+            if there && !all.contains(&t) {
+                all.push(t);
+            }
+        }
+        // New ones go after the last of their kind.
+        let last = |all: &[Target], kind: fn(&Target) -> bool| all.iter().rposition(kind).map(|i| i + 1);
+        let channel: fn(&Target) -> bool = |t| matches!(t, Target::Channel(_));
+        let voice: fn(&Target) -> bool = |t| matches!(t, Target::Voice(_));
+        for t in self.channels.iter().map(|c| Target::Channel(c.id)) {
+            if !all.contains(&t) {
+                all.insert(last(&all, channel).unwrap_or(0), t);
+            }
+        }
+        for t in self.voices.iter().map(|v| Target::Voice(v.id)) {
+            if !all.contains(&t) {
+                let mic = all.iter().position(|t| *t == Target::Mic).unwrap_or(0);
+                all.insert(last(&all, voice).unwrap_or(mic), t);
+            }
+        }
+        let (mut channels, mut voices) = (self.channels.iter(), self.voices.iter());
+        for t in &mut all {
+            match t {
+                Target::Channel(id) => *id = channels.next().map_or(*id, |c| c.id),
+                Target::Voice(id) => *id = voices.next().map_or(*id, |v| v.id),
+                Target::Mic | Target::Master => {}
+            }
+        }
+        all
+    }
+
+    /// Moves a strip so that it ends up at position `to` among all of them.
+    pub fn move_strip(&mut self, what: Target, to: usize) {
+        let mut all = self.strips();
+        let Some(from) = all.iter().position(|t| *t == what) else { return };
+        all.remove(from);
+        all.insert(to.min(all.len()), what);
+        let place = |t: Target| all.iter().position(|a| *a == t);
+        self.channels.sort_by_key(|c| place(Target::Channel(c.id)));
+        self.voices.sort_by_key(|v| place(Target::Voice(v.id)));
+        self.order = all.into();
     }
 
     pub fn move_voice(&mut self, id: ChannelId, to: usize) {
@@ -838,5 +904,37 @@ mod tests {
             }
         }
         assert_eq!(p.voice(id).unwrap().feeds.len(), MAX_FEEDS);
+    }
+
+    #[test]
+    fn strips_go_anywhere_and_stay_there() {
+        use Target::{Channel as C, Master, Mic, Voice as V};
+        let mut p = Params::default();
+        assert_eq!(p.strips(), [C(GAME), C(CHAT), C(MEDIA), C(AUX), Mic, Master]);
+        p.move_strip(Master, 0);
+        p.move_strip(Mic, 2);
+        assert_eq!(p.strips(), [Master, C(GAME), Mic, C(CHAT), C(MEDIA), C(AUX)]);
+        // Channels among themselves are in the same order everywhere.
+        p.move_strip(C(AUX), 1);
+        assert_eq!(p.channels.iter().map(|c| c.id).collect::<Vec<_>>(), [AUX, GAME, CHAT, MEDIA]);
+        assert_eq!(p.strips(), [Master, C(AUX), C(GAME), Mic, C(CHAT), C(MEDIA)]);
+        // New ones go beside others of their kind.
+        let (a, b) = (p.add_channel().unwrap(), p.add_voice("Voice", Source::Sir).unwrap());
+        assert_eq!(p.strips(), [Master, C(AUX), C(GAME), V(b), Mic, C(CHAT), C(MEDIA), C(a)]);
+        let kept: Params = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(kept.strips(), p.strips());
+        // What is gone leaves no gap, and what comes back is where it was.
+        let game = p.channels.remove(1);
+        assert_eq!(p.strips(), [Master, C(AUX), V(b), Mic, C(CHAT), C(MEDIA), C(a)]);
+        p.channels.insert(1, game);
+        assert_eq!(p.strips(), kept.strips());
+        p.move_strip(C(999), 0);
+        p.move_strip(Master, 999);
+        assert_eq!(p.strips().last(), Some(&Master));
+        // Nonsense in the file.
+        for order in [r#"5"#, r#"["Mic","Mic",{"Channel":77},{"Thing":1},"Master"]"#] {
+            let p: Params = serde_json::from_str(&format!(r#"{{"order":{order}}}"#)).unwrap();
+            assert_eq!(p.strips(), Params::default().strips());
+        }
     }
 }

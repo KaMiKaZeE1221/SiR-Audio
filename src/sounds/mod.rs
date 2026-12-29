@@ -9,6 +9,7 @@ use crate::kept::Kept;
 use crate::params::*;
 use player::Sends;
 use serde::{Deserialize, Serialize};
+pub(crate) use store::plain;
 pub use store::{Store, News};
 
 /// A whole file, for tests elsewhere.

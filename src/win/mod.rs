@@ -2,6 +2,7 @@
 pub mod devices;
 pub mod icons;
 pub mod keys;
+pub mod media;
 pub mod network;
 pub mod osd;
 pub mod pace;

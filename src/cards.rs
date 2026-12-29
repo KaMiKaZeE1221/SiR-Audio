@@ -274,6 +274,10 @@ pub enum CardState {
     Starting,
     On,
     Failed(String),
+    /// It was there and is gone from Windows. It is being plugged in again.
+    Lost,
+    /// Somebody turned it off in Windows' own settings.
+    TurnedOff,
 }
 
 struct Card {
@@ -379,6 +383,27 @@ impl Cards {
         self.tell();
     }
 
+    /// For a card that Windows has lost: takes the rest of it away, so that
+    /// `step` plugs it in again. The same serial number makes it the same device.
+    pub fn lost(&mut self, key: Key) {
+        let Some(card) = self.plugged.remove(&key) else { return };
+        let own = Plugged { port: card.port, tcp: self.server.port(), bus: card.bus.clone() };
+        let there = self.driver.attached();
+        always!("{} is missing in Windows: {}", card.name, match &there {
+            Ok(all) if all.contains(&own) => "the driver still has it, but Windows shows no sound device for it".to_string(),
+            Ok(all) => format!("the driver has unplugged it by itself. It has {} others", all.len()),
+            Err(why) => format!("the driver doesn't answer: {why}"),
+        });
+        // The port may belong to something else by now.
+        if there.is_ok_and(|all| all.contains(&own)) {
+            if let Err(why) = self.driver.detach(card.port) {
+                always!("Sound device {} didn't come off cleanly: {why}", card.name);
+            }
+        }
+        self.server.remove(&card.bus);
+        self.tell();
+    }
+
     fn tell(&self) {
         let tcp = self.server.port();
         (self.note)(self.plugged.values().map(|c| Plugged { port: c.port, tcp, bus: c.bus.clone() }).collect());
@@ -416,22 +441,29 @@ pub fn unplug_left_behind(driver: &dyn Driver, left: &[Plugged]) {
 }
 
 type Report = Arc<Mutex<(Vec<Wanted>, BTreeMap<Key, CardState>)>>;
+type Missing = Arc<Mutex<Vec<Key>>>;
 
 /// Runs `Cards` on its own thread, because the driver can take seconds.
 pub struct Keeper {
     stop: Arc<AtomicBool>,
     report: Report,
+    missing: Missing,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Keeper {
     pub fn start(driver: Box<dyn Driver>, lines: Lines, left: Vec<Plugged>, note: Box<dyn Fn(Vec<Plugged>) + Send>) -> Self {
         let (stop, report) = (Arc::new(AtomicBool::new(false)), Report::default());
-        let (flag, shared) = (stop.clone(), report.clone());
+        let missing = Missing::default();
+        let (flag, shared, gone) = (stop.clone(), report.clone(), missing.clone());
         let thread = std::thread::spawn(move || {
             let mut cards = Cards::new(driver, lines, &left, note);
             while !flag.load(Relaxed) {
                 let wanted = shared.lock().unwrap().0.clone();
+                let lost = std::mem::take(&mut *gone.lock().unwrap());
+                if let Ok(c) = &mut cards {
+                    lost.into_iter().for_each(|key| c.lost(key));
+                }
                 let busy = cards.as_mut().is_ok_and(|c| c.step(&wanted));
                 let states = match &cards {
                     Ok(c) => c.states(&wanted),
@@ -443,7 +475,14 @@ impl Keeper {
                 }
             }
         });
-        Self { stop, report, thread: Some(thread) }
+        Self { stop, report, missing, thread: Some(thread) }
+    }
+
+    /// Windows has lost this one: plug it in again.
+    pub fn again(&self, key: Key) {
+        self.missing.lock().unwrap().push(key);
+        // So that nobody asks for it twice.
+        self.report.lock().unwrap().1.insert(key, CardState::Starting);
     }
 
     pub fn want(&self, cards: Vec<Wanted>) {
@@ -633,6 +672,32 @@ mod tests {
         fn attached(&self) -> Result<Vec<Plugged>, String> {
             Ok(self.ports.lock().unwrap().clone())
         }
+    }
+
+    /// The driver drops one by itself, and its port goes to another program.
+    #[test]
+    fn a_lost_card_comes_back_as_the_same_device() {
+        let (f, lines) = (Fake::default(), Lines::default());
+        let want = all(&[(Key::Channel(GAME), "SiR Game"), (Key::Mic, "SiR Mic")]);
+        let mut c = cards(&f, &lines, &want);
+        let serial = |i: usize| connect(&f, i).text(3);
+        let before = serial(1);
+        let stranger = Plugged { port: 2, tcp: 3240, bus: "1-1".into() };
+        f.ports.lock().unwrap()[1] = stranger.clone();
+        f.log.lock().unwrap().clear();
+        c.lost(Key::Mic);
+        assert_eq!(c.states(&want)[&Key::Mic], CardState::Starting);
+        while c.step(&want) {}
+        assert_eq!(*f.log.lock().unwrap(), ["attach 3"], "nothing of the other program was touched");
+        assert!(f.ports.lock().unwrap().contains(&stranger));
+        assert_eq!(c.states(&want)[&Key::Mic], CardState::On);
+        assert_eq!(serial(2), before);
+        // Windows lost it, but the driver still has it.
+        c.lost(Key::Mic);
+        while c.step(&want) {}
+        assert_eq!(*f.log.lock().unwrap(), ["attach 3", "detach 3", "attach 3"]);
+        c.lost(Key::Stream);
+        assert!(!c.step(&want));
     }
 
     fn all(list: &[(Key, &str)]) -> Vec<Wanted> {

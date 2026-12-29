@@ -478,6 +478,7 @@ impl Visit<'_> {
         let mut grip = Grip::new(self.state);
         let mut parts: HashMap<String, Arc<str>> = HashMap::new();
         let mut refused: Option<&str> = None;
+        let changed = remote.changed(&device.id);
         let mut first = Some(protocol::hello(&device).to_string());
         let why = 'talk: loop {
             if self.stop.load(Relaxed) {
@@ -511,6 +512,9 @@ impl Visit<'_> {
             if Instant::now() >= next {
                 next = Instant::now() + PACE;
                 let Some(d) = remote.device(&device.id) else { break "it was removed" };
+                if remote.changed(&device.id) != changed {
+                    break "its pages were imported";
+                }
                 if heard.elapsed() > Duration::from_secs(40) {
                     break "it went silent";
                 }

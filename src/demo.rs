@@ -151,7 +151,9 @@ pub fn fill_status(state: &State) {
     let cards = if config.running && s.driver == DriverState::Ready { config.wanted_cards() } else { Vec::new() };
     s.formats = cards.iter().map(|w| (w.0, w.2)).collect();
     s.card_ids = cards.iter().map(|w| (w.0, w.1.clone())).collect();
-    s.cards = cards.into_iter().map(|w| (w.0, CardState::On)).collect();
+    // One that is lost, for a picture of that, stays lost.
+    let lost = |k: &crate::cards::Key| matches!(s.cards.get(k), Some(CardState::Lost));
+    s.cards = cards.into_iter().map(|w| (w.0, if lost(&w.0) { CardState::Lost } else { CardState::On })).collect();
     #[cfg(windows)]
     if s.icons.is_empty() {
         s.icons = Arc::new(icons());

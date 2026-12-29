@@ -174,7 +174,8 @@ pub fn write(level: Level, text: Arguments) {
     put(text);
 }
 
-fn put(text: Arguments) {
+/// Writes at any level. See `always!`.
+pub fn put(text: Arguments) {
     // Also after a crash on another thread.
     let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(o) = &mut *out {
@@ -186,6 +187,12 @@ fn put(text: Arguments) {
 #[macro_export]
 macro_rules! note {
     ($($t:tt)*) => { $crate::log::write($crate::log::Level::Normal, format_args!($($t)*)) };
+}
+
+/// Also with the log switched off: rare things that are worth finding later.
+#[macro_export]
+macro_rules! always {
+    ($($t:tt)*) => { $crate::log::put(format_args!($($t)*)) };
 }
 
 /// For the advanced log only.

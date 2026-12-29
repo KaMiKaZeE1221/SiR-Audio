@@ -140,7 +140,7 @@ impl App {
         #[cfg(windows)]
         {
             let state = self.state.clone();
-            let kind = crate::win::pick::Kind { name: "Sounds (MP3, OGG, WAV, FLAC)", files: "*.mp3;*.ogg;*.oga;*.opus;*.wav;*.flac" };
+            let kind = crate::win::pick::Kind { name: "Sounds (MP3, M4A, OGG, WAV, FLAC)", files: "*.mp3;*.m4a;*.aac;*.ogg;*.oga;*.opus;*.wav;*.flac" };
             crate::win::pick::open("Add sounds", kind, true, move |files| state.import_sounds(files, board));
         }
         #[cfg(not(windows))]
@@ -156,7 +156,7 @@ impl App {
             ui.label(RichText::new("Soundboard").font(strong(24.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if button(ui, icons::ADD, "Add sounds", Look::Main).on_hover_text("MP3, OGG, WAV and FLAC. You can also drop files anywhere on this window.").clicked() {
+                if button(ui, icons::ADD, "Add sounds", Look::Main).on_hover_text("MP3, M4A, OGG, WAV and FLAC. You can also drop files anywhere on this window.").clicked() {
                     self.choose_sounds(board);
                 }
                 let look = if playing.is_empty() { Look::Quiet } else { Look::Plain };
@@ -220,7 +220,7 @@ impl App {
         ui.add_space(20.0);
         glyph(ui, icons::BOARD, 40.0, pal().faint);
         ui.label(RichText::new("Drop sounds here").font(strong(18.0)));
-        ui.label(RichText::new("MP3, OGG, WAV or FLAC. SiR Audio keeps its own copy, so you can move or delete the originals.").color(pal().dim));
+        ui.label(RichText::new("MP3, M4A, OGG, WAV or FLAC. SiR Audio keeps its own copy, so you can move or delete the originals.").color(pal().dim));
         ui.add_space(8.0);
         let none = c.sounds.sounds().next().is_none();
         ui.horizontal(|ui| {
@@ -603,7 +603,12 @@ impl App {
                 }) as Card,
                 Box::new(move |ui| {
                     heading(ui, icons::SOUND, "Volume", if even { "On top of making all sounds equally loud." } else { "Of this sound alone." }, color, |_| {});
-                    slide(ui, "Volume", gain, GAIN, color, decibels);
+                    // As on a fader: 100% is the sound as it is.
+                    let mut level = height_of(*gain);
+                    let range = height_of(*GAIN.start())..=height_of(*GAIN.end());
+                    if slide_on(ui, "Volume", &mut level, Scale { range, log: false, rest: 1.0, room: 74.0, hint: "" }, color, percent) {
+                        *gain = (400.0 * level.log10()).round() / 10.0;
+                    }
                 }),
                 Box::new(move |ui| {
                     let mut own = to.is_some();

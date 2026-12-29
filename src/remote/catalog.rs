@@ -149,6 +149,7 @@ pub static VOICE: LazyLock<Vec<Card<Mic>>> = LazyLock::new(|| {
                 (json!(Engine::Light), "Light engine", "Uses the least processor and is the quickest, but lets key clicks through."),
             ], denoise.engine),
             switch!("denoise.cleanup", "Extra cleanup", "A second pass for what's left of fans and hiss. Your voice can sound a little thinner.", "", denoise.cleanup),
+            switch!("denoise.smooth", "Keep my voice smooth", "Fills the short gaps that loud key presses and knocks would tear into your voice. Keys can be faintly heard under a word, but not between words. Your voice arrives 5 ms later.", "", denoise.smooth),
             slide!("denoise.amount", "Strength", "", "", range::PART, Percent, denoise.amount),
             slide!("denoise.voice", "Voice detection", "Closes the mic while nobody speaks. Higher is stricter; too high cuts off quiet words.", "", range::PART, Percent, denoise.voice),
             slide!("denoise.hold", "Stay open for", "", "denoise.voice", range::STAY_OPEN, Milliseconds, denoise.hold_ms),
@@ -226,6 +227,22 @@ pub fn values<T>(cards: &[Card<T>], of: &T) -> Map<String, Value> {
 /// Changes one setting. False if there is no such thing.
 pub fn set<T>(cards: &[Card<T>], to: &mut T, key: &str, v: &Value) -> bool {
     cards.iter().flat_map(|c| &c.items).find(|i| i.key == key).is_some_and(|i| i.put(to, v))
+}
+
+/// Brings everything into its range, whoever wrote it.
+pub fn in_range<T: Default>(cards: &[Card<T>], of: &mut T) {
+    let usual = T::default();
+    for i in cards.iter().flat_map(|c| &c.items) {
+        let v = (i.get)(of);
+        let good = match &i.kind {
+            Kind::Switch => true,
+            Kind::Slide(a, b, _) => v.as_f64().is_some_and(|v| (*a as f64 - 1e-3..=*b as f64 + 1e-3).contains(&v)),
+            Kind::Pick(list) => list.iter().any(|o| o.0 == v),
+        };
+        if !good && !i.put(of, &v) {
+            (i.set)(of, &(i.get)(&usual));
+        }
+    }
 }
 
 /// Puts one card back to the standard. Whether it is switched on stays as it is.

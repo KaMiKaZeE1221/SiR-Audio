@@ -89,6 +89,23 @@ impl<'de> Deserialize<'de> for Home {
     }
 }
 
+/// One of the strips in the mixer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mixed(Target);
+
+impl<'de> Deserialize<'de> for Mixed {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        match s.as_str() {
+            "master" => Some(Target::Master),
+            "mic" => Some(Target::Mic),
+            _ => number(&s, 'c').map(Target::Channel).or_else(|| number(&s, 'v').map(Target::Voice)),
+        }
+        .map(Self)
+        .ok_or_else(|| serde::de::Error::custom("no such strip"))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Slot {
@@ -160,7 +177,8 @@ pub enum Command {
     Forget { mic: bool, v: String },
     Add {},
     Copy { id: Home },
-    Move { id: Home, to: usize },
+    /// To a place among everything in the mixer.
+    Move { id: Mixed, to: usize },
     Remove { id: Home },
     Name { id: Home, v: String },
     /// Without a value, the mic and Master wear the theme's again.
@@ -474,8 +492,7 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 return None;
             }
         }
-        Command::Move { id: Home::Channel(id), to } => p.move_channel(id, to),
-        Command::Move { id: Home::Voice(id), to } => p.move_voice(id, to),
+        Command::Move { id, to } => p.move_strip(id.0, to),
         Command::Remove { id: Home::Voice(id) } => {
             p.voice(id)?;
             c.remove_voice(id);
@@ -494,7 +511,7 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 _ => return None,
             }
         }
-        Command::Feed { .. } | Command::Copy { .. } | Command::Move { .. } | Command::Remove { .. } | Command::Name { .. } | Command::Side { .. } => return None,
+        Command::Feed { .. } | Command::Copy { .. } | Command::Remove { .. } | Command::Name { .. } | Command::Side { .. } => return None,
         Command::Icon { id, v } => {
             if v.as_ref().is_some_and(|v| !icons::CHOICES.iter().any(|c| c.0 == v)) {
                 return None;
@@ -871,6 +888,12 @@ fn picture(c: &Config, status: &Status) -> Value {
     json!({
         "t": "state",
         "channels": channels,
+        "order": p.strips().into_iter().map(|t| match t {
+            Target::Master => "master".to_string(),
+            Target::Mic => "mic".into(),
+            Target::Channel(id) => format!("c{id}"),
+            Target::Voice(id) => format!("v{id}"),
+        }).collect::<Vec<_>>(),
         "mic": own,
         "mics": mics,
         "master": { "icon": theme::look(Target::Master, p).0, "color": p.master_mark.color, "f": fader(&p.master), "s": fader(&p.stream_master) },
@@ -933,6 +956,8 @@ fn about_app(c: &Config, status: &Status, state: &State) -> Value {
             _ if !c.running => json!("off"),
             Some(CardState::On) => json!("on"),
             Some(CardState::Failed(_)) => json!("failed"),
+            Some(CardState::Lost) => json!("lost"),
+            Some(CardState::TurnedOff) => json!("turnedoff"),
             _ => json!("coming"),
         };
         (id, json!([name, at]))

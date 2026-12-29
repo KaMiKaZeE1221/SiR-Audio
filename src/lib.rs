@@ -1,5 +1,6 @@
 #[macro_use]
 pub mod log;
+pub mod backup;
 pub mod cards;
 pub mod config;
 pub mod demo;
@@ -19,6 +20,7 @@ pub mod sounds;
 pub mod steady;
 pub mod ui;
 pub mod update;
+pub mod watch;
 pub mod window;
 #[cfg(windows)]
 pub mod win;

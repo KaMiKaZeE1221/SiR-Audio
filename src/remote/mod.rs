@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::backup::Pages;
 use crate::config::Action;
 use crate::press::Holds;
 
@@ -69,6 +70,13 @@ pub enum Report {
     Failed(String),
 }
 
+/// Brings all settings into the range that the page and the window allow.
+pub(crate) fn in_range(c: &mut crate::config::Config) {
+    catalog::in_range(&catalog::APP, c);
+    c.params.channels.iter_mut().for_each(|ch| catalog::in_range(&catalog::STRIP, &mut ch.strip));
+    c.params.mics_mut().for_each(|m| catalog::in_range(&catalog::VOICE, m));
+}
+
 /// A phone or tablet that was paired.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -84,6 +92,7 @@ pub struct Device {
     pub layout: Value,
 }
 
+const WAITING: &str = "dashboard-pages.json";
 pub const MAX_DEVICES: usize = 32;
 /// How long a code can be used, and how many wrong ones end it early.
 pub const CODE_LIFE: Duration = Duration::from_secs(180);
@@ -120,6 +129,10 @@ struct Inner {
     report: Report,
     /// Open pages per device id.
     online: HashMap<String, usize>,
+    /// Pages from an import, for devices that aren't paired here yet.
+    waiting: Vec<Pages>,
+    /// How often the pages of a device were changed from here.
+    changed: HashMap<String, u32>,
 }
 
 pub struct Remote {
@@ -173,8 +186,9 @@ impl Remote {
             }
             None => Vec::new(),
         };
+        let waiting = path.as_ref().and_then(|p| serde_json::from_slice(&std::fs::read(p.with_file_name(WAITING)).ok()?).ok()).unwrap_or_default();
         Self {
-            inner: Mutex::new(Inner { devices, ..Default::default() }),
+            inner: Mutex::new(Inner { devices, waiting, ..Default::default() }),
             path,
             recheck: AtomicBool::new(false),
             cache: Mutex::default(),
@@ -200,6 +214,61 @@ impl Remote {
             }
         }
         r
+    }
+
+    /// What every paired device made for itself.
+    pub fn pages(&self) -> Vec<Pages> {
+        self.inner.lock().unwrap().devices.iter().map(|d| Pages { id: d.id.clone(), name: d.name.clone(), layout: d.layout.clone() }).collect()
+    }
+
+    pub fn waiting(&self) -> Vec<Pages> {
+        self.inner.lock().unwrap().waiting.clone()
+    }
+
+    fn keep_waiting(&self, list: Vec<Pages>) {
+        if let Some(p) = self.path.as_ref().map(|p| p.with_file_name(WAITING)) {
+            if list.is_empty() {
+                let _ = std::fs::remove_file(p);
+            } else if let Ok(text) = serde_json::to_vec(&list) {
+                let _ = std::fs::write(p, text);
+            }
+        }
+        self.inner.lock().unwrap().waiting = list;
+    }
+
+    /// Gives paired devices these pages. Their open pages load again.
+    pub fn set_pages(&self, list: &[Pages], waiting: Vec<Pages>) {
+        self.change(|g| {
+            for p in list {
+                if let Some(d) = g.devices.iter_mut().find(|d| d.id == p.id && d.layout != p.layout) {
+                    d.layout = p.layout.clone();
+                    *g.changed.entry(d.id.clone()).or_default() += 1;
+                }
+            }
+        });
+        self.keep_waiting(waiting);
+    }
+
+    /// The same from another PC's file: devices are known by their number or
+    /// their name. Tells how many have to be paired first.
+    pub fn bring_pages(&self, list: &[Pages]) -> usize {
+        let here = self.pages();
+        let (mut found, mut waiting) = (Vec::<Pages>::new(), Vec::new());
+        for p in list {
+            let mut same = here.iter().filter(|h| h.name == p.name);
+            let one = same.next().filter(|_| same.next().is_none());
+            match here.iter().find(|h| h.id == p.id).or(one) {
+                Some(h) if found.iter().all(|f| f.id != h.id) => found.push(Pages { id: h.id.clone(), ..p.clone() }),
+                _ => waiting.push(p.clone()),
+            }
+        }
+        let n = waiting.len();
+        self.set_pages(&found, waiting);
+        n
+    }
+
+    fn changed(&self, id: &str) -> u32 {
+        self.inner.lock().unwrap().changed.get(id).copied().unwrap_or(0)
     }
 
     pub fn report(&self) -> Report {
@@ -283,6 +352,16 @@ impl Remote {
 
     /// Exchanges a code for a token that this device keeps from now on.
     fn pair(&self, given: &str, name: &str) -> Result<String, Refused> {
+        let (token, rest) = self.pair_up(given, name)?;
+        if let Some(rest) = rest {
+            self.keep_waiting(rest);
+        }
+        Ok(token)
+    }
+
+    /// Also which imported pages still wait, if this device took some.
+    #[allow(clippy::type_complexity)]
+    fn pair_up(&self, given: &str, name: &str) -> Result<(String, Option<Vec<Pages>>), Refused> {
         self.change(|g| {
             g.pairing.take_if(|p| Instant::now() >= p.until);
             let p = g.pairing.as_mut().ok_or(Refused::Closed)?;
@@ -303,8 +382,11 @@ impl Remote {
             let token = hex(&random::<32>());
             let name = clean_name(name);
             note!("Dashboard: paired {name}");
-            g.devices.push(Device { id: hex(&random::<8>()), name, token: hash(&token), seen: now(), layout: serde_json::json!({ "mode": "basic" }), ..Default::default() });
-            Ok(token)
+            let own = g.waiting.iter().position(|p| p.name == name).map(|i| g.waiting.remove(i));
+            let rest = own.is_some().then(|| g.waiting.clone());
+            let layout = own.map_or_else(|| serde_json::json!({ "mode": "basic" }), |p| p.layout);
+            g.devices.push(Device { id: hex(&random::<8>()), name, token: hash(&token), seen: now(), layout, ..Default::default() });
+            Ok((token, rest))
         })
     }
 

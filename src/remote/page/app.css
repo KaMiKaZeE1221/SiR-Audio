@@ -469,3 +469,12 @@ main > .set { margin-bottom: 8px; --c: var(--accent); }
 .basic .pad { min-height: 108px; }
 .viewer .pad { cursor: default; }
 @media (forced-colors: active) { .pad.playing, .voicepad.on { outline: 3px solid Highlight; } }
+
+/* Above a page of one's own: whether Basic shows it. */
+.homerow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 0 0 8px; padding: 8px 10px 8px 14px; border-radius: var(--big); background: var(--panel); color: var(--dim); font-size: 14px; }
+.homerow .grow { flex: 1 1 180px; }
+.homerow.on > i:first-child { color: var(--accent); }
+/* Strips in the mixer move by their picture, name or number. */
+.movable .badge, .movable .name, .movable .num { cursor: grab; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.placing .tile.stay::after { display: none; }
+.placing .tile.stay { opacity: .45; }

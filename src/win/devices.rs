@@ -196,6 +196,17 @@ pub fn active_ids() -> Vec<String> {
     known(|k| &mut k.active, || [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect())
 }
 
+/// Outputs and inputs that were turned off in Windows' settings.
+pub fn turned_off() -> Vec<String> {
+    let list = |flow| -> Result<Vec<String>> {
+        unsafe {
+            let all = enumerator()?.EnumAudioEndpoints(flow, DEVICE_STATE_DISABLED)?;
+            Ok((0..all.GetCount()?).filter_map(|i| Some(take(all.Item(i).ok()?.GetId().ok()?))).collect())
+        }
+    };
+    [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect()
+}
+
 /// For the log: a device's full name.
 pub fn name(id: &str) -> String {
     super::stream::name_of(id).unwrap_or_else(|| "an unknown device".into())

@@ -7,6 +7,7 @@ mod keys;
 pub use keys::keys_name;
 mod looks;
 mod mixer;
+mod moving;
 mod settings;
 mod sounds;
 pub mod theme;
@@ -102,6 +103,11 @@ pub struct App {
     capturing: Option<Action>,
     /// Keys chosen for the first action that already belong to the second.
     conflict: Option<(Action, Hotkey, Action)>,
+    /// The sound device that somebody wants to turn off, or all of them. Apps
+    /// lose it, so that is asked first.
+    turning_off: Option<Option<CardKey>>,
+    /// Exporting and importing all settings.
+    moving: moving::Moving,
     /// Put the cursor in the name field on the next frame.
     naming: bool,
     /// The paired device whose name is being typed.
@@ -156,6 +162,8 @@ impl App {
             notice: None,
             capturing: None,
             conflict: None,
+            turning_off: None,
+            moving: Default::default(),
             naming: false,
             renaming: None,
             desk: Default::default(),
@@ -375,7 +383,7 @@ impl App {
             });
         });
         // What has to fit underneath: mics, settings and the start button.
-        let free = ui.available_height() - 240.0;
+        let free = ui.available_height() - 283.0;
         let mics = (c.params.voices.len() as f32 * 40.0).min((free - c.params.channels.len() as f32 * 40.0).max(120.0));
         let room = (free - mics).max(80.0);
         ScrollArea::vertical().id_salt("channels").max_height(room).show(ui, |ui| {
@@ -412,8 +420,16 @@ impl App {
                 ui.push_id(id, |ui| self.rail_item(ui, Page::Channel(id), glyph, &name, color, muted));
             }
         });
+        ui.add_space(8.0);
+        hairline(ui);
+        ui.add_space(4.0);
         let news = self.state.updates.waiting();
-        let r = self.rail_item(ui, Page::Settings(if news { Tab::General } else { Tab::Devices }), icons::SETTINGS, "Settings", pal().accent, false);
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            ui.add_space(6.0);
+            ui.label(RichText::new("Settings").font(strong(12.5)).color(pal().faint));
+        });
+        let r = self.rail_item(ui, Page::Settings(if news { Tab::General } else { Tab::Devices }), icons::SETTINGS, "All settings", pal().accent, false);
         if news {
             ui.painter().circle_filled(pos2(r.rect.right() - 18.0, r.rect.center().y), 4.0, pal().live);
             r.on_hover_text("A new version is available");
@@ -576,6 +592,9 @@ impl App {
             suggest(&mut c.devices, &status.outputs, &status.inputs, status.default_output.as_deref());
         }
         self.capture(ui, &mut c);
+        // Before the page, so that the click that asks isn't taken for an answer.
+        self.ask_about_card(ui, &mut c);
+        self.moving_windows(ui, &c);
 
         Panel::left("rail")
             .exact_size(208.0)
@@ -661,6 +680,50 @@ fn driver_problem(status: &Status) -> Option<String> {
     }
 }
 
+impl App {
+    /// Turns our device for the mic or the stream mix on, or asks whether to
+    /// turn it off.
+    fn switch_card(&mut self, c: &mut Config, key: CardKey, on: bool) {
+        if on { c.want_card(key, true) } else { self.turning_off = Some(Some(key)) }
+    }
+
+    fn ask_about_card(&mut self, ui: &mut Ui, c: &mut Config) {
+        let Some(which) = self.turning_off else { return };
+        let (keep, stop) = if which.is_some() { ("Keep it on", "Turn it off") } else { ("Keep them on", "Turn them off") };
+        let (title, text) = match which {
+            Some(CardKey::Mic) => ("Turn SiR Mic off?", "It disappears from Windows. Discord, OBS and games that use it won't hear you until they get another microphone."),
+            Some(_) => ("Turn SiR Stream off?", "It disappears from Windows. A program that streams from it goes silent."),
+            None => ("Turn all of SiR Audio's sound devices off?", "SiR Game, SiR Mic and all others disappear from Windows, and the mixer needs a spare output instead. Apps that use them need another device."),
+        };
+        let mut answer = None;
+        let shown = Modal::new(Id::unique("turning off")).show(ui.ctx(), |ui| {
+            ui.set_width(400.0);
+            heading(ui, icons::WARN, title, "", pal().warn, |_| {});
+            ui.label(text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if button(ui, "", keep, Look::Main).clicked() {
+                    answer = Some(false);
+                }
+                if button(ui, icons::POWER, stop, Look::Plain).clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+        if shown.should_close() {
+            answer = answer.or(Some(false));
+        }
+        if let Some(off) = answer {
+            match which {
+                Some(key) if off => c.want_card(key, false),
+                None if off => c.cards.on = false,
+                _ => {}
+            }
+            self.turning_off = None;
+        }
+    }
+}
+
 /// How one of our sound devices is doing.
 fn card_line(ui: &mut Ui, c: &Config, status: &Status, key: CardKey) {
     let name = c.wanted_cards().into_iter().find(|w| w.0 == key).map(|w| w.1).unwrap_or_default();
@@ -673,6 +736,8 @@ fn card_line(ui: &mut Ui, c: &Config, status: &Status, key: CardKey) {
     } else {
         match status.cards.get(&key) {
             Some(CardState::On) => (icons::CHECK, pal().live, format!("In Windows as {name}")),
+            Some(CardState::Lost) => (icons::WARN, pal().warn, format!("{name} is gone from Windows. Bringing it back\u{2026}")),
+            Some(CardState::TurnedOff) => (icons::WARN, pal().warn, format!("{name} is turned off in Windows' sound settings.")),
             Some(CardState::Failed(why)) => (icons::WARN, pal().warn, format!("Windows didn't take {name}. The mixer works without it. {why}")),
             _ => (icons::INFO, pal().dim, format!("Adding {name} to Windows\u{2026}")),
         }
@@ -959,6 +1024,7 @@ mod tests {
         (0..4).for_each(|_| w.frame(vec![]));
         let width = 146.0;
         let head = |i: usize| pos2(228.0 + width * (i as f32 + 0.4), 130.0);
+        
         // Past the middle of the third strip.
         w.drag(head(0), head(2) + vec2(60.0, 0.0));
         assert_eq!(w.names(), [CHAT, MEDIA, GAME, AUX], "{:?}", w.ctx.input(|i| i.pointer.interact_pos()));
@@ -1017,11 +1083,57 @@ mod tests {
         assert!(w.state.get().devices.mic.is_none());
     }
 
+    /// Apps lose their microphone with it, so one stray click isn't enough.
+    #[test]
+    fn turning_sir_mic_off_takes_an_answer() {
+        let mut w = Window::new(4, vec2(1240.0, 1300.0));
+        w.state.status.lock().unwrap().driver = DriverState::Ready;
+        w.app.page = Page::Settings(Tab::Devices);
+        (0..4).for_each(|_| w.frame(vec![]));
+        let mic = |w: &Window| w.state.peek(|c| (c.cards.on, c.cards.mic));
+        w.click(pos2(1184.0, 779.0));
+        assert_eq!((mic(&w), w.app.turning_off), ((true, true), Some(Some(CardKey::Mic))));
+        w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        (0..3).for_each(|_| w.frame(vec![]));
+        assert_eq!((mic(&w), w.app.turning_off), ((true, true), None));
+        w.click(pos2(1184.0, 378.0));
+        assert_eq!((mic(&w), w.app.turning_off), ((true, true), Some(None)));
+    }
+
+    #[test]
+    fn settings_are_imported_only_after_a_look() {
+        use crate::backup::{pretend, Stage};
+        let mut w = Window::new(4, vec2(1240.0, 1100.0));
+        w.app.page = Page::Settings(Tab::General);
+        (0..4).for_each(|_| w.frame(vec![]));
+        let before = w.state.get();
+        pretend(&w.state);
+        (0..4).for_each(|_| w.frame(vec![]));
+        assert!(w.state.get() == before && matches!(w.state.moving.stage(), Stage::Ready(_)));
+        w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        (0..3).for_each(|_| w.frame(vec![]));
+        assert!(w.state.get() == before && matches!(w.state.moving.stage(), Stage::Idle));
+    }
+
+    /// Master and the mic move like the channels do.
+    #[test]
+    fn master_and_mic_are_moved_by_dragging() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        (0..4).for_each(|_| w.frame(vec![]));
+        w.drag(pos2(1137.0, 112.0), pos2(300.0, 300.0));
+        assert_eq!(w.state.peek(|c| c.params.strips())[0], Target::Master);
+        (0..4).for_each(|_| w.frame(vec![]));
+        // Now last, where Master was.
+        w.drag(pos2(1137.0, 112.0), pos2(480.0, 300.0));
+        assert_eq!(w.state.peek(|c| c.params.strips())[..3], [Target::Master, Target::Mic, Target::Channel(GAME)]);
+        assert_eq!(w.names(), [GAME, CHAT, MEDIA, AUX]);
+    }
+
     #[test]
     fn clicking_add_makes_a_channel_and_opens_it() {
         let mut w = Window::new(3, vec2(1240.0, 800.0));
         (0..4).for_each(|_| w.frame(vec![]));
-        w.click(pos2(830.0, 330.0));
+        w.click(pos2(444.0, 43.0));
         assert_eq!(w.names().len(), 4);
         assert_eq!(w.app.page, Page::Channel(*w.names().last().unwrap()));
     }

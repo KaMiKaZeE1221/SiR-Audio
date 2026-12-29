@@ -76,7 +76,7 @@ fn main() {
         if let Ok(b) = std::fs::read(p.with_file_name("ref").join(format!("{name}.raw"))) {
             let b: Vec<[f32; 2]> = b.chunks_exact(8).map(|c| [f32::from_le_bytes(c[..4].try_into().unwrap()), f32::from_le_bytes(c[4..].try_into().unwrap())]).collect();
             let some = 20_000.min(b.len())..60_000.min(b.len());
-            let shift = (-1500..=1500).max_by(|x, y| alike(&all, &b, *x, some.clone(), 7).total_cmp(&alike(&all, &b, *y, some.clone(), 7))).unwrap();
+            let shift = (-2500..=2500).max_by(|x, y| alike(&all, &b, *x, some.clone(), 7).total_cmp(&alike(&all, &b, *y, some.clone(), 7))).unwrap();
             words = format!("reference {} frames, shifted by {shift}, {:.1} dB alike", b.len(), alike(&all, &b, shift, 0..b.len(), 1));
         }
         println!("{name:<24} {r:?} {} frames, {ms:.0} ms. {words}", all.len());

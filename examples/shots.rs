@@ -125,6 +125,20 @@ fn shots() -> Vec<Shot> {
     all.push(Shot { drag: Some([(300.0, 112.0), (600.0, 300.0)]), set: Box::new(|s| s.edit(|c| c.looks.theme = sir_audio::looks::Theme::Light)), ..shot("drag-channel-light", Mixer, DEFAULT, 1.0, 4, false) });
     all.push(Shot { drag: Some([(300.0, 573.0), (600.0, 400.0)]), ..shot("drag-app", Mixer, DEFAULT, 1.0, 4, false) });
     all.push(Shot { drag: Some([(300.0, 573.0), (1000.0, 735.0)]), ..shot("drag-app-out", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { drag: Some([(1137.0, 112.0), (300.0, 300.0)]), ..shot("drag-master", Mixer, DEFAULT, 1.0, 4, false) });
+    let order = |s: &State| s.edit(|c| {
+        c.params.move_strip(sir_audio::config::Target::Master, 0);
+        c.params.move_strip(sir_audio::config::Target::Mic, 3);
+    });
+    all.push(Shot { set: Box::new(order), ..shot("mixer-moved", Mixer, DEFAULT, 1.0, 4, false) });
+    let off = |s: &State| s.edit(|c| c.cards.mic = false);
+    all.push(Shot { set: Box::new(off), ..shot("mic-off-mixer", Mixer, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(off), ..shot("mic-off", Channel(MIC), (1240.0, 2300.0), 1.0, 4, false) });
+    all.push(shot("mic-tall-on", Channel(MIC), (1240.0, 2300.0), 1.0, 4, false));
+    let lost = |s: &State| {
+        s.status.lock().unwrap().cards.insert(sir_audio::cards::Key::Mic, sir_audio::cards::CardState::Lost);
+    };
+    all.push(Shot { set: Box::new(lost), ..shot("mic-lost", Mixer, DEFAULT, 1.0, 4, false) });
     use sir_audio::remote::{Access, Report};
     let mut dash = |name: &str, size, report: Report, offer: bool| {
         all.push(Shot {
@@ -216,6 +230,18 @@ fn shots() -> Vec<Shot> {
         let eq = *eq;
         all.push(Shot { set: Box::new(move |s| { loud(s); s.edit(|c| c.looks.eq = eq); }), ..shot(&format!("wide-look-{eq:?}"), Channel(GAME), DEFAULT, 1.0, 4, false) });
     }
+    all.push(shot("settings-general-tall", Settings(Tab::General), (1240.0, 1100.0), 1.0, 4, false));
+    let ready = |s: &State| {
+        s.edit(|c| { c.params.add_disguise(sir_audio::disguises::READY[2].clone()); });
+        sir_audio::backup::pretend(s);
+    };
+    all.push(Shot { set: Box::new(ready), ..shot("import", Settings(Tab::General), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(ready), ..shot("import-small", Settings(Tab::General), SMALL, 1.0, 4, false) });
+    let done = |s: &State| s.moving.set(sir_audio::backup::Stage::Done(vec!["Your microphone \u{201c}Yeti (USB)\u{201d} isn't here. Microphone (Webcam) stays in use.".into(), "2 shortcuts are left out, because what they are for isn't here.".into()]));
+    all.push(Shot { set: Box::new(done), ..shot("import-done", Settings(Tab::General), DEFAULT, 1.0, 4, false) });
+    // Last, as the question stays open.
+    all.push(Shot { clicks: &[(295.0, 404.0)], ..shot("export", Settings(Tab::General), (1240.0, 1100.0), 1.0, 4, false) });
+    all.push(Shot { clicks: &[(1184.0, 378.0)], ..shot("cards-off-question", Settings(Tab::Devices), (1240.0, 1300.0), 1.0, 4, false) });
     all
 }
 

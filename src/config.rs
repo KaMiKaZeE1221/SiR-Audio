@@ -45,7 +45,7 @@ pub enum Target {
 
 /// "Speakers (2- USB Mic)" without the number, which Windows adds by itself
 /// when a device moves to another USB port.
-fn plain_name(name: &str) -> String {
+pub(crate) fn plain_name(name: &str) -> String {
     match name.split_once('(') {
         Some((kind, rest)) => {
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -329,7 +329,7 @@ impl Default for Spot {
 }
 
 /// Format of the settings file. 0.1.0 wrote none.
-const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -542,6 +542,11 @@ impl Config {
             Action::Wear(id) | Action::WearHeld(id) => params.disguise(*id).is_some(),
             _ => true,
         });
+    }
+
+    /// As they are written to a file.
+    pub(crate) fn stow_keys(&mut self) {
+        self.more_hotkeys = self.hotkeys.extract_if(.., |h| h.0.new_in_0_10()).collect();
     }
 
     pub fn hotkey(&self, action: Action) -> Option<Hotkey> {
@@ -790,6 +795,8 @@ pub struct State {
     pub remote: crate::remote::Remote,
     pub updates: crate::update::Updates,
     pub sounds: crate::sounds::Store,
+    /// Exporting and importing all settings.
+    pub moving: crate::backup::Desk,
     path: Option<PathBuf>,
     /// Held while writing the file.
     writing: Mutex<()>,
@@ -824,6 +831,7 @@ impl State {
             remote: crate::remote::Remote::new(path.as_ref().map(|p| p.with_file_name("dashboard.json"))),
             updates: Default::default(),
             sounds: crate::sounds::Store::new(path.as_ref().map(|p| p.with_file_name("sounds"))),
+            moving: Default::default(),
             path,
             writing: Mutex::new(()),
         })
@@ -852,6 +860,11 @@ impl State {
     pub fn default_path() -> Option<PathBuf> {
         let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("XDG_CONFIG_HOME"))?;
         Some(PathBuf::from(base).join("SiR Audio").join("config.json"))
+    }
+
+    /// Where the settings are.
+    pub fn folder(&self) -> Option<&std::path::Path> {
+        self.path.as_ref()?.parent()
     }
 
     pub fn log_folder(&self) -> Option<PathBuf> {
@@ -883,7 +896,8 @@ impl State {
         };
         let state = Self::new(config.fresh(), path);
         if state.peek(|c| !c.sounds.gone.is_empty()) {
-            state.edit(|c| state.sounds.clean_up(&mut c.sounds));
+            let keep = crate::backup::needed(&state);
+            state.edit(|c| state.sounds.clean_up(&mut c.sounds, &keep));
         }
         state
     }
@@ -913,26 +927,25 @@ impl State {
     }
 
     /// Writes to disk if something changed at least a second ago (or now, if forced).
-    pub fn save(&self, now: bool) {
+    /// False if that didn't work.
+    pub fn save(&self, now: bool) -> bool {
         let _turn = self.writing.lock().unwrap();
         let mut config = {
             let mut g = self.inner.lock().unwrap();
             match g.dirty {
                 Some(t) if now || t.elapsed() > Duration::from_secs(1) => g.dirty = None,
-                _ => return,
+                _ => return true,
             }
             g.config.clone()
         };
-        let Some(path) = &self.path else { return };
-        config.more_hotkeys = config.hotkeys.extract_if(.., |h| h.0.new_in_0_10()).collect();
-        let Ok(text) = serde_json::to_string_pretty(&config) else { return };
+        let Some(path) = &self.path else { return true };
+        config.stow_keys();
+        let Ok(text) = serde_json::to_string_pretty(&config) else { return false };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(tmp, path);
-        }
+        std::fs::write(&tmp, text).and_then(|_| std::fs::rename(tmp, path)).is_ok()
     }
 }
 

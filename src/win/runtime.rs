@@ -17,6 +17,7 @@ use crate::params::{ChannelId, Denoise, Source};
 use crate::dsp::noise::MicCleaner;
 use crate::routing::capture_roots;
 use crate::steady::{self, *};
+use crate::watch::{News, Seen as Known, Watch};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1107,6 +1108,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let mut asked = (Vec::new(), Instant::now());
     let mut cards: Vec<Wanted> = Vec::new();
     let mut cards_since = Instant::now();
+    let (mut watch, mut switches) = (Watch::default(), None);
     let born = Instant::now();
     let (mut ready, mut told_all) = (BTreeSet::new(), false);
     let (mut told_states, mut told_apps) = (BTreeMap::new(), String::new());
@@ -1115,6 +1117,13 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         let round = Instant::now();
         crate::log::set_level(c.logging);
         let own = c.own_devices(&driver);
+        // Such a device is gone for all apps, so it can always be found later why.
+        let now_switches = [("All of SiR Audio's own sound devices were", c.cards.on), ("SiR Mic was", c.cards.mic), ("SiR Stream was", c.cards.stream)];
+        for (new, old) in now_switches.iter().zip(switches.replace(now_switches).unwrap_or(now_switches)) {
+            if new.1 != old.1 {
+                always!("{} turned {} in the app", new.0, if new.1 { "on" } else { "off" });
+            }
+        }
         if slow.elapsed() > Duration::from_secs(1) {
             slow = Instant::now();
             drop_missing(state);
@@ -1234,6 +1243,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             cards = asked.0.clone();
         }
         if cards.is_empty() && keeper.is_some() {
+            watch = Watch::default();
             give_back_defaults(state, &mut ours);
             keeper = None;
         } else if !cards.is_empty() && live.is_some() && keeper.is_none() {
@@ -1262,15 +1272,37 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             field.cards = ids.iter().filter_map(|(key, id)| if let Key::Channel(ch) = key { Some((*ch, id.clone())) } else { None }).collect();
             returns = ours.known.iter().filter_map(|(id, key)| if let Some(Key::Return(v)) = key { Some((id.clone(), *v)) } else { None }).collect();
             let playing = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
+            // Which were turned off is only of interest if one is missing.
+            let mut off = HashSet::new();
+            if cards.iter().any(|w| on(&w.0) && !ids.contains_key(&w.0)) {
+                off.extend(devices::turned_off().iter().filter_map(|id| ours.key(id)));
+            }
+            let look = |key: Key| match () {
+                _ if ids.contains_key(&key) => Known::There,
+                _ if !on(&key) => Known::Busy,
+                _ if off.contains(&key) => Known::TurnedOff,
+                _ => Known::Gone,
+            };
+            let title = |key: Key| cards.iter().find(|w| w.0 == key).map_or("A sound device", |w| w.1.as_str());
+            for news in watch.round(&cards, look, time) {
+                match news {
+                    News::Lost(key, before) => {
+                        always!("{} is gone from Windows, although it should be there. Plugging it in again{}", title(key), if before > 0 { format!(", for the {}. time", before + 1) } else { String::new() });
+                        k.again(key);
+                    }
+                    News::TurnedOff(key) => always!("{} was turned off in Windows' sound settings, so it stays off", title(key)),
+                    News::Back(key, away) => always!("{} is back in Windows after {:.0} s", title(key), away.as_secs_f32()),
+                }
+            }
             let recent = cards_since.elapsed() < Duration::from_secs(20);
-            let coming = |key: Key| recent && cards.iter().any(|w| w.0 == key) && !ids.contains_key(&key) && !matches!(card_states.get(&key), Some(CardState::Failed(_)));
+            let coming = |key: Key| (recent || watch.soon_back(key)) && cards.iter().any(|w| w.0 == key) && !ids.contains_key(&key) && !matches!(card_states.get(&key), Some(CardState::Failed(_)));
             for w in cards.iter().filter(|w| ids.contains_key(&w.0)) {
                 if ready.insert(w.0) {
                     note!("{} is ready in Windows, {:.1} s after the start", w.1, born.elapsed().as_secs_f32());
                 }
             }
             ready.retain(|key| ids.contains_key(key));
-            if cards.iter().any(|w| coming(w.0)) {
+            if recent && cards.iter().any(|w| coming(w.0)) {
                 progress = Some((ready.len(), cards.len()));
                 told_all = false;
             } else if !std::mem::replace(&mut told_all, true) {
@@ -1289,6 +1321,13 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             // Plugged in, but Windows is still busy with it.
             if recent {
                 card_states.iter_mut().filter(|(key, s)| **s == CardState::On && !ids.contains_key(key)).for_each(|(_, s)| *s = CardState::Starting);
+            }
+            for (key, s) in card_states.iter_mut().filter(|(key, s)| !ids.contains_key(key) && !matches!(s, CardState::Failed(_))) {
+                if watch.lost(*key) {
+                    *s = CardState::Lost;
+                } else if watch.off(*key) {
+                    *s = CardState::TurnedOff;
+                }
             }
             titles.check(&ours, &cards);
             formats.check(&ids, &cards);

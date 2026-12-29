@@ -107,8 +107,11 @@ const stopAll = () => el('button.do.stop' + (silent ? '' : '.busy'), { 'data-sto
 let boardNow = 0, words = '', changing = false;
 const board = () => det.sounds.boards.find(b => b.id === boardNow) || det.sounds.boards[0];
 
+/** Shows or hides the settings of the soundboard or the voice changer. */
+const moreButton = k => simple() ? null : el('button.do' + (layout.more[k] ? '.on' : ''), { 'aria-pressed': String(layout.more[k]), title: layout.more[k] ? 'Only the big buttons' : 'Adding, editing and all settings', onclick: () => { layout.more = { ...layout.more, [k]: !layout.more[k] }; save(); build(); } }, icon(hello.glyphs.gear), layout.more[k] ? 'Hide settings' : 'Settings');
+
 function soundsPage() {
-  const full = !simple();
+  const full = !simple() && layout.more.sounds;
   if (!full) changing = false;
   const search = el('input', { type: 'search', placeholder: 'Search all boards', 'aria-label': 'Search all boards', value: words, oninput: () => { words = search.value; refresh(); } });
   const tabs = watch(el('div.boards', { role: 'tablist' }), () => [det.sounds.rev, board().id, words, changing], () => [
@@ -120,13 +123,13 @@ function soundsPage() {
   ]);
   const pads = watch(el('div.pads'), () => [det.sounds.rev, board().id, words, changing, viewer], () => {
     const w = words.toLowerCase().trim(), list = w ? det.sounds.boards.flatMap(b => b.sounds).filter(s => s.name.toLowerCase().includes(w)) : board().sounds;
-    if (!list.length) return el('div.empty', {}, w ? 'No sound is called that.' : full ? 'No sounds here yet. Add MP3, OGG, WAV or FLAC files.' : 'No sounds on this board yet.');
+    if (!list.length) return el('div.empty', {}, w ? 'No sound is called that.' : full ? 'No sounds here yet. Add MP3, M4A, OGG, WAV or FLAC files.' : simple() ? 'No sounds on this board yet.' : 'No sounds on this board yet. Press Settings to add some.');
     return list.map(s => pad(s, changing ? () => go('sound:' + s.id) : null));
   });
-  const file = el('input', { type: 'file', multiple: true, hidden: true, accept: 'audio/*,.mp3,.ogg,.oga,.opus,.wav,.flac', onchange: () => { const l = [...file.files]; file.value = ''; upload(l); } });
+  const file = el('input', { type: 'file', multiple: true, hidden: true, accept: 'audio/*,.mp3,.m4a,.aac,.ogg,.oga,.opus,.wav,.flac', onchange: () => { const l = [...file.files]; file.value = ''; upload(l); } });
   const edit = full ? el('button.do', { onclick: act(() => { changing = !changing; refresh(); }) }, sign('edit'), 'Edit') : null;
   if (edit) on(() => press(edit, changing));
-  const head = el('div.playbar', {}, search, stopAll(), full ? button('add', 'Add sounds', () => file.click(), '.main') : null, edit, file);
+  const head = el('div.playbar', {}, search, stopAll(), full ? button('add', 'Add sounds', () => file.click(), '.main') : null, edit, moreButton('sounds'), file);
   const hint = el('div.hint', {}, 'Tap a sound to change it, or the open board to rename or remove it.');
   if (full) on(() => { hint.hidden = !changing; });
   return [head, tabs, full ? hint : null, pads, full ? columns(routeCard(), fromTable('app', 'app', 'sounds'), fromTable('app', 'app', 'duck')) : null];
@@ -184,6 +187,8 @@ async function upload(files) {
   sheet(done ? `Added ${done}, but not all` : 'Not added', el('div.list', {}, failed.map(([name, why]) => el('div.row', {}, sign('warn'), el('span.grow', {}, name, el('small', {}, why))))));
 }
 
+/** Decibels as a fader shows them: 100% changes nothing. */
+const asLevel = db => 10 ** (db / 40);
 function soundPage(id) {
   const s = () => thing('sound', id) || last, set = (k, v, down = false) => { hold(`sound ${id} ${k}`, v, down, v => ({ t: 'sound', id, k, v })); refresh(); };
   const val = k => current(`sound ${id} ${k}`, s()[k]);
@@ -201,7 +206,7 @@ function soundPage(id) {
       box({ card: 'play', glyph: 'play', title: 'Try it', hint: 'Everyone on its board’s mics hears it too.' }, play),
       box({ card: 'how', glyph: 'keys', title: 'When you press it' }, how, toggleRow('Repeat until it is stopped', '', () => val('repeat'), v => set('repeat', v))),
       box({ card: 'level', glyph: 'sound', title: 'Volume and fades', hint: 'Cutting off the start or the end, a route of its own and shortcuts are on the PC.' },
-        knob({ label: 'Volume', get: () => val('gain'), set: (v, down) => set('gain', v, down), min, max, step: .5, show: UNITS.Decibels[0], usual: 0 }), fade('fade_in', 'Fade in'), fade('fade_out', 'Fade out')),
+        knob({ label: 'Volume', get: () => asLevel(val('gain')), set: (v, down) => set('gain', Math.round(400 * Math.log10(v)) / 10, down), min: asLevel(min), max: asLevel(max), step: .01, show: percent, usual: 1 }), fade('fade_in', 'Fade in'), fade('fade_out', 'Fade out')),
       box({ card: 'face', glyph: 'edit', title: 'Name, icon and colour' }, name, marks(s, v => send({ t: 'sound', id, k: 'color', v }), v => send({ t: 'sound', id, k: 'icon', v }))),
       box({ card: 'place', glyph: 'move', title: 'Where it is' }, opener(() => ({ glyph: hello.glyphs.board, label: home().name, about: 'Board' }), () => choice('Which board', det.sounds.boards.map(b => ({ label: b.name, glyph: hello.glyphs.board, on: b.id === home().id, go: () => { boardNow = b.id; send({ t: 'shift', id, board: b.id, to: b.sounds.length }); } })))),
         el('div.actions', {}, button('left', 'Earlier', shift(-1)), button('right', 'Later', shift(1)), button('copy', 'Duplicate', () => { expect('sound'); send({ t: 'twin', id }); }),
@@ -268,7 +273,7 @@ function hearRow(id = dressing) {
 }
 
 function voicesPage() {
-  const full = !simple();
+  const full = !simple() && layout.more.voices;
   if (!full) changing = false;
   if (dressing !== 'mic' && !find(dressing)) dressing = 'mic';
   const file = el('input', { type: 'file', hidden: true, onchange: async () => { const f = file.files[0]; file.value = ''; if (f) importVoice(f.size < 20000 ? await f.text() : ''); } });
@@ -285,10 +290,10 @@ function voicesPage() {
   const ready = watch(el('div.pads'), () => [changing, dressing], () => hello.ready.map(v => voiceButton(v, changing ? () => go('voice:' + v.id) : null)));
   const holding = toggleRow('Only while held', 'A voice is on for as long as you hold its button.', () => layout.held, v => { layout.held = v; save(); refresh(); });
   return [
-    wornCard(), mics,
-    full ? el('div.playbar', {}, el('span.grow'), button('add', 'New voice', () => { expect('voice'); send({ t: 'newvoice' }); }, '.main'), button('folder', 'Import', () => file.click()), edit, file) : null,
+    wornCard(),
+    simple() ? mics : el('div.playbar', {}, mics, el('span.grow'), full ? [button('add', 'New voice', () => { expect('voice'); send({ t: 'newvoice' }); }, '.main'), button('folder', 'Import', () => file.click()), edit, file] : null, moreButton('voices')),
     title, own, el('h3', {}, 'Ready-made'), ready,
-    el('section.box', { 'data-card': 'holding' }, full ? hearRow() : null, dressing === 'mic' ? holding : null),
+    full ? el('section.box', { 'data-card': 'holding' }, hearRow(), dressing === 'mic' ? holding : null) : null,
   ];
 }
 

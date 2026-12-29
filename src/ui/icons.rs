@@ -55,6 +55,7 @@ pub const APP: &str = p::APP_WINDOW;
 pub const DROP: &str = p::TRAY;
 pub const LEFT_OUT: &str = p::PROHIBIT;
 pub const SAVE: &str = p::FLOPPY_DISK;
+pub const EXPORT: &str = p::EXPORT;
 pub const PHONE: &str = p::DEVICE_MOBILE;
 pub const DEVICES: &str = p::DEVICES;
 pub const MOVE: &str = p::ARROWS_OUT_CARDINAL;

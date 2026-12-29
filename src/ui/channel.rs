@@ -85,6 +85,8 @@ pub(super) fn clean_voice(ui: &mut Ui, d: &mut Denoise, color: Color32) {
             });
             switch_row(ui, &mut d.cleanup, color, "Extra cleanup");
             caption(ui, "A second pass for what's left of fans and hiss. Your voice can sound a little thinner.");
+            switch_row(ui, &mut d.smooth, color, "Keep my voice smooth");
+            caption(ui, "Fills the short gaps that loud key presses and knocks would tear into your voice. Keys can be faintly heard under a word, but not between words. Your voice arrives 5 ms later.");
             let ui = &mut cols[1];
             slide(ui, "Strength", &mut d.amount, range::PART, color, percent);
             let most = -20.0 * (1.0 - d.amount).max(1e-6).log10();
@@ -313,15 +315,26 @@ impl App {
             CardKey::Voice(_) => "What apps choose as their microphone to use this one.",
             _ => "Your treated voice as a microphone in Windows. Choose it in Discord, OBS and games.",
         };
-        let mut on = card_wanted(c, key);
+        let on = card_wanted(c, key);
+        let mut switched = None;
         card(ui, |ui| {
             heading(ui, icons::CARD, if let CardKey::Return(_) = key { "Its output for a voice changer" } else { "Own sound device" }, hint, if on { color } else { pal().dim }, |ui| {
                 // Channels can't work without theirs.
                 if key == CardKey::Mic {
-                    ui.add_enabled_ui(c.cards.on, |ui| switch(ui, &mut on, color, "Own sound device"));
+                    // No switch: this is no effect, and nobody should turn it
+                    // off while meaning to.
+                    let (label, look) = if on { ("Turn off\u{2026}", Look::Quiet) } else { ("Turn it on", Look::Main) };
+                    if ui.add_enabled_ui(c.cards.on, |ui| button(ui, if on { "" } else { icons::POWER }, label, look)).inner.clicked() {
+                        switched = Some(!on);
+                    }
                 }
             });
             if !on && c.cards.on {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(34.0);
+                    glyph(ui, icons::WARN, 15.0, pal().warn);
+                    ui.label(RichText::new("SiR Mic is turned off, so no app can choose it.").size(13.5).color(pal().warn));
+                });
                 return;
             }
             ui.horizontal(|ui| {
@@ -344,8 +357,8 @@ impl App {
                 });
             }
         });
-        if on != card_wanted(c, key) {
-            c.want_card(key, on);
+        if let Some(on) = switched {
+            self.switch_card(c, key, on);
         }
     }
 
