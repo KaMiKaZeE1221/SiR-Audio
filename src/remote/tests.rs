@@ -224,6 +224,179 @@ fn changes_go_both_ways() {
     }
 }
 
+/// One of every command that changes something, and nothing else.
+const ALL: [&str; 31] = [
+    r#"{"t":"set","id":"c0","k":"boost","v":6}"#,
+    r#"{"t":"set","id":"mic","k":"denoise.cleanup","v":true}"#,
+    r#"{"t":"set","id":"app","k":"theme","v":"Midnight"}"#,
+    r#"{"t":"set","id":"app","k":"tray.minimize","v":true}"#,
+    r#"{"t":"band","id":"c1","n":3,"on":true,"kind":"HighShelf","freq":500,"gain":-4.5,"q":2}"#,
+    r#"{"t":"set","id":"c1","k":"eq.bass","v":3}"#,
+    r#"{"t":"save","id":"c1","v":" Mine\u0007 "}"#,
+    r#"{"t":"name","id":"c0","v":"Shooters"}"#,
+    r#"{"t":"icon","id":"c0","v":"cat"}"#,
+    r#"{"t":"icon","id":"mic","v":"cat"}"#,
+    r#"{"t":"color","id":"master","v":[1,2,3]}"#,
+    r#"{"t":"color","id":"c0","v":[1,2,3]}"#,
+    r#"{"t":"side","id":"c2","v":1}"#,
+    r#"{"t":"app","exe":"SPOTIFY.exe","v":"c0"}"#,
+    r#"{"t":"app","exe":"vlc.exe","v":null}"#,
+    r#"{"t":"rest","v":"c2"}"#,
+    r#"{"t":"device","k":"mic_out","v":null}"#,
+    r#"{"t":"accent","v":[9,8,7]}"#,
+    r#"{"t":"spot","x":2,"y":0}"#,
+    r#"{"t":"screen","v":"two"}"#,
+    r#"{"t":"show"}"#,
+    r#"{"t":"autostart","v":true}"#,
+    r#"{"t":"retake"}"#,
+    r#"{"t":"copy","id":"c1"}"#,
+    r#"{"t":"add"}"#,
+    r#"{"t":"move","id":"c2","to":0}"#,
+    r#"{"t":"remove","id":"c3"}"#,
+    r#"{"t":"reset","id":"c0","k":"volume"}"#,
+    r#"{"t":"reset","id":"app","k":"looks"}"#,
+    r#"{"t":"forget","mic":false,"v":"Mine"}"#,
+    r#"{"t":"unlearn"}"#,
+];
+
+fn put(state: &State, text: &str) -> Result<(), &'static str> {
+    protocol::apply(serde_json::from_str(text).unwrap_or_else(|e| panic!("{text} {e}")), state)
+}
+
+fn known(state: &State) {
+    crate::demo::fill_status(state);
+    state.status.lock().unwrap().screens = vec![("two".into(), "Screen 2".into())];
+}
+
+#[test]
+fn every_setting_can_be_changed() {
+    let state = crate::demo::state();
+    known(&state);
+    let has = |what: &str, f: &dyn Fn(&Config) -> bool| assert!(state.peek(|c| f(c)), "{what}");
+    let before = state.peek(|c| c.params.channels.len());
+    let ok = |i: std::ops::Range<usize>| ALL[i].iter().for_each(|t| assert_eq!(put(&state, t), Ok(()), "{t}"));
+    ok(0..7);
+    has("strip", &|c| c.params.channels[0].strip.boost_db == 6.0 && c.params.mic.denoise.cleanup);
+    has("app", &|c| c.looks.theme == crate::looks::Theme::Midnight && c.minimize_to_tray);
+    has("band", &|c| {
+        let eq = &c.params.channels[1].strip.eq;
+        eq.bands[3] == Band { on: true, kind: BandKind::HighShelf, freq: 500.0, gain: -4.5, q: 2.0 } && eq.bass == 3.0 && eq.preset == "Mine"
+    });
+    has("preset", &|c| c.presets.last().unwrap().name == "Mine" && c.presets.last().unwrap().eq == c.params.channels[1].strip.eq);
+    ok(7..23);
+    has("marks", &|c| {
+        let p = &c.params;
+        p.channels[0].name == "Shooters" && p.channels[0].icon == "cat" && p.channels[0].color == [1, 2, 3] && p.mic_mark.icon.as_deref() == Some("cat") && p.master_mark.color == Some([1, 2, 3]) && p.channels[2].side == Side::Right
+    });
+    has("apps", &|c| c.rules["spotify.exe"] == Some(0) && c.rules["vlc.exe"].is_none() && c.catch_all == Some(2) && c.devices.mic_out.is_none());
+    has("pop-up", &|c| c.popup.spot == crate::config::Spot::At(2, 0) && c.popup.screen.as_deref() == Some("two") && c.looks.accent == Some([9, 8, 7]));
+    assert!(matches!(state.asks.lock().unwrap()[..], [crate::config::Ask::ShowPopup, crate::config::Ask::Autostart(true)]));
+    assert!(state.retake.load(std::sync::atomic::Ordering::Relaxed));
+    ok(23..27);
+    has("channels", &|c| c.params.channels.len() == before + 1 && c.params.channels[0].id == 2 && c.params.channel(3).is_none());
+    ok(27..31);
+    has("back", &|c| c.params.channel(0).unwrap().strip.boost_db == 0.0 && c.looks == Default::default() && c.presets.iter().all(|p| p.name != "Mine") && c.rules.is_empty());
+}
+
+#[test]
+fn a_reset_keeps_volumes_and_switches() {
+    let state = crate::demo::state();
+    known(&state);
+    state.edit(|c| {
+        c.params.channels[0].strip = Strip { monitor: Fader { level: 0.2, mute: true }, stream: Fader { level: 0.3, mute: false }, boost_db: 5.0, ..Default::default() };
+        c.params.channels[0].strip.compressor.on = true;
+        c.params.channels[0].strip.compressor.amount = 0.9;
+        c.params.mic.gain_db = 7.0;
+        c.params.mic.gate.on = true;
+        c.params.mic.out.level = 0.4;
+    });
+    put(&state, r#"{"t":"reset","id":"c0","k":"compressor"}"#).unwrap();
+    state.peek(|c| assert!(c.params.channels[0].strip.compressor.on && c.params.channels[0].strip.compressor.amount == Strip::default().compressor.amount));
+    put(&state, r#"{"t":"reset","id":"c0","k":"all"}"#).unwrap();
+    put(&state, r#"{"t":"reset","id":"mic","k":"all"}"#).unwrap();
+    state.peek(|c| {
+        let s = &c.params.channels[0].strip;
+        assert!(s.monitor == Fader { level: 0.2, mute: true } && s.stream.level == 0.3 && s.boost_db == 0.0 && !s.compressor.on);
+        assert!(c.params.mic.gain_db == 7.0 && c.params.mic.out.level == 0.4 && c.params.mic.gate == Mic::default().gate);
+    });
+}
+
+#[test]
+fn what_is_unknown_or_out_of_range_changes_nothing() {
+    let state = crate::demo::state();
+    known(&state);
+    // Brought into range.
+    for t in [r#"{"t":"set","id":"c0","k":"boost","v":1e30}"#, r#"{"t":"set","id":"app","k":"popup.seconds","v":-5}"#, r#"{"t":"band","id":"c0","n":0,"on":true,"kind":"Peak","freq":1,"gain":99,"q":0}"#] {
+        put(&state, t).unwrap();
+    }
+    state.peek(|c| {
+        let b = c.params.channels[0].strip.eq.bands[0];
+        assert!(c.params.channels[0].strip.boost_db == 12.0 && c.popup.seconds == 0.5 && (b.freq, b.gain, b.q) == (20.0, 18.0, 0.2));
+    });
+    let before = state.get();
+    for t in [
+        r#"{"t":"set","id":"c0","k":"no.such","v":1}"#, r#"{"t":"set","id":"c99","k":"boost","v":1}"#, r#"{"t":"set","id":"app","k":"boost","v":1}"#, r#"{"t":"set","id":"app","k":"theme","v":"Neon"}"#, r#"{"t":"set","id":"mic","k":"gate.on","v":"yes"}"#,
+        r#"{"t":"set","id":"app","k":"dashboard","v":false}"#, r#"{"t":"set","id":"app","k":"cards.on","v":false}"#, r#"{"t":"set","id":"app","k":"port","v":1}"#,
+        r#"{"t":"reset","id":"c0","k":"x"}"#, r#"{"t":"reset","id":"app","k":"all"}"#, r#"{"t":"reset","id":"c99","k":"all"}"#,
+        r#"{"t":"band","id":"c0","n":10,"on":true,"kind":"Peak","freq":100,"gain":1,"q":1}"#, r#"{"t":"band","id":"app","n":0,"on":true,"kind":"Peak","freq":100,"gain":1,"q":1}"#,
+        r#"{"t":"save","id":"app","v":"x"}"#, r#"{"t":"save","id":"c0","v":"\u0000 "}"#, r#"{"t":"name","id":"c0","v":"   "}"#, r#"{"t":"name","id":"mic","v":"x"}"#,
+        r#"{"t":"icon","id":"c0","v":"../cat"}"#, r#"{"t":"icon","id":"c0","v":null}"#, r#"{"t":"color","id":"c0","v":null}"#, r#"{"t":"side","id":"c0","v":2}"#, r#"{"t":"side","id":"mic","v":1}"#,
+        r#"{"t":"app","exe":"never-seen.exe","v":"c0"}"#, r#"{"t":"app","exe":"vlc.exe","v":"c99"}"#, r#"{"t":"app","exe":"vlc.exe","v":"mic"}"#, r#"{"t":"rest","v":"app"}"#,
+        r#"{"t":"device","k":"output","v":null}"#, r#"{"t":"device","k":"output","v":"made-up"}"#, r#"{"t":"device","k":"mic","v":"made-up"}"#,
+        r#"{"t":"spot","x":3,"y":0}"#, r#"{"t":"screen","v":"nine"}"#, r#"{"t":"copy","id":"mic"}"#, r#"{"t":"move","id":"c99","to":0}"#, r#"{"t":"remove","id":"c99"}"#, r#"{"t":"remove","id":"mic"}"#,
+    ] {
+        let _ = put(&state, t);
+        assert!(state.get() == before, "{t}");
+    }
+    // A long name is cut, and channels have an end.
+    put(&state, &format!(r#"{{"t":"name","id":"c0","v":"{}"}}"#, "ü".repeat(60))).unwrap();
+    assert_eq!(state.peek(|c| c.params.channels[0].name.chars().count()), 32);
+    let refused = (0..60).find_map(|_| put(&state, r#"{"t":"add"}"#).err()).unwrap();
+    assert!(refused.contains("48") && state.peek(|c| c.params.channels.len()) == 48);
+}
+
+/// Picking the same device twice would make it howl or go silent.
+#[test]
+fn a_device_that_would_silence_the_mixer_is_refused() {
+    let state = crate::demo::state();
+    known(&state);
+    let id = state.edit(|c| {
+        c.cards.on = false;
+        c.devices.stream_out.as_ref().map(|d| d.id.clone())
+    });
+    let (Some(id), None) = (id, state.peek(|c| c.device_problem(false))) else { panic!("the demo should have a stream device and no problem") };
+    let before = state.get();
+    let text = serde_json::json!({ "t": "device", "k": "output", "v": id }).to_string();
+    assert!(!put(&state, &text).unwrap_err().is_empty());
+    assert!(state.get() == before);
+}
+
+#[test]
+fn settings_arrive_when_they_change_and_only_then() {
+    let r = Rig::new();
+    let mut a = r.open(&r.token());
+    next(&mut a, "state").unwrap();
+    let mut first = std::collections::HashMap::new();
+    while !["app", "mic", "c0", "c1"].iter().all(|id| first.contains_key(*id)) {
+        let p = next(&mut a, "part").unwrap();
+        first.insert(p["id"].as_str().unwrap().to_string(), p["v"].clone());
+    }
+    assert!(first["c0"]["bands"].as_array().unwrap().len() == 10 && first["app"]["theme"] == "Charcoal");
+    r.state.edit(|c| c.params.mic.compressor.amount = 0.123);
+    loop {
+        let p = next(&mut a, "part").unwrap();
+        if p["id"] == "mic" {
+            assert_eq!(p["v"]["compressor.amount"], 0.123);
+            break;
+        }
+        assert!(!p["id"].as_str().unwrap().starts_with('c') || !first.contains_key(p["id"].as_str().unwrap()), "{} came again", p["id"]);
+    }
+    // Why something didn't work.
+    r.state.edit(|c| while c.params.add_channel().is_some() {});
+    say(&mut a, r#"{"t":"add"}"#);
+    assert!(next(&mut a, "no").unwrap()["why"].as_str().unwrap().contains("48"));
+}
+
 #[test]
 fn a_viewer_sees_but_cannot_touch() {
     let r = Rig::new();
@@ -235,10 +408,12 @@ fn a_viewer_sees_but_cannot_touch() {
     let before = r.state.get();
     say(&mut ws, r#"{"t":"level","id":"c0","v":0.01}"#);
     say(&mut ws, r#"{"t":"run","v":false}"#);
+    ALL.iter().for_each(|t| say(&mut ws, t));
     // Its own pages are still its own.
     say(&mut ws, r#"{"t":"layout","v":{"pages":[]}}"#);
     wait("layout kept", || r.state.remote.devices()[0].0.layout.is_object());
     assert!(r.state.get() == before);
+    assert!(r.state.asks.lock().unwrap().is_empty() && !r.state.retake.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 #[test]
@@ -270,7 +445,7 @@ fn nonsense_ends_the_conversation_and_changes_nothing() {
     let before = r.state.get();
     let long = format!(r#"{{"t":"noise","v":"{}"}}"#, "x".repeat(2000));
     let huge = format!(r#"{{"t":"layout","v":{{"a":"{}"}}}}"#, "x".repeat(100_000));
-    for text in ["", "hello", "[]", r#"{"t":"delete"}"#, r#"{"t":"level","id":"c0"}"#, r#"{"t":"level","id":"../x","v":1}"#, r#"{"t":"mute","id":"c0","v":true,"cmd":"calc"}"#, r#"{"t":"level","id":"c0","v":1e999}"#, r#"{"t":"layout","v":7}"#, &long, &huge] {
+    for text in ["", "hello", "[]", r#"{"t":"delete"}"#, r#"{"t":"level","id":"c0"}"#, r#"{"t":"level","id":"../x","v":1}"#, r#"{"t":"mute","id":"c0","v":true,"cmd":"calc"}"#, r#"{"t":"level","id":"c0","v":1e999}"#, r#"{"t":"layout","v":7}"#, r#"{"t":"set","id":"c0","k":"boost"}"#, r#"{"t":"set","id":"home","k":"boost","v":1}"#, r#"{"t":"band","id":"c0","n":-1,"on":true,"kind":"Peak","freq":1,"gain":1,"q":1}"#, r#"{"t":"device","k":"driver","v":"x"}"#, r#"{"t":"spot","x":-1,"y":0}"#, r#"{"t":"color","id":"c0","v":[1,2,999]}"#, r#"{"t":"show","v":1}"#, &long, &huge] {
         let mut ws = r.open(&token);
         let _ = ws.send(Message::text(text));
         assert!(next(&mut ws, "never").is_none(), "{:.40}", text);

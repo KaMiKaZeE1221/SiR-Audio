@@ -154,13 +154,13 @@ impl EqView {
             });
             ui.label(RichText::new("Frequency").color(pal().dim));
             let speed = b.freq * 0.005;
-            ui.add(DragValue::new(&mut b.freq).range(20.0..=20_000.0).speed(speed).custom_formatter(|v, _| hz(v as f32)).custom_parser(parse_hz).update_while_editing(false));
+            ui.add(DragValue::new(&mut b.freq).range(range::FREQ).speed(speed).custom_formatter(|v, _| hz(v as f32)).custom_parser(parse_hz).update_while_editing(false));
             ui.add_enabled_ui(b.kind.has_gain(), |ui| {
                 ui.label(RichText::new("Gain").color(pal().dim));
-                ui.add(DragValue::new(&mut b.gain).range(-RANGE..=RANGE).update_while_editing(false).speed(0.1).fixed_decimals(1).suffix(" dB"));
+                ui.add(DragValue::new(&mut b.gain).range(range::BAND).update_while_editing(false).speed(0.1).fixed_decimals(1).suffix(" dB"));
             });
             ui.label(RichText::new("Width (Q)").color(pal().dim));
-            ui.add(DragValue::new(&mut b.q).range(0.2..=12.0).update_while_editing(false).speed(0.02).fixed_decimals(2));
+            ui.add(DragValue::new(&mut b.q).range(range::WIDTH).update_while_editing(false).speed(0.02).fixed_decimals(2));
         });
         if eq.bands != before {
             eq.preset = "Custom".into();

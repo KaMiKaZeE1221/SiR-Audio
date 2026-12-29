@@ -218,6 +218,7 @@ fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" => ("text/html; charset=utf-8", include_bytes!("page/index.html")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("page/app.js")),
+        "/panel.js" => ("text/javascript; charset=utf-8", include_bytes!("page/panel.js")),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("page/app.css")),
         "/manifest.json" => ("application/manifest+json", include_bytes!("page/manifest.json")),
         "/icon.png" => ("image/png", include_bytes!("../../assets/icon/icon-256.png")),
@@ -353,6 +354,8 @@ impl Visit<'_> {
         // Since when the other side hasn't taken what was sent.
         let mut stuck: Option<Instant> = None;
         let mut me = (device.name.clone(), device.view_only);
+        let mut parts: HashMap<String, Arc<str>> = HashMap::new();
+        let mut refused: Option<&str> = None;
         let mut first = Some(protocol::hello(&device).to_string());
         let why = 'talk: loop {
             if self.stop.load(Relaxed) {
@@ -368,11 +371,11 @@ impl Visit<'_> {
                             break 'talk "it sent too much";
                         }
                         match m {
-                            Message::Text(t) => {
-                                if !self.obey(&t, &device.id) {
-                                    break 'talk "it sent something unknown";
-                                }
-                            }
+                            Message::Text(t) => match self.obey(&t, &device.id) {
+                                Err(()) => break 'talk "it sent something unknown",
+                                Ok("") => {}
+                                Ok(why) => refused = Some(why),
+                            },
                             Message::Binary(_) => break 'talk "it sent something unknown",
                             Message::Close(_) => break 'talk "it left",
                             _ => {}
@@ -408,12 +411,20 @@ impl Visit<'_> {
                     _ => {}
                 }
                 if clear {
-                    let (now, meters) = remote.cache.lock().unwrap().look(self.state);
-                    if now != told {
-                        send.push(now.to_string());
-                        told = now;
+                    let news = remote.cache.lock().unwrap().look(self.state);
+                    if news.state != told {
+                        send.push(news.state.to_string());
+                        told = news.state;
                     }
-                    send.push(meters.to_string());
+                    parts.retain(|id, _| news.parts.iter().any(|p| p.0 == *id));
+                    for (id, text) in news.parts {
+                        if parts.get(&id) != Some(&text) {
+                            send.push(text.to_string());
+                            parts.insert(id, text);
+                        }
+                    }
+                    send.extend(refused.take().map(|why| serde_json::json!({ "t": "no", "why": why }).to_string()));
+                    send.push(news.meters.to_string());
                 }
                 for text in send {
                     match ws.send(Message::text(text)) {
@@ -435,23 +446,24 @@ impl Visit<'_> {
         Ok(())
     }
 
-    /// False for anything the page would never send.
-    fn obey(&self, text: &str, id: &str) -> bool {
-        let Ok(cmd) = serde_json::from_str::<Command>(text) else { return false };
+    /// An error for anything the page would never send, or else why it couldn't
+    /// be done, if there is something to say.
+    fn obey(&self, text: &str, id: &str) -> Result<&'static str, ()> {
+        let cmd = serde_json::from_str::<Command>(text).map_err(drop)?;
         let remote = &self.state.remote;
         if let Command::Layout { v } = cmd {
             if v.is_object() || v.is_null() {
                 remote.with(id, |d| d.layout = v);
-                return true;
+                return Ok("");
             }
-            return false;
+            return Err(());
         }
         if text.len() > COMMAND {
-            return false;
+            return Err(());
         }
         if remote.device(id).is_some_and(|d| !d.view_only) {
-            protocol::apply(cmd, self.state);
+            return Ok(protocol::apply(cmd, self.state).err().unwrap_or(""));
         }
-        true
+        Ok("")
     }
 }

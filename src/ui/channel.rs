@@ -9,7 +9,7 @@ fn columns(ui: &Ui) -> usize {
 fn noise<'a>(t: &'a mut Toggle, hint: &'a str, color: Color32) -> Card<'a> {
     Box::new(move |ui| {
         feature(ui, icons::DENOISE, "AI noise cancellation", hint, &mut t.on, color, |ui| {
-            slide(ui, "Strength", &mut t.amount, 0.0..=1.0, color, percent);
+            slide(ui, "Strength", &mut t.amount, range::PART, color, percent);
         })
     })
 }
@@ -17,7 +17,7 @@ fn noise<'a>(t: &'a mut Toggle, hint: &'a str, color: Color32) -> Card<'a> {
 fn compressor<'a>(t: &'a mut Toggle, color: Color32) -> Card<'a> {
     Box::new(move |ui| {
         feature(ui, icons::COMPRESS, "Compressor", "Evens out shouting and whispering.", &mut t.on, color, |ui| {
-            slide(ui, "Strength", &mut t.amount, 0.0..=1.0, color, percent);
+            slide(ui, "Strength", &mut t.amount, range::PART, color, percent);
         })
     })
 }
@@ -38,11 +38,11 @@ fn gate<'a>(g: &'a mut Gate, live: Option<(f32, bool)>, color: Color32) -> Card<
         let (attack, hold, release) = (&mut g.attack_ms, &mut g.hold_ms, &mut g.release_ms);
         feature(ui, icons::GATE, "Noise gate", "Goes silent below a certain loudness. Also shuts out quieter voices in the room, which the AI keeps.", &mut g.on, color, |ui| {
             switch_row(ui, auto, color, "Find the level by itself");
-            ui.add_enabled_ui(!*auto, |ui| slide(ui, "Opens at", threshold, -80.0..=0.0, color, |v| format!("{v:.0} dB")));
+            ui.add_enabled_ui(!*auto, |ui| slide(ui, "Opens at", threshold, range::OPENS_AT, color, |v| format!("{v:.0} dB")));
             let ms = |v: f32| format!("{v:.0} ms");
-            slide(ui, "Attack", attack, 1.0..=50.0, color, ms);
-            slide(ui, "Hold", hold, 0.0..=1000.0, color, ms);
-            slide(ui, "Release", release, 10.0..=1000.0, color, ms);
+            slide(ui, "Attack", attack, range::ATTACK, color, ms);
+            slide(ui, "Hold", hold, range::HOLD, color, ms);
+            slide(ui, "Release", release, range::RELEASE, color, ms);
             if let Some((level, open)) = live {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                 let t = ((level + 80.0) / 80.0).clamp(0.0, 1.0);
@@ -86,12 +86,12 @@ fn clean_voice(ui: &mut Ui, d: &mut Denoise, color: Color32) {
             switch_row(ui, &mut d.cleanup, color, "Extra cleanup");
             caption(ui, "A second pass for what's left of fans and hiss. Your voice can sound a little thinner.");
             let ui = &mut cols[1];
-            slide(ui, "Strength", &mut d.amount, 0.0..=1.0, color, percent);
+            slide(ui, "Strength", &mut d.amount, range::PART, color, percent);
             let most = -20.0 * (1.0 - d.amount).max(1e-6).log10();
             caption(ui, &if d.amount >= 0.995 { "No limit: nothing of the original sound is mixed back in.".to_string() } else { format!("Noise gets at most {most:.0} dB quieter, because some of the original sound stays in.") });
-            slide(ui, "Voice detection", &mut d.voice, 0.0..=1.0, color, |v| if v < 0.005 { "Off".into() } else { percent(v) });
+            slide(ui, "Voice detection", &mut d.voice, range::PART, color, |v| if v < 0.005 { "Off".into() } else { percent(v) });
             caption(ui, "Closes the mic while nobody speaks. Higher is stricter; too high cuts off quiet words.");
-            ui.add_enabled_ui(d.voice >= 0.005, |ui| slide(ui, "Stay open for", &mut d.hold_ms, 50.0..=1500.0, color, |v| format!("{v:.0} ms")));
+            ui.add_enabled_ui(d.voice >= 0.005, |ui| slide(ui, "Stay open for", &mut d.hold_ms, range::STAY_OPEN, color, |v| format!("{v:.0} ms")));
         });
     });
     d.on = on;
@@ -199,9 +199,9 @@ impl App {
         ui.spacing_mut().item_spacing.x = 28.0;
         ui.columns(3, |cols| {
             cols.iter_mut().for_each(|c| c.spacing_mut().item_spacing.x = 8.0);
-            slide(&mut cols[0], "Bass", &mut eq.bass, -12.0..=12.0, color, decibels);
-            slide(&mut cols[1], "Voice", &mut eq.voice, -12.0..=12.0, color, decibels);
-            slide(&mut cols[2], "Treble", &mut eq.treble, -12.0..=12.0, color, decibels);
+            slide(&mut cols[0], "Bass", &mut eq.bass, range::QUICK, color, decibels);
+            slide(&mut cols[1], "Voice", &mut eq.voice, range::QUICK, color, decibels);
+            slide(&mut cols[2], "Treble", &mut eq.treble, range::QUICK, color, decibels);
         });
         if before != (eq.bass, eq.voice, eq.treble) {
             eq.preset = "Custom".into();
@@ -225,13 +225,13 @@ impl App {
                     }
                 });
                 ui.add_space(2.0);
-                slide(ui, "Volume", &mut level.level, 0.0..=1.0, color, percent);
-                slide(ui, "Boost", boost, 0.0..=12.0, color, decibels);
+                slide(ui, "Volume", &mut level.level, range::PART, color, percent);
+                slide(ui, "Boost", boost, range::BOOST, color, decibels);
             }),
             Box::new(move |ui| {
                 feature(ui, icons::SPATIAL, "Spatial audio", "Surround sound for headphones.", &mut sp.on, color, |ui| {
-                    slide(ui, "Immersion", &mut sp.immersion, 0.0..=1.0, color, percent);
-                    slide(ui, "Distance", &mut sp.distance, 0.0..=1.0, color, percent);
+                    slide(ui, "Immersion", &mut sp.immersion, range::PART, color, percent);
+                    slide(ui, "Distance", &mut sp.distance, range::PART, color, percent);
                 })
             }),
             smart(&mut s.smart, color),
@@ -312,19 +312,19 @@ impl App {
                 heading(ui, icons::MIC, "Input", "The microphone you speak into.", color, |_| {});
                 let w = ui.available_width();
                 device_pick(ui, w, Pick { glyph: icons::MIC, title: None, none: "None" }, mic, &status.inputs);
-                slide(ui, "Gain", gain, -20.0..=20.0, color, decibels);
+                slide(ui, "Gain", gain, range::GAIN, color, decibels);
             }),
             Box::new(move |ui| {
                 heading(ui, icons::SEND, "Send to apps", "Only needed without SiR Mic: a virtual cable that apps use as their microphone.", color, |_| {});
                 let w = ui.available_width();
                 device_pick(ui, w, Pick { glyph: icons::SEND, title: None, none: "Not sent" }, mic_out, &status.outputs);
-                slide(ui, "Volume", &mut out.level, 0.0..=1.0, color, percent);
+                slide(ui, "Volume", &mut out.level, range::PART, color, percent);
             }),
             Box::new(move |ui| {
                 heading(ui, icons::REDUCE, "Noise reduction", "Older and simpler than AI noise cancellation. Rarely needed next to it.", color, |_| {});
                 for (t, label) in [(background, "Fans and hum"), (impact, "Keyboard and mouse clicks")] {
                     switch_row(ui, &mut t.on, color, label);
-                    ui.add_enabled_ui(t.on, |ui| slide(ui, "Strength", &mut t.amount, 0.0..=1.0, color, percent));
+                    ui.add_enabled_ui(t.on, |ui| slide(ui, "Strength", &mut t.amount, range::PART, color, percent));
                 }
             }),
             gate(&mut m.gate, Some(live), color),
@@ -332,7 +332,7 @@ impl App {
             smart(&mut m.smart, color),
             Box::new(move |ui| {
                 feature(ui, icons::EAR, "Hear yourself", "Plays your voice in your headphones.", &mut sidetone.on, color, |ui| {
-                    slide(ui, "Volume", &mut sidetone.amount, 0.0..=1.0, color, percent);
+                    slide(ui, "Volume", &mut sidetone.amount, range::PART, color, percent);
                 });
             }),
         ]);

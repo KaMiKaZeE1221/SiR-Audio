@@ -350,8 +350,8 @@ impl eframe::App for App {
     /// Also called while the window can't be seen.
     fn logic(&mut self, _ctx: &Context, _: &mut eframe::Frame) {
         #[cfg(windows)]
-        if _ctx.input(|i| i.viewport().close_requested()) && self.state.peek(|c| c.close_to_tray) {
-            crate::win::system::stay_in_tray(_ctx.input(|i| i.viewport().clone()));
+        if _ctx.input(|i| i.viewport().close_requested()) {
+            crate::win::system::closing(_ctx.input(|i| i.viewport().clone()), self.state.peek(|c| c.close_to_tray));
         }
     }
 
@@ -615,9 +615,10 @@ mod tests {
     #[test]
     fn a_place_for_the_volume_display_can_be_chosen() {
         let mut w = Window::new(4, vec2(1240.0, 800.0));
-        w.app.page = Page::Settings(Tab::Shortcuts);
+        w.size.y = 1700.0;
+        w.app.page = Page::Settings(Tab::Appearance);
         (0..3).for_each(|_| w.frame(vec![]));
-        w.click(pos2(437.0, 626.0));
+        w.click(pos2(437.0, 1350.0));
         assert_eq!(w.state.peek(|c| c.popup.spot), Spot::At(2, 0));
         // Kept with the settings, and older settings get the usual place.
         let c: Config = serde_json::from_str(&serde_json::to_string(&w.state.get()).unwrap()).unwrap();

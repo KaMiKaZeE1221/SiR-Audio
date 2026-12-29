@@ -13,5 +13,6 @@ pub mod routing;
 pub mod steady;
 pub mod ui;
 pub mod update;
+pub mod window;
 #[cfg(windows)]
 pub mod win;

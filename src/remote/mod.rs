@@ -1,6 +1,7 @@
 //! The dashboard: a small web server, so that a phone or tablet in the same home
 //! network can be a remote control. It has threads of its own and never waits for
 //! or holds up the audio threads.
+mod catalog;
 pub mod protocol;
 mod server;
 

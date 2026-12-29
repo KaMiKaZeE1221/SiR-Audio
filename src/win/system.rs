@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -21,6 +22,9 @@ static TRAY: AtomicBool = AtomicBool::new(false);
 static AWAY: AtomicBool = AtomicBool::new(false);
 /// Asks for the window to be opened again.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// The minimize button goes to the tray. Kept here because the window may not
+/// wait for the settings while it answers Windows.
+static LOWER: AtomicBool = AtomicBool::new(false);
 static VIEW: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
 static SEAT: Mutex<Option<Seat>> = Mutex::new(None);
 
@@ -42,8 +46,15 @@ pub fn repaint() {
     }
 }
 
-/// Called when the window is about to close for good.
-pub fn stay_in_tray(now: eframe::egui::ViewportInfo) {
+/// Called when the window is about to close for good. `keep` is whether closing
+/// it goes to the tray; minimizing may have decided that already.
+pub fn closing(now: eframe::egui::ViewportInfo, keep: bool) {
+    if keep || AWAY.load(Relaxed) {
+        stay_in_tray(now);
+    }
+}
+
+fn stay_in_tray(now: eframe::egui::ViewportInfo) {
     if TRAY.load(Relaxed) {
         let maximized = now.maximized == Some(true);
         // Of a maximized window only the screen is worth remembering.
@@ -94,6 +105,38 @@ pub fn wait_in_tray() -> bool {
     true
 }
 
+/// For starting without a window at all: true once there is a tray icon to
+/// open it from. Then `wait_in_tray` comes next.
+pub fn begin_in_tray() -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !TRAY.load(Relaxed) {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    AWAY.store(true, Relaxed);
+    true
+}
+
+/// Sees the minimize button before the window does. Closing to the tray is the
+/// same way the X takes, so there is only one way to go wrong.
+unsafe extern "system" fn on_message(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    // Windows uses the lowest four bits for itself.
+    if msg == WM_SYSCOMMAND && w.0 & 0xFFF0 == SC_MINIMIZE as usize && LOWER.load(Relaxed) && TRAY.load(Relaxed) {
+        AWAY.store(true, Relaxed);
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    DefSubclassProc(h, msg, w, l)
+}
+
+/// On its way to the tray, or there. For the test of just that.
+#[doc(hidden)]
+pub fn away() -> bool {
+    AWAY.load(Relaxed)
+}
+
 /// Brings the window forward, or opens it again.
 fn show() {
     match window() {
@@ -120,10 +163,23 @@ fn show_window(h: HWND) {
     }
 }
 
+static FAMILY: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+
+/// Keeps a test copy apart from the one the user has open.
+#[doc(hidden)]
+pub fn call_it(name: &'static str) {
+    let _ = FAMILY.set(name);
+}
+
+/// What copies of the app know each other by.
+fn known_as(what: &str) -> HSTRING {
+    HSTRING::from(format!("Local\\{}{what}", FAMILY.get().unwrap_or(&"SiRAudio")))
+}
+
 /// True if no other copy is running. The claim lasts until this process ends.
 fn claim() -> bool {
     unsafe {
-        let Ok(made) = CreateMutexW(None, false, w!("Local\\SiRAudioMixer")) else { return false };
+        let Ok(made) = CreateMutexW(None, false, &known_as("Mixer")) else { return false };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(made);
             return false;
@@ -132,20 +188,20 @@ fn claim() -> bool {
     true
 }
 
-const QUIT: windows::core::PCWSTR = w!("Local\\SiRAudioQuit");
-const SHOW: windows::core::PCWSTR = w!("Local\\SiRAudioShow");
+const QUIT: &str = "Quit";
+const SHOW: &str = "Show";
 
 /// Lets `--restore` end this copy the same way the tray's Quit does. Closing the
 /// window isn't enough, because that may only hide it.
 pub fn listen_for_quit(state: Arc<State>) {
     std::thread::spawn(|| unsafe {
-        let Ok(event) = CreateEventW(None, false, false, SHOW) else { return };
+        let Ok(event) = CreateEventW(None, false, false, &known_as(SHOW)) else { return };
         while WaitForSingleObject(event, INFINITE).0 == 0 {
             show();
         }
     });
     std::thread::spawn(move || unsafe {
-        let Ok(event) = CreateEventW(None, false, false, QUIT) else { return };
+        let Ok(event) = CreateEventW(None, false, false, &known_as(QUIT)) else { return };
         if WaitForSingleObject(event, INFINITE).0 == 0 {
             super::runtime::shut_down(&state);
             std::process::exit(0);
@@ -164,7 +220,7 @@ pub fn restore() -> i32 {
             return 1;
         }
         unsafe {
-            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, QUIT) {
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &known_as(QUIT)) {
                 let _ = SetEvent(event);
                 let _ = CloseHandle(event);
             }
@@ -182,29 +238,46 @@ pub fn claim_single_instance() -> bool {
     if claim() {
         return true;
     }
-    unsafe {
-        if let Ok(h) = FindWindowW(None, w!("SiR Audio")) {
-            show_window(h);
-        } else if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, SHOW) {
-            // The other copy may put its window in front.
-            let _ = AllowSetForegroundWindow(ASFW_ANY);
-            let _ = SetEvent(event);
-            let _ = CloseHandle(event);
+    // It may only just have started, and not be listening yet.
+    for _ in 0..50 {
+        unsafe {
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &known_as(SHOW)) {
+                // The other copy may put its window in front.
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = SetEvent(event);
+                let _ = CloseHandle(event);
+                break;
+            }
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
     false
 }
 
-pub fn attach_window(cc: &eframe::CreationContext<'_>, state: Arc<State>) {
+/// Starts what works without a window: tray icon, shortcuts, volume display.
+pub fn begin(state: Arc<State>) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    LOWER.store(state.peek(|c| c.minimize_to_tray), Relaxed);
+    ONCE.call_once(|| drop(std::thread::spawn(move || desktop(state))));
+}
+
+/// `lowered` is for a window that starts minimized.
+pub fn attach_window(cc: &eframe::CreationContext<'_>, lowered: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = cc.window_handle() else { return };
     if let RawWindowHandle::Win32(h) = handle.as_raw() {
-        static ONCE: std::sync::Once = std::sync::Once::new();
         *VIEW.lock().unwrap() = Some(cc.egui_ctx.clone());
         WINDOW.store(h.hwnd.get(), Relaxed);
         // Asked for while it was opening: that has just been done.
         OPEN.store(false, Relaxed);
-        ONCE.call_once(|| drop(std::thread::spawn(move || desktop(state))));
+        let h = HWND(h.hwnd.get() as *mut _);
+        unsafe {
+            let _ = SetWindowSubclass(h, Some(on_message), 1, 0);
+            if lowered {
+                // Before the first picture, so that nothing flashes up.
+                let _ = ShowWindow(h, SW_SHOWMINNOACTIVE);
+            }
+        }
     }
 }
 
@@ -220,7 +293,27 @@ fn desktop(state: Arc<State>) {
     let mut ears = super::keys::Ears::new();
     state.status.lock().unwrap().hears_keys = ears.is_some();
     let mut was_muted = false;
+    let mut looked: Option<Instant> = None;
     loop {
+        LOWER.store(state.peek(|c| c.minimize_to_tray), Relaxed);
+        // For the dashboard, which can't ask Windows by itself.
+        let asked = std::mem::take(&mut *state.asks.lock().unwrap());
+        if !asked.is_empty() {
+            looked = None;
+        }
+        for ask in asked {
+            match ask {
+                Ask::Autostart(on) => set_autostart(on),
+                Ask::ShowPopup => super::osd::preview(),
+            }
+        }
+        if state.peek(|c| c.dashboard.on) && looked.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            looked = Some(Instant::now());
+            let screens = super::osd::screens().into_iter().map(|s| (s.id, s.label)).collect();
+            let auto = autostart();
+            let mut s = state.status.lock().unwrap();
+            (s.screens, s.autostart) = (screens, auto);
+        }
         keys.update(&state);
         if let Some(e) = &mut ears {
             for action in e.update(&state) {
@@ -473,6 +566,17 @@ mod tests {
             asked.join().unwrap();
             assert_eq!(take_seat(ViewportBuilder::default()).inner_size, Some(vec2(1100.0, 700.0)));
         }
+        // Minimizing goes there even if closing doesn't.
+        AWAY.store(true, Relaxed);
+        closing(info.clone(), false);
+        OPEN.store(true, Relaxed);
+        assert!(wait_in_tray());
+        closing(info.clone(), false);
+        assert!(!wait_in_tray());
+        // Starting there.
+        assert!(begin_in_tray());
+        show();
+        assert!(wait_in_tray());
         // Quit from the tray's menu, or closing without going there.
         assert!(!wait_in_tray());
         TRAY.store(false, Relaxed);

@@ -211,6 +211,7 @@ impl eframe::App for Camera {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let folder = args.first().expect("a folder for the pictures").clone();
+    std::fs::create_dir_all(&folder).expect("a folder for the pictures");
     let mut left = shots();
     left.retain(|s| args.len() < 2 || args[1..].iter().any(|a| s.name.contains(a.as_str())));
     left.reverse();

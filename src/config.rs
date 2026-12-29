@@ -284,6 +284,10 @@ pub struct Config {
     /// Look for a new version now and then.
     pub check_updates: bool,
     pub close_to_tray: bool,
+    /// The minimize button goes to the tray instead of the taskbar.
+    pub minimize_to_tray: bool,
+    /// Start in the tray or the taskbar, whichever minimizing goes to.
+    pub start_minimized: bool,
     pub undo: Option<Undo>,
     pub cards: CardSettings,
     pub logging: Level,
@@ -313,6 +317,8 @@ impl Default for Config {
             popup: VolumePopup::default(),
             check_updates: true,
             close_to_tray: true,
+            minimize_to_tray: false,
+            start_minimized: false,
             undo: None,
             cards: CardSettings::default(),
             logging: Level::default(),
@@ -401,9 +407,18 @@ impl Config {
         if self.params != before.params {
             window.params = self.params.clone();
         }
-        if window.devices == before.devices {
-            window.devices = self.devices.clone();
+        // A phone may have changed something else in the same moment.
+        macro_rules! untouched {
+            ($($($part:ident).+),+ $(,)?) => {
+                $(if window.$($part).+ == before.$($part).+ {
+                    window.$($part).+ = self.$($part).+.clone();
+                })+
+            };
         }
+        untouched!(
+            devices, guessed, running, rules, catch_all, presets, hotkeys, show_volume, popup, check_updates, close_to_tray, minimize_to_tray,
+            start_minimized, cards.on, cards.mic, cards.stream, cards.take_defaults, cards.chosen, logging, lost_keys, looks, dashboard,
+        );
         *self = window;
     }
 
@@ -588,6 +603,17 @@ pub struct Status {
     /// directly. That way the number pad can be told from the other digits.
     pub pressed: Option<Hotkey>,
     pub hears_keys: bool,
+    /// For the dashboard: connected screens as id and name, and whether the app
+    /// starts with Windows.
+    pub screens: Vec<(String, String)>,
+    pub autostart: bool,
+}
+
+/// What the dashboard wants from Windows. Done by the thread that has the tray.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Autostart(bool),
+    ShowPopup,
 }
 
 struct Inner {
@@ -606,6 +632,7 @@ pub struct State {
     pub edits: AtomicU32,
     /// Asks for the Windows defaults to be taken again.
     pub retake: AtomicBool,
+    pub asks: Mutex<Vec<Ask>>,
     pub remote: crate::remote::Remote,
     pub updates: crate::update::Updates,
     path: Option<PathBuf>,
@@ -622,6 +649,7 @@ impl State {
             choosing_keys: AtomicBool::new(false),
             edits: AtomicU32::new(0),
             retake: AtomicBool::new(false),
+            asks: Mutex::default(),
             remote: crate::remote::Remote::new(path.as_ref().map(|p| p.with_file_name("dashboard.json"))),
             updates: Default::default(),
             path,

@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use eframe::egui;
-use sir_audio::{config::State, demo, ui::App};
+use sir_audio::{config::State, demo};
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,43 +45,10 @@ fn main() -> eframe::Result {
     if !demo_mode {
         sir_audio::update::start(state.clone());
     }
-    let result = loop {
-        let mut result = open(state.clone(), demo_mode, true);
-        if let Err(e) = &result {
-            sir_audio::note!("Couldn't draw with Direct3D ({e}); trying OpenGL");
-            result = open(state.clone(), demo_mode, false);
-        }
-        #[cfg(windows)]
-        if sir_audio::win::system::wait_in_tray() {
-            continue;
-        }
-        break result;
-    };
+    let result = sir_audio::window::run(state, !demo_mode, |v| v);
     #[cfg(windows)]
     if let Some(r) = runtime {
         r.stop();
     }
     result
-}
-
-/// Opens the window and stays here until it closes.
-fn open(state: std::sync::Arc<State>, demo_mode: bool, direct3d: bool) -> eframe::Result {
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("SiR Audio")
-        .with_inner_size([1240.0, 800.0])
-        .with_min_inner_size([980.0, 660.0])
-        .with_icon(sir_audio::ui::app_mark());
-    #[cfg(windows)]
-    let viewport = sir_audio::win::system::take_seat(viewport);
-    eframe::run_native(
-        "SiR Audio",
-        sir_audio::ui::window(viewport, direct3d),
-        Box::new(move |cc| {
-            #[cfg(windows)]
-            if !demo_mode {
-                sir_audio::win::system::attach_window(cc, state.clone());
-            }
-            Ok(Box::new(App::new(&cc.egui_ctx, state)))
-        }),
-    )
 }

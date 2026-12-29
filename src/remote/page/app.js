@@ -4,7 +4,7 @@
 
 const $ = s => document.querySelector(s);
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-const bar = $('#bar'), main = $('#page');
+const bar = $('#bar'), main = $('#page'), side = $('#side');
 
 /** el('button.key', {onclick}, children…) */
 function el(what, props, ...kids) {
@@ -16,12 +16,25 @@ function el(what, props, ...kids) {
     else if (k === 'c') e.style.setProperty('--c', v);
     else if (v !== undefined && v !== false) e.setAttribute(k, v === true ? '' : v);
   }
-  e.append(...kids.flat().filter(k => k != null));
+  e.append(...kids.flat(9).filter(k => k != null));
   return e;
 }
 
 let hello = null, state = null, viewer = false, ws = null;
 let layout = null, page = 0, editing = null, tiles = [];
+/** Advanced mode: the open section, '' for the list of them on a phone. */
+let at = '', wide = false, dual = false;
+/** In the mixer: '' for what you hear, 's:' for the stream. */
+let ear = '';
+/** All settings, by channel, 'mic' and 'app', and what shows them. */
+let det = {}, parts = [], nav = null;
+function refresh() {
+  tiles.forEach(t => t.update());
+  parts.forEach(p => p());
+  if (nav) nav.update();
+  const title = bar.querySelector('.title');
+  if (title && !simple()) title.textContent = sectionName();
+}
 
 // ---------------------------------------------------------------- Icons
 
@@ -86,7 +99,7 @@ addEventListener('visibilitychange', () => {
 addEventListener('online', () => { if (!ws && !$('.pair form')) connect(); });
 
 function hear(m) {
-  if (m.t === 'm') return meters(m.v);
+  if (m.t === 'm') { gateLevel(m.gate); return meters(m.v); }
   if (m.t === 'hello') {
     // The app was updated: so is this page.
     if (hello && hello.version !== m.version) return location.reload();
@@ -97,12 +110,20 @@ function hear(m) {
     if (!editing) layout = clean(m.layout);
     return;
   }
-  if (m.t === 'you') { viewer = m.view; hello.name = m.name; if (viewer) closeSheet(); return header(); }
+  if (m.t === 'you') { viewer = m.view; hello.name = m.name; if (viewer) closeSheet(); header(); return refresh(); }
+  if (m.t === 'no') { held.clear(); note(m.why, 5000); return refresh(); }
+  if (m.t === 'part') {
+    det[m.id] = m.v;
+    if (!state) return;
+    if (waiting) return build();
+    if (m.id === 'app' || m.id === at) parts.forEach(p => p());
+    return;
+  }
   if (m.t === 'state') {
     const first = !state, before = first ? '' : shape();
     const looks = first ? '' : JSON.stringify(state.looks);
     state = m;
-    if (document.body.classList.contains('lost') || !tiles.length || $('.pair')) {
+    if (first || document.body.classList.contains('lost') || $('.pair')) {
       document.body.classList.remove('lost');
       wait = 400;
       quiet();
@@ -111,9 +132,9 @@ function hear(m) {
       build();
     } else {
       if (looks !== JSON.stringify(m.looks)) { skin(); }
-      if (before !== shape()) { header(); measure(); build(); }
+      if (before !== shape()) { header(); measure(); build(); greet(); }
     }
-    tiles.forEach(t => t.update());
+    refresh();
   }
 }
 
@@ -146,8 +167,11 @@ function askToPair(text) {
   clearTimeout(timer);
   closeSheet();
   quiet();
-  hello = state = editing = null;
+  hello = state = editing = nav = null;
   tiles = [];
+  parts = [];
+  det = {};
+  side.hidden = true;
   document.body.classList.remove('lost', 'edit', 'viewer');
   bar.hidden = true;
   const bad = el('div.bad', { role: 'alert' }, text);
@@ -237,7 +261,8 @@ function skin() {
 /** How many cells fit. A strip four cells high also fits a phone on its side. */
 let cols = 4, row = 84, lying = true;
 function measure() {
-  if (state && simple()) return measurePlain();
+  if (state && !editing && look()) return build();
+  if (state && flat()) return measurePlain();
   const size = { small: .8, normal: 1, large: 1.3 }[layout ? layout.look.size : 'normal'];
   const w = main.clientWidth - 16, h = innerHeight - 50;
   cols = clamp(Math.round(w / (92 * size)), w < 340 ? 3 : 4, 24);
@@ -248,11 +273,12 @@ function measure() {
   for (const t of tiles) place(t.box, t.spec);
 }
 function measurePlain() {
-  const w = main.clientWidth - 16, h = main.clientHeight - 22;
+  // In Advanced mode there is more below, and that should show.
+  const w = main.clientWidth - 16, h = main.clientHeight - (simple() ? 22 : state.stream ? 118 : 66);
   const count = state.channels.length + 2, turned = lying;
   lying = w < 560;
   // Strips side by side if they fit, in rows of the same length if not.
-  const most = Math.max(1, Math.floor((w + 8) / 96)), lines = Math.ceil(count / most);
+  const most = Math.max(1, Math.floor((w + 8) / (simple() ? 96 : 86))), lines = Math.ceil(count / most);
   cols = lying ? 4 : Math.ceil(count / lines);
   row = lying ? clamp((h + 8) / (count + 1) - 8, 76, 128) : clamp((h - 32) / 5, 50, 150);
   const root = document.documentElement.style;
@@ -329,12 +355,21 @@ function usual() {
   if (state.stream) pages.splice(1, 0, { name: 'Stream', tiles: all.map(of => t('strip', { of: 's:' + of })) });
   return pages;
 }
-const pages = () => simple() ? [plain()] : (editing || layout).pages || usual();
+const pages = () => flat() ? [plain()] : (editing || layout).pages || usual();
 
 /** Basic mode: volumes, mutes, ChatMix and mic, as large as they fit. */
 const simple = () => !editing && !!layout && layout.mode === 'basic';
+const flat = () => simple() || (!editing && at === 'mixer');
+/** Whether the list fits beside the page. True if that has just changed. */
+function look() {
+  const now = !simple() && innerWidth >= 700, was = [wide, dual].join();
+  wide = now;
+  dual = now && innerWidth >= 960;
+  if (wide && !at) at = 'mixer';
+  return was !== [wide, dual].join() && tiles.length + parts.length > 0;
+}
 function plain() {
-  const all = ['master', ...state.channels.map(c => c.id), 'mic'];
+  const all = ['master', ...state.channels.map(c => c.id), 'mic'].map(id => (simple() || !state.stream ? '' : ear) + id);
   const tiles = all.map(of => lying ? { kind: 'slider', of, w: cols, h: 1 } : { kind: 'strip', of, w: 1, h: 4 });
   // Without a channel on each side there is nothing to balance.
   if ([-1, 1].every(s => state.channels.some(c => c.side === s))) tiles.push({ kind: 'mix', w: cols, h: 1 });
@@ -342,6 +377,7 @@ function plain() {
 }
 function setMode(mode) {
   layout.mode = mode;
+  at = '';
   page = 0;
   main.scrollTop = 0;
   save();
@@ -365,7 +401,7 @@ function find(id) {
   const own = name === 'master' ? palette.master : mic ? palette.mic : null;
   return {
     id, base: name, mic, fader: stream ? it.s : it.f, fx: it.fx || {}, preset: it.preset, icon: it.icon,
-    color: it.color ? rgb(it.color) : own, ink: inkOn(it.color || own),
+    raw: it.color, color: it.color ? rgb(it.color) : own, ink: inkOn(it.color || own),
     name: (name === 'master' ? 'Master' : mic ? 'Mic' : it.name) + (stream ? ' (stream)' : ''),
     meter: id === 's:master' ? id : name, apps: it.apps || [],
   };
@@ -388,7 +424,7 @@ function hold(key, v, down, make) {
   const go = () => { h.sent = Date.now(); send(make(h.v)); };
   // Thirty a second is plenty, and the last one always gets through.
   if (!down || Date.now() - h.sent >= 33) go(); else h.timer = setTimeout(go, 33 - (Date.now() - h.sent));
-  if (!down) setTimeout(() => tiles.forEach(t => t.update()), 450);
+  if (!down) setTimeout(() => refresh(), 450);
 }
 
 /** A slider that moves with the finger from where it is, and never jumps to it. */
@@ -443,7 +479,7 @@ function volume(spec, upright) {
   const box = slide({ upright, label: `${find(spec.of).name} volume`, get, set: (v, down) => {
     v = Math.round(v * 1000) / 1000;
     hold(key, v, down, v => ({ t: 'level', id: spec.of, v }));
-    tiles.forEach(t => t.spec.of === spec.of && t.update());
+    refresh();
   } });
   const level = lamp(spec.of);
   box.append(level);
@@ -467,7 +503,7 @@ function toggle(key, now, make) {
   if (viewer) return;
   hold(key, !now, false, make);
   if (navigator.vibrate) navigator.vibrate(8);
-  tiles.forEach(t => t.update());
+  refresh();
 }
 const mute = of => toggle('mute ' + of, muted(of), v => ({ t: 'mute', id: of, v }));
 
@@ -534,7 +570,7 @@ const MAKE = {
       let m = v * 2 - 1;
       if (Math.abs(m) < .04) m = 0;
       hold('mix', Math.round(m * 1000) / 1000, down, v => ({ t: 'mix', v }));
-      tiles.forEach(t => t.spec.kind === 'mix' && t.update());
+      refresh();
     };
     const f = slide({ label: 'ChatMix', get, set, reset: () => set(.5, false) });
     f.classList.add('mid');
@@ -573,7 +609,7 @@ const MAKE = {
     return { fit: b.fit, update(t) { b.set(hello.glyphs.eq, t.preset || 'Flat', t.name); b.i.style.color = t.color; } };
   },
   noise(spec, box) {
-    const choose = v => { if (!viewer) { hold('noise', v, false, v => ({ t: 'noise', v })); tiles.forEach(t => t.update()); } };
+    const choose = v => { if (!viewer) { hold('noise', v, false, v => ({ t: 'noise', v })); refresh(); } };
     const buttons = hello.noise.map(n => el('button', { onclick: () => choose(n) }, n));
     const sub = el('span.sub');
     const wide = el('div.in.noise', {}, el('div.slider.top', {}, el('div.name', {}, 'Noise cancellation'), sub), el('div.seg', { role: 'group', 'aria-label': 'Noise cancellation' }, buttons));
@@ -609,9 +645,9 @@ const MAKE = {
     const b = big(box, () => {
       if (viewer) return;
       const run = v => hold('run', v, false, v => ({ t: 'run', v }));
-      if (!state.run) { run(true); return tiles.forEach(t => t.update()); }
+      if (!state.run) { run(true); return refresh(); }
       choice('Turn the mixer off?', [
-        { label: 'Turn it off', about: 'Your apps go back to playing as usual.', glyph: hello.glyphs.power, go: () => { run(false); tiles.forEach(t => t.update()); } },
+        { label: 'Turn it off', about: 'Your apps go back to playing as usual.', glyph: hello.glyphs.power, go: () => { run(false); refresh(); } },
         { label: 'Leave it on', glyph: hello.glyphs.close, go() {} },
       ]);
     });
@@ -652,10 +688,23 @@ function place(box, spec) {
 }
 
 function build() {
+  look();
+  parts = [];
+  // A channel that was open may have been removed.
+  if (/^c\d/.test(at) && !find(at)) at = wide ? 'mixer' : '';
+  const listed = !simple() && !editing && wide;
+  side.hidden = !listed;
+  if (listed) {
+    // Searching goes on while the page beside it changes.
+    const busy = nav && side.contains(document.activeElement), down = side.scrollTop;
+    if (!busy || nav.shape !== shape()) { nav = navigation(); nav.shape = shape(); side.replaceChildren(nav.e); side.scrollTop = down; }
+  } else nav = null;
+  document.body.classList.toggle('edit', !!editing);
+  if (!simple() && !editing && at !== 'mixer' && at !== 'tiles') { tiles = []; return buildPanel(); }
+  waiting = !simple() && at === 'mixer' && !det.app;
   const list = pages();
   page = clamp(page, 0, list.length - 1);
-  const grid = el('div.grid'), at = main.scrollTop;
-  document.body.classList.toggle('edit', !!editing);
+  const grid = el('div.grid'), top = main.scrollTop;
   tiles = list[page].tiles.map(spec => {
     const box = el('div.tile'), t = { spec, box };
     place(box, spec);
@@ -679,11 +728,13 @@ function build() {
   });
   grid.append(...tiles.map(t => t.box));
   main.replaceChildren(grid);
+  if (!simple() && !editing && at === 'mixer' && det.app) { const seg = mixerTop(); if (seg) main.prepend(seg); main.append(mixerExtras()); }
   if (!tiles.length) main.append(el('div.empty', {}, editing ? 'Nothing here yet. Press + to add something.' : 'This page is empty.'));
-  tiles.forEach(t => t.update());
+  refresh();
   tiles.forEach(t => t.fit());
   gather();
-  main.scrollTop = at;
+  main.scrollTop = top;
+  lightUp();
 }
 
 // ---------------------------------------------------------------- Moving bars
@@ -723,20 +774,23 @@ requestAnimationFrame(frame);
 function header() {
   if (!state) return;
   document.body.classList.toggle('viewer', viewer);
-  document.body.classList.toggle('basic', simple());
+  look();
+  document.body.classList.toggle('basic', flat());
   bar.hidden = false;
-  const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only volumes, mutes, ChatMix and mic' : 'Pages, tiles and looks of your own' }, label);
+  const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only volumes, mutes, ChatMix and mic' : 'All settings, and pages of your own' }, label);
   if (simple()) return bar.replaceChildren(...[el('div.title', {}, 'SiR Audio'), viewer ? el('span.chip', {}, 'View only') : null, other('advanced', 'Advanced')].filter(Boolean));
   const tool = (name, label, go) => el('button.tool', { onclick: go, 'aria-label': label, title: label }, sign(name));
-  const old = bar.querySelector('.tabs'), at = old ? old.scrollLeft : 0;
+  const back = wide || !at || editing ? null : el('button.tool', { onclick: () => go(''), 'aria-label': 'Back to all sections', title: 'Back' }, sign('left'));
+  if (!editing && at !== 'tiles') return bar.replaceChildren(...[back, el('div.title', {}, sectionName()), viewer ? el('span.chip', {}, 'View only') : null, other('basic', 'Basic')].filter(Boolean));
+  const old = bar.querySelector('.tabs'), left = old ? old.scrollLeft : 0;
   const tabs = el('div.tabs', { role: 'tablist' }, pages().map((p, i) =>
     el('button.tab' + (i === page ? '.on' : ''), { role: 'tab', 'aria-selected': i === page, onclick: () => {
       if (i === page) return editing ? pageSheet() : main.scrollTo({ top: 0, behavior: 'smooth' });
       page = i; main.scrollTop = 0; header(); build();
     } }, p.name, editing && i === page ? sign('edit') : null)));
   if (editing) bar.replaceChildren(tabs, tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
-  else bar.replaceChildren(...[tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('looks', 'Look and options', optionsSheet), tool('edit', 'Edit this page', startEdit), other('basic', 'Basic')].filter(Boolean));
-  tabs.scrollLeft = at;
+  else bar.replaceChildren(...[back, tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), other('basic', 'Basic')].filter(Boolean));
+  tabs.scrollLeft = left;
   const on = tabs.querySelector('.on');
   if (on && (on.offsetLeft < tabs.scrollLeft || on.offsetLeft + on.offsetWidth > tabs.scrollLeft + tabs.clientWidth)) tabs.scrollLeft = on.offsetLeft - 20;
 }
@@ -782,15 +836,18 @@ const choice = (title, list) => sheet(title, el('div.list', {}, list.map(line)))
 
 function presets(of) {
   const t = find(of);
-  const go = (kind, mine, v) => () => { send({ t: 'preset', id: t.base, kind, mine, v }); };
+  const go = (kind, mine, v) => () => { for (const k of [...held.keys()]) if (k.startsWith('band ') || k.includes(' eq.')) held.delete(k); send({ t: 'preset', id: t.base, kind, mine, v }); };
   const own = state.mine[t.mic ? 'mic' : 'sound'];
   const out = [];
-  if (own.length) out.push(el('h3', {}, 'Your own'), el('div.list', {}, own.map(p => line({ label: p.name, glyph: hello.glyphs.eq, on: p.name === t.preset, go: go(p.kind, true, p.name) }))));
+  if (own.length) out.push(el('h3', {}, 'Your own'), el('div.list', {}, own.map(p => el('div.pair2', {}, line({ label: p.name, glyph: hello.glyphs.preset, on: p.name === t.preset, go: go(p.kind, true, p.name) }),
+    el('button.tool', { 'aria-label': `Delete ${p.name}`, onclick: () => ask(`Delete the preset ${p.name}?`, 'Channels that use it keep their sound.', 'Delete it', () => send({ t: 'forget', mic: t.mic, v: p.name })) }, sign('remove'))))));
   for (const k of hello.presets) {
     if ((k.kind === 'Mic') !== t.mic) continue;
     out.push(el('h3', {}, k.label), el('div.list', {}, k.names.map(n => line({ label: n, glyph: hello.glyphs.eq, on: n === t.preset && !own.some(p => p.name === n), go: go(k.kind, false, n) }))));
   }
-  sheet(`Preset for ${t.name}`, out);
+  const name = el('input', { type: 'text', maxlength: 40, placeholder: 'Name', 'aria-label': 'Name of the preset' });
+  const keep = () => { const v = name.value.trim(); if (!v) return note('Give it a name first'); send({ t: 'save', id: t.base, v }); closeSheet(); note(`Saved ${v}`); };
+  sheet(`Preset for ${t.name}`, out, el('h3', {}, 'Save as a preset'), el('div.pair2', {}, name, el('button.do.main', { onclick: keep }, sign('save'), 'Save')));
 }
 
 function chips(list, now, set, swatch) {
@@ -803,13 +860,14 @@ function chips(list, now, set, swatch) {
   }));
 }
 
-function optionsSheet() {
+/** What only this device looks like, for the Appearance section. */
+function deviceLook() {
   const l = layout.look;
-  const set = k => v => { l[k] = v; save(); skin(); build(); header(); if (k === 'awake') stayAwake(); optionsSheet(); };
+  const set = k => v => { l[k] = v; save(); skin(); header(); if (k === 'awake') stayAwake(); refresh(); };
   const like = list => [['app', 'Like the app'], ...list.map(i => [i.id, i.label])];
   const colours = [...new Set(hello.themes.map(t => t.styles.Studio.accent)), '#e5484d', '#f2784b', '#e8b339', '#46c07a', '#4a9df0', '#8b7cf6', '#e26fb4'].slice(0, 14);
   const parse = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
-  sheet('Look and options',
+  return [
     el('h3', {}, 'Theme'), chips(like(hello.themes), l.theme, set('theme')),
     el('h3', {}, 'Accent colour'), chips([['app', 'Like the app'], [null, "The theme's own"], ...colours.map(c => [parse(c), 'Accent ' + c, c])], l.accent, set('accent'), true),
     el('h3', {}, 'Style'), chips(like(hello.styles), l.style, set('style')),
@@ -826,7 +884,7 @@ function optionsSheet() {
         { label: 'Reset pages and look', about: 'Only on this device. This can’t be undone.', glyph: hello.glyphs.undo, go: () => { layout = clean(null); page = 0; save(); skin(); header(); build(); note('Back to the usual pages'); } },
         { label: 'Keep mine', glyph: hello.glyphs.close, go() {} },
       ]) }, sign('undo'), 'Reset')),
-    el('div.hint', {}, `This device is “${hello.name}”. Its pages and look are saved on the PC. SiR Audio ${hello.version}`));
+    el('div.hint', {}, `This device is “${hello.name}”. Its pages and look are saved on the PC. SiR Audio ${hello.version}`)];
 }
 
 function exportSheet() {
@@ -852,6 +910,7 @@ function importSheet() {
     const c = clean(v);
     if (new Blob([JSON.stringify(c)]).size > 60000) return note('That is too large');
     layout = { ...c, mode: 'advanced' };
+    at = 'tiles';
     page = 0;
     closeSheet(); save(); skin(); header(); build();
     note('Imported');
@@ -1061,4 +1120,3 @@ addEventListener('pointerup', stayAwake);
 // A second finger moves a second fader, instead of zooming the page.
 addEventListener('gesturestart', e => e.preventDefault());
 
-begin();

@@ -8,17 +8,17 @@ An audio mixer for Windows. Give games, chat, music and anything else a channel 
 | --- | --- |
 | ![Channel with equalizer](docs/screenshots/channel.png) | ![Mic with noise cancellation](docs/screenshots/mic.png) |
 
-| Themes, styles, icons and graphs | Shortcuts and the volume display |
+| Themes, styles, icons and graphs | Shortcuts |
 | --- | --- |
 | ![Appearance](docs/screenshots/settings-appearance.png) | ![Shortcuts](docs/screenshots/settings-shortcuts.png) |
 
 ## On your phone or tablet
 
-A remote control for the mixer, in the browser, with nothing to install on the phone. **Basic** is large volumes and mutes. **Advanced** adds pages, tiles and looks you arrange yourself.
+A remote control for the mixer, in the browser, with nothing to install on the phone. **Basic** is large volumes and mutes. **Advanced** has the app's settings, from the equalizer to where each app plays, and pages of tiles you arrange yourself.
 
-| Basic | Advanced | Tablet |
+| Basic | Advanced | On a tablet |
 | --- | --- | --- |
-| <img src="docs/screenshots/dashboard-phone-basic.png" width="220" alt="Basic on a phone"> | <img src="docs/screenshots/dashboard-phone-advanced.png" width="220" alt="Advanced on a phone"> | <img src="docs/screenshots/dashboard-tablet-basic.png" width="460" alt="Basic on a tablet"> |
+| <img src="docs/screenshots/dashboard-phone-basic.png" width="220" alt="Basic on a phone"> | <img src="docs/screenshots/dashboard-phone-advanced.png" width="220" alt="Advanced on a phone"> | <img src="docs/screenshots/dashboard-tablet-advanced.png" width="460" alt="The equalizer of a channel on a tablet"> |
 
 ## Download
 
@@ -42,7 +42,7 @@ To remove it, use **Settings > Apps > Installed apps** in Windows. Apps get thei
 - 10-band parametric equalizer per channel with live spectrum, bass/voice/treble sliders, presets you can save and share as text.
 - Spatial audio, smart volume and volume boost.
 - Mic: AI noise cancellation with two engines and presets, noise gate, compressor, background and impact noise reduction, and hearing yourself. The mixer lists the apps that are using the mic. Channels have a lighter noise cancellation, a gate and a compressor.
-- Global keyboard shortcuts, tray icon, start with Windows. Single keys on the number pad, function and media keys work as shortcuts without being taken from other programs.
+- Global keyboard shortcuts, tray icon, start with Windows, start minimized. Single keys on the number pad, function and media keys work as shortcuts without being taken from other programs.
 - Eight themes, an accent colour, four styles, five icon sets, five level bars and five equalizer graphs.
 - A small display for volume changes, anywhere on any screen.
 - A dashboard for phones and tablets, off until you turn it on.

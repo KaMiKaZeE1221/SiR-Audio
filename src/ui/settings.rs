@@ -211,6 +211,10 @@ impl App {
                 });
             }
         });
+    }
+
+    /// The volume display that shortcuts bring up.
+    pub(super) fn popup_card(&mut self, ui: &mut Ui, c: &mut Config) {
         card(ui, |ui| {
             let shade = if c.show_volume { pal().accent } else { pal().dim };
             heading(ui, icons::SOUND, "Show the volume on screen", "A small display appears for a moment when you use a shortcut. It never takes the focus away from your game, but some full-screen games hide it.", shade, |ui| {
@@ -279,7 +283,7 @@ impl App {
                 }
                 ui.scope(|ui| {
                     ui.set_max_width(380.0);
-                    slide(ui, "Stays for", &mut p.seconds, 0.5..=10.0, pal().accent, |v| format!("{v:.1} s"));
+                    slide(ui, "Stays for", &mut p.seconds, range::STAYS, pal().accent, |v| format!("{v:.1} s"));
                 });
                 #[cfg(windows)]
                 ui.horizontal(|ui| {
@@ -365,7 +369,7 @@ impl App {
 
     fn general(&mut self, ui: &mut Ui, c: &mut Config) {
         let (catch_all, rules, channels) = (&mut c.catch_all, &mut c.rules, &c.params.channels);
-        let tray = &mut c.close_to_tray;
+        let (tray, lower, small) = (&mut c.close_to_tray, &mut c.minimize_to_tray, &mut c.start_minimized);
         grid(ui, "general", 2, vec![
             Box::new(move |ui| {
                 heading(ui, icons::DROP, "New apps go to", "Discord and similar start in Chat; browsers and music players start in Media.", pal().accent, |_| {});
@@ -393,6 +397,11 @@ impl App {
             Box::new(move |ui| {
                 heading(ui, icons::POWER, "Starting and closing", "", pal().accent, |_| {});
                 switch_row(ui, tray, pal().accent, "Keep running in the tray when closed");
+                switch_row(ui, lower, pal().accent, "Minimize to the tray");
+                switch_row(ui, small, pal().accent, "Start minimized");
+                if *small {
+                    caption(ui, if *lower { "It starts in the tray, without a window. Click the icon there to open it." } else { "It starts in the taskbar." });
+                }
                 #[cfg(windows)]
                 {
                     use crate::win::system;

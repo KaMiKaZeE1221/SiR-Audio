@@ -173,5 +173,6 @@ impl App {
                 *l = Looks::default();
             }
         });
+        self.popup_card(ui, c);
     }
 }

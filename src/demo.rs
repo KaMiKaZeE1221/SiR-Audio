@@ -91,6 +91,12 @@ pub fn fill_status(state: &State) {
     let user = |exe: &str, active, direct| MicApp { exe: exe.into(), active, direct };
     s.mic_apps = vec![user("Discord.exe", true, false), user("obs64.exe", true, true)];
     s.live = config.running;
+    s.screens = vec![("one".into(), "Screen 1: 2560 × 1440, main".into()), ("two".into(), "Screen 2: 1920 × 1080".into())];
+    for ask in std::mem::take(&mut *state.asks.lock().unwrap()) {
+        if let Ask::Autostart(on) = ask {
+            s.autostart = on;
+        }
+    }
     let cards = if config.running && s.driver == DriverState::Ready { config.wanted_cards() } else { Vec::new() };
     s.card_ids = cards.iter().map(|w| (w.0, w.1.clone())).collect();
     s.cards = cards.into_iter().map(|w| (w.0, CardState::On)).collect();

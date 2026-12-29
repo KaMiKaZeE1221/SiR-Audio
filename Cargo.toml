@@ -1,6 +1,6 @@
 [package]
 name = "sir-audio"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Audio mixer for Windows: a channel for each kind of sound, with a native Rust window"
 license = "GPL-3.0-only"
@@ -71,3 +71,6 @@ strip = true
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101", features = ["Win32_System_StationsAndDesktops", "Win32_System_ProcessStatus"] }

@@ -15,6 +15,28 @@ pub const AUX: ChannelId = 3;
 pub const MIC: ChannelId = u32::MAX;
 pub const MAX_CHANNELS: usize = 48;
 
+/// How far each setting goes, in the window and on the dashboard.
+pub mod range {
+    use std::ops::RangeInclusive;
+    type R = RangeInclusive<f32>;
+    pub const PART: R = 0.0..=1.0;
+    pub const FREQ: R = 20.0..=20_000.0;
+    /// Of one band, up and down.
+    pub const BAND: R = -18.0..=18.0;
+    pub const WIDTH: R = 0.2..=12.0;
+    /// Bass, voice and treble.
+    pub const QUICK: R = -12.0..=12.0;
+    pub const BOOST: R = 0.0..=12.0;
+    pub const GAIN: R = -20.0..=20.0;
+    pub const OPENS_AT: R = -80.0..=0.0;
+    pub const ATTACK: R = 1.0..=50.0;
+    pub const HOLD: R = 0.0..=1000.0;
+    pub const RELEASE: R = 10.0..=1000.0;
+    pub const STAY_OPEN: R = 50.0..=1500.0;
+    /// Seconds the volume display stays.
+    pub const STAYS: R = 0.5..=10.0;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BandKind {
     Peak,

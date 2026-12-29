@@ -6,6 +6,21 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
+## [0.7.0] - 2026-12-29
+
+### Added
+- **The dashboard's Advanced mode now has the app's settings**, in sections: Mixer, ChatMix, Apps, every channel, Microphone, Devices, Appearance and General. That includes the equalizer with a curve you drag, all effects and noise cancellation, presets of your own, names, icons and colours, where apps play, and the volume display. On a tablet the sections are listed beside the page; on a phone the list opens each page, with a way back. You can search all settings, and every card can be reset. Switching devices, removing a channel and turning the mixer off ask first. Basic is as it was, and the pages you arranged are under "My pages".
+- **Minimize to the tray**, in Settings > General. Separate from what the close button does.
+- **Start minimized**, in the tray or in the taskbar, whichever the minimize button uses. Also when the app starts with Windows. The mixer, shortcuts and dashboard run right away.
+
+### Changed
+- The settings of the volume display moved from Shortcuts to Appearance. What you chose is kept.
+- Pairing, the dashboard itself, the firewall, updates, shortcuts and the sound device driver can still only be changed on the PC. View-only devices see everything and change nothing.
+
+### Fixed
+- When a phone and the window changed something at the same moment, one of the two changes could be lost.
+- Opening the app a second time could bring up a folder window named "SiR Audio" instead of the app.
+
 ## [0.6.1] - 2026-12-29
 
 ### Fixed
