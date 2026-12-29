@@ -22,7 +22,11 @@ A remote control for the mixer, in the browser, with nothing to install on the p
 
 ## Download
 
-Get `SiR-Audio-Setup-<version>.exe` from [Releases](https://github.com/KaMiKaZeE1221/SiR-Audio/releases). It needs 64-bit Windows 10 or 11.
+**The installer is coming. For now there is only the source.** The app's own sound devices need a USB ID that may be given to others. The one in the source, 1209:000A, is [reserved for private tests](https://pid.codes/1209/000A/). A free ID of our own has to be requested first, which often takes weeks. Versions 0.1.0 to 0.5.0 stay source only.
+
+Until then you can [build it yourself](#build) on 64-bit Windows 10 or 11.
+
+About the installer, once it is on the [releases page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases):
 
 - **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 - **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
@@ -79,11 +83,21 @@ If the app is ever killed while running, start it again: it undoes what was left
 
 ## Build
 
-    cargo test
-    cargo build --release
-    powershell -File installer\build.ps1
+You need Windows 10 or 11 (64-bit), [Git](https://git-scm.com/download/win), and [Rust](https://rustup.rs) with the Visual Studio C++ build tools that its installer offers.
 
-The app is `target/release/sir-audio.exe`; the last line needs NSIS 3 and `driver\USBip-0.9.8.1-x64.exe` (from [its releases](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1); the checksum is in the script), and puts the installer and `latest.yml` in `dist`. `installer\publish-release.ps1` makes the GitHub release. `sir-audio.exe --restore` closes a running copy and undoes its changes without opening a window. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
+    git clone https://github.com/KaMiKaZeE1221/SiR-Audio.git
+    cd SiR-Audio
+    cargo build --release
+
+The app is `target\release\sir-audio.exe`. `cargo test` runs the tests.
+
+For the app's own sound devices, also install [USBip 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1). Everything on USB drops out for a few seconds while it installs. Without it, the rest of the app works.
+
+**What you build is for your own PC only.** The USB ID in `.cargo/config.toml` is for private tests, so don't pass on a program or installer that uses it.
+
+To make an installer for yourself, run `powershell -ExecutionPolicy Bypass -File installer\build.ps1`. It needs [NSIS 3](https://nsis.sourceforge.io) and `driver\USBip-0.9.8.1-x64.exe` (from [its releases](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1); the checksum is in the script), and puts the installer and `latest.yml` in `dist`. `installer\publish-release.ps1` makes the GitHub release, and refuses while the test ID is set.
+
+`sir-audio.exe --restore` closes a running copy and undoes its changes without opening a window. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
 
 `sir-audio-probe.exe` checks what this PC's audio allows. It only touches its own test sound and one unused output, and writes `probe-report.txt`.
 

@@ -2,6 +2,8 @@
 
 All notable changes to SiR Audio are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
+**There is no installer to download yet.** The USB ID of the app's sound devices is reserved for private tests, so an installer has to wait for an ID of our own. Versions 0.1.0 to 0.5.0 stay source only. The [README](README.md#build) says how to build the app for your own PC.
+
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
 ## [0.6.0] - 2026-12-29
