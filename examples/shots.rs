@@ -54,6 +54,34 @@ fn shots() -> Vec<Shot> {
         shot("settings-shortcuts-small", Settings(Tab::Shortcuts), SMALL, 1.0, 6, false),
         shot("settings-general", Settings(Tab::General), DEFAULT, 1.0, 4, false),
     ];
+    let toys = |s: &State| {
+        s.edit(sir_audio::demo::play_things);
+        // An air horn, as far as a picture can tell.
+        let x: Vec<[f32; 2]> = (0..91_200).map(|i| {
+            let t = i as f32 / 48_000.0;
+            let puff = |a: f32, b: f32| ((t - a) * 40.0).clamp(0.0, 1.0) * ((b - t) * 14.0).clamp(0.0, 1.0) * (0.75 + 0.25 * (t * 63.0).sin());
+            [(puff(0.1, 0.35) + puff(0.42, 0.62) + puff(0.7, 1.75)) * (0.8 + 0.2 * (t * 911.0).sin()); 2]
+        }).collect();
+        s.sounds.pretend("0.wav", &x);
+        s.edit(|c| {
+            if let Some(o) = c.sounds.sound_mut(2) {
+                (o.start, o.end, o.fade_out) = (80, Some(1700), 420);
+            }
+        });
+    };
+    let sound = 2;
+    for (name, page, size, zoom) in [
+        ("soundboard", Soundboard, DEFAULT, 1.0), ("soundboard-small", Soundboard, SMALL, 1.0), ("soundboard-wide", Soundboard, WIDE, 1.0), ("soundboard-150-percent", Soundboard, DEFAULT, 1.5),
+        ("sound", Sound(sound), DEFAULT, 1.0), ("sound-small", Sound(sound), SMALL, 1.0),
+        ("voices", Voices, DEFAULT, 1.0), ("voices-small", Voices, SMALL, 1.0), ("voices-tall", Voices, (1240.0, 1300.0), 1.0),
+        ("voice", Disguise(1000), DEFAULT, 1.0), ("voice-tall", Disguise(1000), (1240.0, 1500.0), 1.0), ("voice-ready-made", Disguise(12), SMALL, 1.0),
+    ] {
+        all.push(Shot { set: Box::new(toys), ..shot(name, page, size, zoom, 4, false) });
+    }
+    all.push(shot("soundboard-empty", Soundboard, DEFAULT, 1.0, 4, false));
+    all.push(Shot { set: Box::new(toys), drag: Some([(300.0, 200.0), (640.0, 215.0)]), ..shot("soundboard-drag", Soundboard, DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(toys), clicks: &[(300.0, 45.0)], ..shot("sound-icons", Sound(sound), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(|s| { sir_audio::demo::play_things(&mut s.get()); s.edit(|c| { sir_audio::demo::add_mics(&mut c.params, 2); sir_audio::demo::play_things(c); }) }), ..shot("voices-more-mics", Voices, DEFAULT, 1.0, 4, false) });
     let newer = || sir_audio::update::read(&format!("version: 9.9.9\npath: SiR-Audio-Setup-9.9.9.exe\nsize: 42000000\nsha256: {}\n", "0".repeat(64))).unwrap();
     use sir_audio::update::Phase;
     all.push(Shot { set: Box::new(move |s| s.updates.set(Phase::Found(newer()))), ..shot("settings-update-found", Settings(Tab::General), DEFAULT, 1.0, 4, false) });

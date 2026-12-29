@@ -1,7 +1,7 @@
 //! Connections: a few fixed files, pairing, and one live line per open page.
 use super::protocol::{self, Command, PACE};
 use super::*;
-use crate::config::State;
+use crate::config::{Action, State};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::Ordering::Relaxed;
@@ -14,8 +14,11 @@ use tungstenite::{Error, Message, WebSocket};
 const HEAD: usize = 8 * 1024;
 const BODY: usize = 1024;
 const MESSAGE: usize = 64 * 1024;
-/// Anything but a layout is far shorter than this.
-const COMMAND: usize = 512;
+/// Anything but a layout is shorter than this. The longest is a whole voice.
+const COMMAND: usize = 1024;
+/// The largest sound file a page may send, and how long that may take.
+pub const UPLOAD: usize = 25 * 1024 * 1024;
+const UPLOAD_TIME: Duration = Duration::from_secs(180);
 /// Open connections in all, and from one address.
 const CONNECTIONS: usize = 48;
 const PER_ADDRESS: usize = 16;
@@ -155,6 +158,79 @@ struct Request {
     token: Option<String>,
     socket_key: Option<String>,
     length: usize,
+    /// Of a sound file: its name, and the board it is for.
+    name: Option<String>,
+    board: u32,
+}
+
+/// Holding goes on for this long after the page was last heard of it.
+const HELD: Duration = Duration::from_millis(1500);
+
+/// What one page holds down. Lets go by itself when the page goes silent or away.
+struct Grip<'a> {
+    state: &'a State,
+    line: u64,
+    held: Vec<(Action, Instant)>,
+}
+
+impl<'a> Grip<'a> {
+    fn new(state: &'a State) -> Self {
+        Self { state, line: state.remote.lines.fetch_add(1, Relaxed), held: Vec::new() }
+    }
+
+    fn press(&mut self, a: Action) -> Result<(), &'static str> {
+        self.held.retain(|h| h.0 != a);
+        self.held.push((a, Instant::now() + HELD));
+        self.state.remote.holds.lock().unwrap().press((self.line, a), a, self.state)
+    }
+
+    fn keep(&mut self, a: Action) {
+        if let Some(h) = self.held.iter_mut().find(|h| h.0 == a) {
+            h.1 = Instant::now() + HELD;
+        }
+    }
+
+    /// Lets go of all but those.
+    fn retain(&mut self, still: impl Fn(&(Action, Instant)) -> bool) {
+        let before = self.held.len();
+        self.held.retain(still);
+        if self.held.len() != before {
+            self.state.remote.holds.lock().unwrap().check(self.state, |by| by.0 != self.line || self.held.iter().any(|h| h.0 == by.1));
+        }
+    }
+}
+
+impl Drop for Grip<'_> {
+    fn drop(&mut self) {
+        self.retain(|_| false);
+    }
+}
+
+/// A file that is only needed for a moment.
+struct Passing(std::path::PathBuf);
+
+impl Drop for Passing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// "My%20sound.mp3" as it was, without anything odd in it.
+fn unescape(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let s: String = String::from_utf8(out).ok()?.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':')).collect();
+    let skip = s.chars().count().saturating_sub(120);
+    Some(s.chars().skip(skip).collect())
 }
 
 struct Visit<'a> {
@@ -203,6 +279,8 @@ fn parse(head: &[u8]) -> Option<Request> {
             "cookie" => q.token = v.split(';').filter_map(|c| c.trim().split_once('=')).find(|c| c.0 == COOKIE).map(|c| c.1.into()).or(q.token),
             "sec-websocket-key" => q.socket_key = Some(v.into()),
             "content-length" => q.length = v.parse().ok()?,
+            "x-name" => q.name = Some(unescape(v)?),
+            "x-board" => q.board = v.parse().ok()?,
             // Nobody honest needs this here.
             "transfer-encoding" => return None,
             _ => {}
@@ -218,6 +296,7 @@ fn file(path: &str) -> Option<(&'static str, &'static [u8])> {
     Some(match path {
         "/" => ("text/html; charset=utf-8", include_bytes!("page/index.html")),
         "/app.js" => ("text/javascript; charset=utf-8", include_bytes!("page/app.js")),
+        "/play.js" => ("text/javascript; charset=utf-8", include_bytes!("page/play.js")),
         "/panel.js" => ("text/javascript; charset=utf-8", include_bytes!("page/panel.js")),
         "/app.css" => ("text/css; charset=utf-8", include_bytes!("page/app.css")),
         "/manifest.json" => ("application/manifest+json", include_bytes!("page/manifest.json")),
@@ -298,6 +377,23 @@ impl Visit<'_> {
                     }
                 }
             }
+            ("POST", "/sound") => {
+                let (code, text) = match device {
+                    _ if !own_page => (403, String::new()),
+                    None => (401, String::new()),
+                    Some(d) if d.view_only => (403, String::new()),
+                    Some(_) if q.length == 0 => (400, String::new()),
+                    Some(_) if q.length > UPLOAD || body.len() > q.length => (413, String::new()),
+                    Some(d) => match self.receive(&mut s, &body, &q) {
+                        Ok(id) => {
+                            note!("Dashboard: {} added a sound", d.name);
+                            (200, format!("{{\"id\":{id}}}"))
+                        }
+                        Err(why) => (400, serde_json::json!({ "why": why }).to_string()),
+                    },
+                };
+                self.answer(&mut s, code, "application/json", text.as_bytes(), "Cache-Control: no-store\r\n", &q.host)
+            }
             ("GET", path) => match file(path) {
                 Some((kind, data)) => {
                     let keep = if path.ends_with(".ttf") { "Cache-Control: max-age=604800\r\n" } else { "Cache-Control: no-cache\r\n" };
@@ -307,6 +403,31 @@ impl Visit<'_> {
             },
             _ => self.answer(&mut s, 405, "text/plain", b"", "", &q.host),
         }
+    }
+
+    /// Takes a sound file, first into a file of its own. What it is called and
+    /// what it says it is doesn't matter: it is only kept if it can be played.
+    fn receive(&self, s: &mut TcpStream, start: &[u8], q: &Request) -> Result<u32, &'static str> {
+        const LOST: &str = "The file didn't arrive.";
+        const DISK: &str = "The PC couldn't save it.";
+        let _one = self.state.remote.receiving.lock().unwrap_or_else(|e| e.into_inner());
+        let temp = Passing(std::env::temp_dir().join(format!("sir-audio-{}.part", hex(&random::<8>()))));
+        let mut to = std::fs::File::create_new(&temp.0).map_err(|_| DISK)?;
+        to.write_all(start).map_err(|_| DISK)?;
+        let (mut left, until) = (q.length - start.len(), Instant::now() + UPLOAD_TIME);
+        let mut part = vec![0; 64 * 1024];
+        s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|_| LOST)?;
+        while left > 0 {
+            if Instant::now() > until || self.stop.load(Relaxed) {
+                return Err(LOST);
+            }
+            let most = left.min(part.len());
+            let n = s.read(&mut part[..most]).ok().filter(|n| *n > 0).ok_or(LOST)?;
+            to.write_all(&part[..n]).map_err(|_| DISK)?;
+            left -= n;
+        }
+        drop(to);
+        self.state.import_one(&temp.0, q.name.as_deref().unwrap_or("Sound"), q.board)
     }
 
     fn is_me(&self, host: &str) -> bool {
@@ -354,6 +475,7 @@ impl Visit<'_> {
         // Since when the other side hasn't taken what was sent.
         let mut stuck: Option<Instant> = None;
         let mut me = (device.name.clone(), device.view_only);
+        let mut grip = Grip::new(self.state);
         let mut parts: HashMap<String, Arc<str>> = HashMap::new();
         let mut refused: Option<&str> = None;
         let mut first = Some(protocol::hello(&device).to_string());
@@ -371,7 +493,7 @@ impl Visit<'_> {
                             break 'talk "it sent too much";
                         }
                         match m {
-                            Message::Text(t) => match self.obey(&t, &device.id) {
+                            Message::Text(t) => match self.obey(&t, &device.id, &mut grip) {
                                 Err(()) => break 'talk "it sent something unknown",
                                 Ok("") => {}
                                 Ok(why) => refused = Some(why),
@@ -394,6 +516,8 @@ impl Visit<'_> {
                 }
                 let mut send = Vec::new();
                 send.extend(first.take());
+                let now = Instant::now();
+                grip.retain(|h| h.1 > now && !d.view_only);
                 if me != (d.name.clone(), d.view_only) {
                     me = (d.name, d.view_only);
                     send.push(serde_json::json!({ "t": "you", "name": me.0, "view": me.1 }).to_string());
@@ -448,7 +572,7 @@ impl Visit<'_> {
 
     /// An error for anything the page would never send, or else why it couldn't
     /// be done, if there is something to say.
-    fn obey(&self, text: &str, id: &str) -> Result<&'static str, ()> {
+    fn obey(&self, text: &str, id: &str, grip: &mut Grip) -> Result<&'static str, ()> {
         let cmd = serde_json::from_str::<Command>(text).map_err(drop)?;
         let remote = &self.state.remote;
         if let Command::Layout { v } = cmd {
@@ -462,7 +586,19 @@ impl Visit<'_> {
             return Err(());
         }
         if remote.device(id).is_some_and(|d| !d.view_only) {
-            return Ok(protocol::apply(cmd, self.state).err().unwrap_or(""));
+            return Ok(match cmd {
+                Command::Press { k, id } => grip.press(k.action(id)),
+                Command::Keep { k, id } => {
+                    grip.keep(k.action(id));
+                    Ok(())
+                }
+                Command::Let { k, id } => {
+                    let a = k.action(id);
+                    grip.retain(|h| h.0 != a);
+                    Ok(())
+                }
+                cmd => protocol::apply(cmd, self.state),
+            }.err().unwrap_or(""));
         }
         Ok("")
     }

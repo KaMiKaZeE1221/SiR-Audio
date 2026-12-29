@@ -2,12 +2,14 @@
 //! is listed in `Command`.
 use super::catalog::{self, APP, STRIP, VOICE};
 use crate::cards::{CardState, Format, Key};
-use crate::config::{Ask, Config, DeviceRef, DriverState, Spot, State, Status, Target};
+use crate::config::{Action, Ask, Config, DeviceRef, DriverState, Spot, State, Status, Target};
 use crate::dsp::eq::Curve;
+use crate::disguises::{self, Disguise, DisguiseId, Fx, Worn};
 use crate::engine::{MASTER_METER, MIC_METER, STREAM_METER, VOICE_METER};
 use crate::looks::*;
 use crate::params::*;
 use crate::presets::{built_in, Kind, Preset};
+use crate::sounds::{self, Play, Shelf, SoundId};
 use crate::ui::{icons, theme, voices};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -97,7 +99,26 @@ pub enum Slot {
     Spare,
 }
 
-/// Everything a paired device can do. No files, no programs. Pairing, the
+/// A button that can last for as long as it is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    Sound,
+    /// A voice on SiR Mic, only while held.
+    Voice,
+}
+
+impl Button {
+    pub fn action(self, id: u32) -> Action {
+        match self {
+            Self::Sound => Action::Play(id),
+            Self::Voice => Action::WearHeld(id),
+        }
+    }
+}
+
+/// Everything a paired device can do on its line. No programs, and the only files
+/// are sounds, which come in a way of their own (`/sound`). Pairing, the
 /// dashboard itself, the firewall, updates, shortcuts and the driver can only
 /// be changed on the PC.
 #[derive(Clone, Debug, Deserialize)]
@@ -158,6 +179,31 @@ pub enum Command {
     Screen { v: Option<String> },
     Show {},
     Autostart { v: bool },
+    /// A sound's button, or a voice that is held.
+    Press { k: Button, id: u32 },
+    /// It is still held. Without this it ends by itself.
+    Keep { k: Button, id: u32 },
+    Let { k: Button, id: u32 },
+    /// Stops all sounds.
+    Hush {},
+    /// What a mic wears.
+    Worn { id: Home, v: DisguiseId, on: bool },
+    /// One thing about a sound.
+    Sound { id: SoundId, k: String, v: Value },
+    Shift { id: SoundId, board: u32, to: usize },
+    Twin { id: SoundId },
+    Drop { id: SoundId },
+    /// A new board, or a new name for one.
+    Board { id: Option<u32>, v: String },
+    Boardmove { id: u32, to: usize },
+    Boarddrop { id: u32 },
+    /// Where the sounds of a board go: `mic`, `me`, `stream` or an added mic.
+    Route { id: u32, k: String, v: bool },
+    /// A new voice: a copy of this one, or one from a file.
+    Newvoice { from: Option<DisguiseId>, v: Option<Value> },
+    /// One thing about a voice of one's own.
+    Voice { id: DisguiseId, k: String, v: Value },
+    Voicedrop { id: DisguiseId },
     /// The device's own pages. Kept, never looked into.
     Layout { v: Value },
 }
@@ -168,6 +214,7 @@ pub fn apply(cmd: Command, state: &State) -> Result<(), &'static str> {
     match cmd {
         Command::Show {} => state.asks.lock().unwrap().push(Ask::ShowPopup),
         Command::Autostart { v } => state.asks.lock().unwrap().push(Ask::Autostart(v)),
+        Command::Hush {} => state.stop_sounds(),
         Command::Retake {} => state.retake.store(true, std::sync::atomic::Ordering::Relaxed),
         _ => {
             let status = state.status.lock().unwrap().clone();
@@ -499,6 +546,97 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
                 return None;
             }
         }
+        Command::Worn { id, v, on } => {
+            p.disguise(v)?;
+            let m = match id {
+                Home::Mic => &mut p.mic,
+                _ => &mut voice_of(id, p)?.mic,
+            };
+            m.worn = Worn { on, id: v };
+        }
+        Command::Sound { id, k, v } => return change_sound(c, id, &k, &v),
+        Command::Shift { id, board, to } => {
+            c.sounds.sound(id)?;
+            c.sounds.board(board)?;
+            c.sounds.move_to(id, board, to);
+        }
+        Command::Twin { id } => {
+            c.sounds.sound(id)?;
+            if c.sounds.duplicate(id).is_none() {
+                *why = "The soundboard is full.";
+                return None;
+            }
+        }
+        Command::Drop { id } => {
+            c.sounds.sound(id)?;
+            c.sounds.remove(id);
+            c.tidy_keys();
+        }
+        Command::Board { id, v } => {
+            let name = tidy(&v, 24)?;
+            match id {
+                Some(id) => c.sounds.board(id).map(|_| ()).and_then(|_| c.sounds.board_mut(id))?.name = name,
+                None => {
+                    if c.sounds.add_board(&name).is_none() {
+                        *why = "24 boards is the most there can be.";
+                        return None;
+                    }
+                }
+            }
+        }
+        Command::Boardmove { id, to } => {
+            c.sounds.board(id)?;
+            c.sounds.move_board(id, to);
+        }
+        Command::Boarddrop { id } => {
+            c.sounds.board(id)?;
+            c.sounds.remove_board(id);
+            c.tidy_keys();
+        }
+        Command::Route { id, k, v } => {
+            c.sounds.board(id)?;
+            let mic = number(&k, 'v').filter(|m| p.voice(*m).is_some());
+            let to = &mut c.sounds.board_mut(id)?.to;
+            match (k.as_str(), mic) {
+                ("mic", _) => to.mic = v,
+                ("me", _) => to.me = v,
+                ("stream", _) => to.stream = v,
+                (_, Some(m)) => {
+                    to.mics.retain(|o| *o != m);
+                    if v {
+                        to.mics.push(m);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Command::Newvoice { from, v } => {
+            let d = match (from, v) {
+                (Some(id), None) => {
+                    let d = p.disguise(id)?;
+                    Disguise { name: if id < disguises::OWN { format!("My {}", d.name.to_lowercase()) } else { d.name.clone() }, ..d.clone() }
+                }
+                (None, Some(v)) => {
+                    let Some(d) = disguises::import(&v.to_string()) else {
+                        *why = "That file isn't a SiR Audio voice.";
+                        return None;
+                    };
+                    d
+                }
+                (None, None) => Disguise::default(),
+                _ => return None,
+            };
+            if p.add_disguise(d).is_none() {
+                *why = "There is no room for another voice.";
+                return None;
+            }
+        }
+        Command::Voice { id, k, v } => return change_voice(p, id, &k, &v),
+        Command::Voicedrop { id } => {
+            p.disguises.iter().find(|d| d.id == id)?;
+            p.remove_disguise(id);
+            c.tidy_keys();
+        }
         Command::Accent { v } => c.looks.accent = v,
         Command::Spot { x, y } if x < 3 && y < 3 => c.popup.spot = Spot::At(x, y),
         Command::Spot { .. } => return None,
@@ -510,7 +648,52 @@ fn change(cmd: Command, c: &mut Config, status: &Status, why: &mut &'static str)
         }
         // Done elsewhere.
         Command::Layout { .. } | Command::Show {} | Command::Autostart { .. } | Command::Retake {} => return None,
+        // By the connection itself, which knows when it ends.
+        Command::Press { .. } | Command::Keep { .. } | Command::Let { .. } | Command::Hush {} => return None,
     }
+    Some(())
+}
+
+/// A name, icon or colour, for whatever has them.
+fn paint(k: &str, v: &Value, name: &mut String, icon: &mut String, color: &mut [u8; 3]) -> Option<()> {
+    match k {
+        "name" => *name = tidy(v.as_str()?, 40)?,
+        "icon" => *icon = icons::CHOICES.iter().find(|c| Some(c.0) == v.as_str())?.0.into(),
+        "color" => *color = serde_json::from_value(v.clone()).ok()?,
+        _ => return None,
+    }
+    Some(())
+}
+
+fn change_sound(c: &mut Config, id: SoundId, k: &str, v: &Value) -> Option<()> {
+    // Looked at first: only what is really changed is written.
+    let mut s = c.sounds.sound(id)?.clone();
+    let ms = |v: &Value| v.as_f64().map(|v| v.clamp(0.0, sounds::FADE as f64).round() as u32);
+    match k {
+        "gain" => s.gain_db = (v.as_f64()? as f32).clamp(*sounds::GAIN.start(), *sounds::GAIN.end()),
+        "how" => s.how = serde_json::from_value(v.clone()).ok()?,
+        "repeat" => s.repeat = v.as_bool()?,
+        "fade_in" => s.fade_in = ms(v)?,
+        "fade_out" => s.fade_out = ms(v)?,
+        _ => paint(k, v, &mut s.name, &mut s.icon, &mut s.color)?,
+    }
+    *c.sounds.sound_mut(id)? = s;
+    Some(())
+}
+
+fn change_voice(p: &mut Params, id: DisguiseId, k: &str, v: &Value) -> Option<()> {
+    let mut d = p.disguises.iter().find(|d| d.id == id)?.clone();
+    match k {
+        "carrier" => d.fx.carrier = serde_json::from_value(v.clone()).ok()?,
+        "follow" => d.fx.follow = v.as_bool()?,
+        "fx" => d.fx = serde_json::from_value(v.as_object().map(|_| v.clone())?).ok()?,
+        _ => match disguises::part(k) {
+            Some(part) => *(part.of)(&mut d.fx) = v.as_f64()? as f32,
+            None => paint(k, v, &mut d.name, &mut d.icon, &mut d.color)?,
+        },
+    }
+    d.fx.tidy();
+    *p.disguises.iter_mut().find(|d| d.id == id)? = d;
     Some(())
 }
 
@@ -555,11 +738,13 @@ pub struct Cache {
     edits: Option<u32>,
     /// Working out the curve of 32 bands takes a moment, so it is kept.
     curves: Vec<(String, Eq, Value)>,
+    /// The boards and voices the parts were made from.
+    played: Option<(Shelf, crate::kept::Kept<Vec<Disguise>>)>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Self { at: None, state: "".into(), meters: "".into(), parts: Vec::new(), edits: None, curves: Vec::new() }
+        Self { at: None, state: "".into(), meters: "".into(), parts: Vec::new(), edits: None, curves: Vec::new(), played: None }
     }
 }
 
@@ -593,7 +778,14 @@ impl Cache {
                     let curve = self.curve(&id, eq);
                     parts.push((id, about_sound(values, eq, curve)));
                 }
-                self.parts.retain(|old| parts.iter().any(|new| new.0 == old.0));
+                // Boards can be long, so they are only written out when they changed.
+                let played = Some((c.sounds.clone(), c.params.disguises.clone()));
+                if self.played != played {
+                    parts.push(("sounds".into(), about_sounds(&c.sounds)));
+                    parts.push(("voices".into(), about_voices(&c.params)));
+                    self.played = played;
+                }
+                self.parts.retain(|old| matches!(old.0.as_str(), "sounds" | "voices") || parts.iter().any(|new| new.0 == old.0));
                 self.edits = edits;
             }
             for (id, v) in parts {
@@ -656,7 +848,7 @@ fn picture(c: &Config, status: &Status) -> Value {
         let noise = Denoise::PRESETS.iter().find(|n| Denoise { on: true, ..m.denoise } == n.1).map_or("Custom", |n| n.0);
         let apps: Vec<_> = status.mic_apps.iter().filter(|a| a.active && a.voice == voice).map(|a| plain(&a.exe)).collect();
         json!({
-            "f": fader(&m.out), "s": fader(&m.stream), "apps": apps, "preset": m.eq.preset, "noise": noise,
+            "f": fader(&m.out), "s": fader(&m.stream), "apps": apps, "preset": m.eq.preset, "noise": noise, "worn": m.worn,
             "fx": {
                 "denoise": m.denoise.on, "gate": m.gate.on, "compressor": m.compressor.on, "smart": m.smart.on,
                 "background": m.background.on, "impact": m.impact.on, "sidetone": m.sidetone.on,
@@ -688,6 +880,36 @@ fn picture(c: &Config, status: &Status) -> Value {
         "mine": { "sound": mine(false), "mic": mine(true) },
         "looks": c.looks,
     })
+}
+
+fn about_sounds(b: &sounds::Soundboard) -> Value {
+    let one = |s: &sounds::Sound| json!({
+        "id": s.id, "name": s.name, "icon": icons::channel(&s.icon), "color": s.color, "s": round(s.seconds()), "how": s.how, "repeat": s.repeat,
+        "gain": round(s.gain_db), "fade_in": s.fade_in, "fade_out": s.fade_out, "own": s.to.is_some(),
+    });
+    json!({ "boards": b.boards.iter().map(|b| json!({
+        "id": b.id, "name": b.name, "sounds": b.sounds.iter().map(one).collect::<Vec<_>>(),
+        "to": { "mic": b.to.mic, "me": b.to.me, "stream": b.to.stream, "mics": b.to.mics.iter().map(|m| format!("v{m}")).collect::<Vec<_>>() },
+    })).collect::<Vec<_>>() })
+}
+
+fn about_voice(d: &Disguise) -> Value {
+    let mut fx: Map<String, Value> = disguises::parts().map(|p| (p.key.to_string(), round(p.get(&d.fx)).into())).collect();
+    fx.insert("carrier".into(), json!(d.fx.carrier));
+    fx.insert("follow".into(), d.fx.follow.into());
+    json!({ "id": d.id, "name": d.name, "icon": icons::channel(&d.icon), "key": d.icon, "color": d.color, "fx": fx })
+}
+
+fn about_voices(p: &Params) -> Value {
+    json!({ "own": p.disguises.iter().map(about_voice).collect::<Vec<_>>() })
+}
+
+/// What a voice is made of, for its editor.
+fn voice_parts() -> Value {
+    let usual = Fx::default();
+    disguises::GROUPS.iter().map(|g| json!({ "name": g.name, "about": g.about, "glyph": icons::channel(g.glyph), "parts": g.parts.iter().map(|p| json!({
+        "key": p.key, "label": p.label, "hint": p.hint, "min": p.range.start(), "max": p.range.end(), "unit": format!("{:?}", p.unit), "log": p.log, "usual": p.get(&usual),
+    })).collect::<Vec<_>>() })).collect()
 }
 
 fn about_sound(mut v: Map<String, Value>, eq: &Eq, curve: Value) -> Value {
@@ -786,7 +1008,13 @@ fn meters(p: &Params, state: &State) -> Value {
     let read = |v: &std::sync::atomic::AtomicU32| f32::from_bits(v.load(std::sync::atomic::Ordering::Relaxed));
     let shared = &state.shared;
     let level = (((read(&shared.gate_level) + 80.0) / 80.0).clamp(0.0, 1.0) * 100.0).round() as u32;
-    json!({ "t": "m", "v": v, "gate": [level, shared.gate_open.load(std::sync::atomic::Ordering::Relaxed)] })
+    let mut m = json!({ "t": "m", "v": v, "gate": [level, shared.gate_open.load(std::sync::atomic::Ordering::Relaxed)] });
+    // What plays, and how far it is.
+    let playing = shared.deck.playing();
+    if !playing.is_empty() {
+        m["p"] = playing.into_iter().map(|(id, at)| json!([id, round(at)])).collect();
+    }
+    m
 }
 
 /// Sent once: who the page is, and everything it needs to look like the app.
@@ -823,13 +1051,16 @@ pub fn hello(d: &super::Device) -> Value {
         ("play", icons::PLAY), ("app", icons::APP), ("out", icons::LEFT_OUT), ("drop", icons::DROP), ("spare", icons::SPARE), ("phone", icons::PHONE),
         ("devices", icons::DEVICES), ("preset", icons::PRESET),
         ("changer", icons::CHANGER), ("voice", icons::VOICE), ("quality", icons::QUALITY), ("loop", icons::LOOP), ("draw", icons::DRAW), ("select", icons::SELECT),
+        ("board", icons::BOARD), ("stop", icons::STOP), ("folder", icons::FOLDER), ("keys", icons::KEYS),
     ].into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
     json!({
         "t": "hello", "name": d.name, "view": d.view_only, "layout": d.layout, "version": env!("CARGO_PKG_VERSION"),
         "themes": themes, "styles": styles, "sets": sets, "bars": bars, "presets": kinds,
         "noise": Denoise::PRESETS.map(|n| n.0), "glyphs": glyphs,
         "strip": catalog::describe(&STRIP), "voice": catalog::describe(&VOICE), "app": catalog::describe(&APP),
-        "colors": COLORS, "most_mics": MAX_MICS, "choices": &icons::CHOICES[..],
+        "ready": disguises::READY.iter().map(about_voice).collect::<Vec<_>>(), "voiceparts": voice_parts(),
+        "hows": Play::ALL.map(|h| json!([h, h.label(), h.about()])), "gain": [sounds::GAIN.start(), sounds::GAIN.end()], "fade": sounds::FADE,
+        "upload": super::server::UPLOAD, "colors": COLORS, "most_mics": MAX_MICS, "choices": &icons::CHOICES[..],
         "bands": BandKind::ALL.map(|k| json!({ "id": k, "label": k.label(), "gain": k.has_gain() })),
     })
 }

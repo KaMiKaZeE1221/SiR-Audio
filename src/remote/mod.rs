@@ -11,9 +11,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::config::Action;
+use crate::press::Holds;
 
 pub use server::{loopback, start};
 
@@ -125,6 +128,11 @@ pub struct Remote {
     /// Asks for another look at the network and the firewall.
     pub recheck: AtomicBool,
     cache: Mutex<protocol::Cache>,
+    /// What is held down on some page, by the number of its connection.
+    holds: Mutex<Holds<(u64, Action)>>,
+    lines: AtomicU64,
+    /// One sound file comes in at a time.
+    receiving: Mutex<()>,
 }
 
 fn random<const N: usize>() -> [u8; N] {
@@ -170,6 +178,9 @@ impl Remote {
             path,
             recheck: AtomicBool::new(false),
             cache: Mutex::default(),
+            holds: Mutex::default(),
+            lines: AtomicU64::new(0),
+            receiving: Mutex::new(()),
         }
     }
 

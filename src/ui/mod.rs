@@ -1,5 +1,6 @@
 mod channel;
 mod dashboard;
+mod disguises;
 mod eq_view;
 pub mod icons;
 mod keys;
@@ -7,14 +8,17 @@ pub use keys::keys_name;
 mod looks;
 mod mixer;
 mod settings;
+mod sounds;
 pub mod theme;
 pub mod voices;
 mod widgets;
 
 use crate::cards::{CardState, Format, Key as CardKey};
 use crate::config::*;
+use crate::disguises::{Disguise, DisguiseId};
 use crate::engine::{MASTER_METER, METERS, MIC_METER, STREAM_METER, VOICE_METER};
 use crate::params::*;
+use crate::sounds::{Sound, SoundId};
 use eframe::egui::*;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::Relaxed;
@@ -30,6 +34,12 @@ pub enum Page {
     Channel(ChannelId),
     /// What an added mic should be made from.
     NewMic,
+    Soundboard,
+    /// One sound, with its wave.
+    Sound(SoundId),
+    Voices,
+    /// One voice, with everything it is made of.
+    Disguise(DisguiseId),
     Settings(Tab),
 }
 
@@ -46,6 +56,10 @@ enum Gone {
     Channel(Channel),
     /// And the mics that were mixed from it.
     Voice(Voice, Vec<(ChannelId, Feed)>),
+    /// And the board it was on.
+    Sound(Sound, u32),
+    Board(crate::sounds::Board),
+    Disguise(Disguise),
 }
 
 /// Everything needed to bring a removed channel or mic back.
@@ -56,6 +70,12 @@ struct Removed {
     apps: Vec<String>,
     keys: Vec<(Action, Hotkey)>,
     catch_all: bool,
+}
+
+impl Removed {
+    fn of(what: Gone) -> Self {
+        Self { what, at: 0, formats: Vec::new(), apps: Vec::new(), keys: Vec::new(), catch_all: false }
+    }
 }
 
 struct Notice {
@@ -86,6 +106,10 @@ pub struct App {
     naming: bool,
     /// The paired device whose name is being typed.
     renaming: Option<(String, String)>,
+    desk: sounds::Desk,
+    dressing: disguises::Dressing,
+    /// The sounds that come with the app were asked for.
+    starters: bool,
 }
 
 /// The page that was open when the window was closed to the tray.
@@ -134,6 +158,9 @@ impl App {
             conflict: None,
             naming: false,
             renaming: None,
+            desk: Default::default(),
+            dressing: Default::default(),
+            starters: false,
         }
     }
 
@@ -202,6 +229,11 @@ impl App {
         if self.page == Page::Channel(id) {
             self.page = Page::Mixer;
         }
+        self.gone(ui, name, removed);
+    }
+
+    /// Says so, with a way back.
+    fn gone(&mut self, ui: &Ui, name: String, removed: Removed) {
         self.notice = Some(Notice {
             text: format!("{name} removed"),
             glyph: icons::REMOVE,
@@ -227,6 +259,34 @@ impl App {
                 }
                 id
             }
+            Gone::Sound(s, board) => {
+                let id = s.id;
+                c.sounds.gone.retain(|f| *f != s.file);
+                let at = c.sounds.boards.iter().position(|b| b.id == board).unwrap_or(0);
+                if let Some(b) = c.sounds.boards.get_mut(at) {
+                    b.sounds.insert(r.at.min(b.sounds.len()), s);
+                }
+                id
+            }
+            Gone::Board(b) => {
+                let id = b.id;
+                c.sounds.gone.retain(|f| b.sounds.iter().all(|s| s.file != *f));
+                match c.sounds.board_mut(id) {
+                    // The last one stays, only empty.
+                    Some(same) => *same = b,
+                    None => {
+                        let at = r.at.min(c.sounds.boards.len());
+                        c.sounds.boards.insert(at, b);
+                    }
+                }
+                id
+            }
+            Gone::Disguise(d) => {
+                let id = d.id;
+                let at = r.at.min(c.params.disguises.len());
+                c.params.disguises.insert(at, d);
+                id
+            }
         };
         for (key, format) in r.formats {
             c.cards.set_format(key, Some(format));
@@ -247,7 +307,7 @@ impl App {
     fn rail_item(&mut self, ui: &mut Ui, page: Page, glyph: &str, name: &str, color: Color32, muted: bool) -> Response {
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
         let on = match (self.page, page) {
-            (Page::Settings(_), Page::Settings(_)) => true,
+            (Page::Settings(_), Page::Settings(_)) | (Page::Sound(_), Page::Soundboard) | (Page::Disguise(_), Page::Voices) => true,
             (a, b) => a == b,
         };
         r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, name));
@@ -288,6 +348,22 @@ impl App {
         });
         ui.add_space(16.0);
         self.rail_item(ui, Page::Mixer, icons::MIXER, "Mixer", pal().accent, false);
+        let r = self.rail_item(ui, Page::Soundboard, icons::BOARD, "Soundboard", pal().accent, false);
+        if self.state.shared.deck.busy() {
+            ui.painter().circle_filled(pos2(r.rect.right() - 18.0, r.rect.center().y), 4.0, pal().live);
+        }
+        // Whoever talks with another voice should never have to wonder.
+        let worn = std::iter::once(&c.params.mic).chain(c.params.voices.iter().map(|v| &v.mic)).find_map(|m| c.params.wearing(m)).map(|d| (d.name.clone(), rgb(d.color)));
+        match worn {
+            Some((name, color)) => {
+                let r = self.rail_item(ui, Page::Voices, icons::CHANGER, &name, color, false);
+                let p = ui.painter();
+                p.rect_stroke(r.rect, rd(8.0), Stroke::new(1.5, color), StrokeKind::Inside);
+                p.circle_filled(pos2(r.rect.right() - 18.0, r.rect.center().y), 4.0, pal().live);
+                r.on_hover_text("The voice changer is on");
+            }
+            None => drop(self.rail_item(ui, Page::Voices, icons::CHANGER, "Voice changer", pal().accent, false)),
+        }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             ui.add_space(6.0);
@@ -447,6 +523,13 @@ impl eframe::App for App {
         self.state.choosing_keys.store(false, Relaxed);
         self.state.shared.tap_source.store(NO_TAP, Relaxed);
         *LAST.lock().unwrap() = self.page;
+        self.desk.holds.check(&self.state, |_| false);
+        self.page = Page::Mixer;
+        // Not inside `edit`, which would hold on to the settings meanwhile.
+        let before = self.state.get();
+        let mut c = before.clone();
+        self.end_compare(&mut c);
+        self.state.edit(|live| live.merge(c, &before));
         self.state.save(true);
     }
 }
@@ -471,7 +554,7 @@ impl App {
             self.heard = self.drawn;
         }
         // Until the last bar and the spectrum have settled.
-        let moving = self.heard.elapsed() < Duration::from_secs(5);
+        let moving = self.heard.elapsed() < Duration::from_secs(5) || self.state.shared.deck.busy();
         // Nobody needs the spectrum anywhere else.
         self.state.shared.tap_source.store(if let Page::Channel(id) = self.page { id } else { NO_TAP }, Relaxed);
         if let Page::Channel(id) = self.page {
@@ -479,6 +562,15 @@ impl App {
                 self.page = Page::Mixer;
             }
         }
+        match self.page {
+            Page::Sound(id) if c.sounds.sound(id).is_none() => self.page = Page::Soundboard,
+            Page::Disguise(id) if c.params.disguise(id).is_none() => self.page = Page::Voices,
+            _ => {}
+        }
+        self.let_go(ui);
+        self.end_compare(&mut c);
+        self.dropped_files(ui, &mut c);
+        self.file_news(ui);
         if !c.guessed && !status.outputs.is_empty() {
             c.guessed = true;
             suggest(&mut c.devices, &status.outputs, &status.inputs, status.default_output.as_deref());
@@ -495,6 +587,10 @@ impl App {
             Page::Mixer => self.mixer(ui, &mut c, &status),
             Page::Channel(id) => self.channel(ui, &mut c, &status, id),
             Page::NewMic => self.new_mic(ui, &mut c, &status),
+            Page::Soundboard => self.soundboard(ui, &mut c, &status),
+            Page::Sound(id) => self.sound(ui, &mut c, &status, id),
+            Page::Voices => self.voice_changer(ui, &mut c, &status),
+            Page::Disguise(id) => self.disguise(ui, &mut c, &status, id),
             Page::Settings(tab) => self.settings(ui, &mut c, &status, tab),
         });
         self.toast(ui, &mut c);
@@ -503,6 +599,9 @@ impl App {
             // A shortcut or the audio side may have written meanwhile; only the
             // parts it owns are kept from there.
             self.state.edit(|live| live.merge(c, &before));
+        }
+        if std::mem::take(&mut self.starters) {
+            self.state.add_starter_sounds();
         }
         #[cfg(windows)]
         let next = crate::win::pace::next(moving);
@@ -538,6 +637,10 @@ pub fn window(viewport: ViewportBuilder, direct3d: bool) -> eframe::NativeOption
 /// The app's mark, for the window and wherever Windows can't use the exe's own.
 pub fn app_mark() -> IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon-128.png")).expect("the app's own icon is valid")
+}
+
+pub fn muted_mark() -> IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon-muted-128.png")).expect("the app's own icon is valid")
 }
 
 fn card_wanted(c: &Config, key: CardKey) -> bool {
@@ -644,10 +747,11 @@ mod tests {
         for channels in [0, 1, 4, MAX_CHANNELS] {
             for size in [vec2(980.0, 660.0), vec2(2400.0, 1300.0), vec2(500.0, 300.0)] {
                 let mut w = Window::new(channels, size);
+                w.state.edit(crate::demo::play_things);
                 for stream in [false, true] {
                     w.state.edit(|c| c.params.streamer_mode = stream);
                     let tabs = [Tab::Devices, Tab::Appearance, Tab::Shortcuts, Tab::Dashboard, Tab::General].map(Page::Settings);
-                    for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME)].into_iter().chain(tabs) {
+                    for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME), Page::Soundboard, Page::Sound(2), Page::Voices, Page::Disguise(1000), Page::Disguise(3)].into_iter().chain(tabs) {
                         w.app.page = page;
                         (0..3).for_each(|_| w.frame(vec![]));
                     }
@@ -660,17 +764,107 @@ mod tests {
     fn every_page_draws_in_every_look() {
         use crate::looks::*;
         let mut w = Window::new(6, vec2(1000.0, 700.0));
+        w.state.edit(crate::demo::play_things);
         for (i, theme) in Theme::ALL.iter().enumerate() {
             for (n, style) in Style::ALL.iter().enumerate() {
                 let looks = Looks { theme: *theme, style: *style, icons: IconSet::ALL[(i + n) % 5], bars: Bars::ALL[(i + n) % 5], eq: EqLook::ALL[(i + n) % 5], accent: None };
                 w.state.edit(|c| c.looks = looks);
-                for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME), Page::Settings(Tab::Appearance), Page::Settings(Tab::General)] {
+                for page in [Page::Mixer, Page::Channel(MIC), Page::Channel(GAME), Page::Soundboard, Page::Sound(2), Page::Voices, Page::Disguise(1000), Page::Settings(Tab::Appearance), Page::Settings(Tab::General)] {
                     w.app.page = page;
                     (0..2).for_each(|_| w.frame(vec![]));
                 }
                 assert_eq!(w.state.get().looks, looks);
             }
         }
+    }
+
+    fn sounds(w: &Window) -> Vec<SoundId> {
+        w.state.peek(|c| c.sounds.boards[0].sounds.iter().map(|s| s.id).collect())
+    }
+
+    #[test]
+    fn sounds_are_played_moved_and_brought_back() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        w.state.edit(crate::demo::play_things);
+        w.app.page = Page::Soundboard;
+        (0..3).for_each(|_| w.frame(vec![]));
+        let first = sounds(&w);
+        w.drag(pos2(300.0, 200.0), pos2(640.0, 215.0));
+        assert_eq!(sounds(&w)[..3], [first[1], first[2], first[0]]);
+        // Onto the tab of another board.
+        (0..10).for_each(|_| w.frame(vec![]));
+        w.drag(pos2(300.0, 200.0), pos2(370.0, 94.0));
+        assert_eq!(sounds(&w)[..2], [first[2], first[0]]);
+        assert_eq!(w.state.peek(|c| c.sounds.boards[1].sounds[0].id), first[1]);
+        w.app.desk.board = 0;
+        (0..10).for_each(|_| w.frame(vec![]));
+
+        // Without a running mixer there is a word about it and nothing else.
+        w.state.status.lock().unwrap().live = false;
+        w.click(pos2(300.0, 200.0));
+        assert!(w.app.notice.take().unwrap().text.contains("mixer"));
+        w.state.status.lock().unwrap().live = true;
+        w.click(pos2(300.0, 200.0));
+        assert!(w.app.notice.is_none());
+
+        // Taken away with its shortcut, and brought back with it.
+        let id = first[0];
+        let keys = w.state.peek(|c| c.hotkey(Action::Play(id)));
+        assert!(keys.is_some());
+        let mut ctx = Context::default();
+        std::mem::swap(&mut ctx, &mut w.ctx);
+        let (app, state) = (&mut w.app, w.state.clone());
+        let _ = ctx.run_ui(RawInput::default(), |ui| {
+            let mut c = state.get();
+            app.remove_sound(ui, &mut c, id);
+            assert!(c.sounds.sound(id).is_none() && c.hotkey(Action::Play(id)).is_none() && c.sounds.gone.len() == 1);
+            App::put_back(&mut c, app.notice.take().unwrap().undo.unwrap());
+            assert!(c.sounds == state.get().sounds && c.hotkey(Action::Play(id)) == keys, "as if nothing had happened");
+            app.remove_board(ui, &mut c, 1);
+            assert_eq!(c.sounds.boards.len(), 3);
+            App::put_back(&mut c, app.notice.take().unwrap().undo.unwrap());
+            assert!(c.sounds == state.get().sounds);
+            assert_eq!(c.hotkeys.len(), state.get().hotkeys.len());
+        });
+    }
+
+    #[test]
+    fn a_voice_is_made_compared_and_undone() {
+        let mut w = Window::new(4, vec2(1240.0, 1500.0));
+        w.state.edit(crate::demo::play_things);
+        w.app.page = Page::Disguise(1000);
+        (0..3).for_each(|_| w.frame(vec![]));
+        let pitch = |w: &Window| w.state.peek(|c| c.params.disguise(1000).unwrap().fx.pitch);
+        let old = pitch(&w);
+        w.click(pos2(590.0, 240.0));
+        let new = pitch(&w);
+        assert!(new > 10.0, "{new}");
+        // The one from before, for the ears only.
+        w.click(pos2(366.0, 114.0));
+        assert_eq!(pitch(&w), old);
+        w.click(pos2(420.0, 240.0));
+        assert_eq!(pitch(&w), old, "nothing moves meanwhile");
+        w.click(pos2(474.0, 114.0));
+        assert_eq!(pitch(&w), new);
+        // Leaving in the middle keeps the new one.
+        w.click(pos2(366.0, 114.0));
+        w.click(pos2(100.0, 86.0));
+        assert_eq!((w.app.page, pitch(&w)), (Page::Mixer, new));
+        // Ready-made ones can't be changed, whatever is clicked.
+        let before = w.state.get();
+        w.app.page = Page::Disguise(3);
+        (0..3).for_each(|_| w.frame(vec![]));
+        for y in (150..1000).step_by(21) {
+            w.click(pos2(590.0, y as f32));
+        }
+        assert!(w.state.get().params.disguises == before.params.disguises);
+        // One click puts a voice on, the next takes it off.
+        w.app.page = Page::Voices;
+        (0..3).for_each(|_| w.frame(vec![]));
+        w.click(pos2(300.0, 390.0));
+        assert_eq!(w.state.peek(|c| c.params.mic.worn), crate::disguises::Worn { on: true, id: 1 });
+        w.click(pos2(300.0, 390.0));
+        assert!(!w.state.peek(|c| c.params.mic.worn.on));
     }
 
     #[test]
@@ -750,8 +944,9 @@ mod tests {
     #[test]
     fn drawing_changes_no_settings() {
         let mut w = Window::new(6, vec2(1240.0, 800.0));
+        w.state.edit(crate::demo::play_things);
         let before = w.state.get();
-        for page in [Page::Mixer, Page::Channel(CHAT), Page::Channel(MIC), Page::Settings(Tab::General), Page::Settings(Tab::Devices), Page::Settings(Tab::Appearance), Page::Settings(Tab::Shortcuts)] {
+        for page in [Page::Mixer, Page::Soundboard, Page::Sound(2), Page::Voices, Page::Disguise(1000), Page::Disguise(3), Page::Channel(CHAT), Page::Channel(MIC), Page::Settings(Tab::General), Page::Settings(Tab::Devices), Page::Settings(Tab::Appearance), Page::Settings(Tab::Shortcuts)] {
             w.app.page = page;
             (0..4).for_each(|_| w.frame(vec![]));
         }

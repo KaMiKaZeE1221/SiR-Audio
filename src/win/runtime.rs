@@ -1402,6 +1402,8 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             }
         }
         state.save(false);
+        state.shared.deck.tidy();
+        state.warm_sounds();
         if round.elapsed() > Duration::from_secs(1) {
             note!("Windows took {:.1} s to answer about its sound devices", round.elapsed().as_secs_f32());
         }

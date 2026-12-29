@@ -19,11 +19,15 @@ type Ws = WebSocket<TcpStream>;
 
 impl Rig {
     fn new() -> Self {
+        Self::with(None)
+    }
+
+    fn with(file: Option<std::path::PathBuf>) -> Self {
         static PORT: AtomicU16 = AtomicU16::new(48_100);
         // Another program may have the port; the next one will do.
         loop {
             let port = PORT.fetch_add(1, Relaxed);
-            let state = State::new(Config { dashboard: Settings { on: true, port }, ..crate::demo::config(4, false) }, None);
+            let state = State::new(Config { dashboard: Settings { on: true, port }, ..crate::demo::config(4, false) }, file.clone());
             start(state.clone(), loopback);
             for _ in 0..100 {
                 match state.remote.report() {
@@ -119,11 +123,11 @@ fn wait(what: &str, ok: impl Fn() -> bool) {
     }
 }
 
-/// Both scripts share one page, where a second function of the same name would
+/// The scripts share one page, where a second function of the same name would
 /// silently replace the first.
 #[test]
 fn the_scripts_have_no_names_in_common() {
-    let mut names: Vec<&str> = [include_str!("page/app.js"), include_str!("page/panel.js")]
+    let mut names: Vec<&str> = [include_str!("page/app.js"), include_str!("page/play.js"), include_str!("page/panel.js")]
         .into_iter()
         .flat_map(str::lines)
         .filter_map(|l| {
@@ -195,7 +199,7 @@ fn other_sites_and_strangers_stay_out() {
 #[test]
 fn only_the_page_itself_is_served() {
     let r = Rig::new();
-    for path in ["/", "/app.js", "/app.css", "/manifest.json", "/icon.png", "/text.ttf", "/icons.ttf"] {
+    for path in ["/", "/app.js", "/play.js", "/app.css", "/manifest.json", "/icon.png", "/text.ttf", "/icons.ttf"] {
         let a = r.get(path);
         assert!(a.starts_with("HTTP/1.1 200") && a.contains("frame-ancestors 'none'"), "{path}");
         // Nothing comes from the internet.
@@ -245,7 +249,7 @@ fn changes_go_both_ways() {
 }
 
 /// One of every command that changes something, and nothing else.
-const ALL: [&str; 31] = [
+const ALL: [&str; 46] = [
     r#"{"t":"set","id":"c0","k":"boost","v":6}"#,
     r#"{"t":"set","id":"mic","k":"denoise.cleanup","v":true}"#,
     r#"{"t":"set","id":"app","k":"theme","v":"Midnight"}"#,
@@ -277,6 +281,21 @@ const ALL: [&str; 31] = [
     r#"{"t":"reset","id":"app","k":"looks"}"#,
     r#"{"t":"forget","mic":false,"v":"Mine"}"#,
     r#"{"t":"unlearn"}"#,
+    r#"{"t":"worn","id":"mic","v":12,"on":true}"#,
+    r#"{"t":"sound","id":2,"k":"gain","v":-99}"#,
+    r#"{"t":"sound","id":2,"k":"name","v":" Horn "}"#,
+    r#"{"t":"sound","id":2,"k":"how","v":"Hold"}"#,
+    r#"{"t":"twin","id":2}"#,
+    r#"{"t":"board","v":"Party"}"#,
+    r#"{"t":"route","id":1,"k":"mic","v":false}"#,
+    r#"{"t":"shift","id":3,"board":11,"to":0}"#,
+    r#"{"t":"drop","id":4}"#,
+    r#"{"t":"boardmove","id":12,"to":0}"#,
+    r#"{"t":"boarddrop","id":13}"#,
+    r#"{"t":"newvoice","from":7}"#,
+    r#"{"t":"voice","id":1000,"k":"pitch","v":99}"#,
+    r#"{"t":"voice","id":1000,"k":"icon","v":"cat"}"#,
+    r#"{"t":"voicedrop","id":1001}"#,
 ];
 
 fn put(state: &State, text: &str) -> Result<(), &'static str> {
@@ -316,6 +335,145 @@ fn every_setting_can_be_changed() {
     has("channels", &|c| c.params.channels.len() == before + 1 && c.params.channels[0].id == 2 && c.params.channel(3).is_none());
     ok(27..31);
     has("back", &|c| c.params.channel(0).unwrap().strip.boost_db == 0.0 && c.looks == Default::default() && c.presets.iter().all(|p| p.name != "Mine") && c.rules.is_empty());
+}
+
+#[test]
+fn sounds_and_voices_can_be_changed() {
+    let state = crate::demo::state();
+    state.edit(crate::demo::play_things);
+    assert_eq!(state.peek(|c| (c.sounds.boards[0].id, c.sounds.boards[1].id, c.sounds.boards[0].sounds[0].id)), (1, 11, 2));
+    ALL[31..].iter().for_each(|t| assert_eq!(put(&state, t), Ok(()), "{t}"));
+    state.peek(|c| {
+        let b = &c.sounds;
+        assert_eq!(b.boards.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Music", "Sounds", "Memes", "Party"]);
+        let s = b.sound(2).unwrap();
+        assert_eq!((s.gain_db, s.name.as_str(), s.how), (-30.0, "Horn", crate::sounds::Play::Hold));
+        assert!(b.boards[1].sounds.len() == 8 && b.sound(4).is_none() && !b.boards[1].to.mic && b.boards[2].sounds[0].id == 3);
+        assert!(c.hotkeys.iter().all(|h| h.0 != crate::config::Action::Play(4)), "its shortcut went with it");
+        assert_eq!(c.params.mic.worn, crate::disguises::Worn { on: true, id: 12 });
+        let d = &c.params.disguises[0];
+        assert!(c.params.disguises.len() == 1 && d.fx.pitch == 24.0 && d.icon == "cat");
+    });
+    let before = state.get();
+    let import = |v: Value| serde_json::json!({ "t": "newvoice", "v": v }).to_string();
+    for t in [
+        r#"{"t":"worn","id":"mic","v":99,"on":true}"#, r#"{"t":"worn","id":"c0","v":1,"on":true}"#, r#"{"t":"worn","id":"v9","v":1,"on":true}"#,
+        r#"{"t":"sound","id":999,"k":"gain","v":1}"#, r#"{"t":"sound","id":2,"k":"file","v":"../x"}"#, r#"{"t":"sound","id":2,"k":"how","v":"Loud"}"#, r#"{"t":"sound","id":2,"k":"icon","v":"nope"}"#, r#"{"t":"sound","id":2,"k":"name","v":"  "}"#, r#"{"t":"sound","id":2,"k":"gain","v":null}"#,
+        r#"{"t":"shift","id":2,"board":99,"to":0}"#, r#"{"t":"twin","id":99}"#, r#"{"t":"drop","id":99}"#, r#"{"t":"board","id":99,"v":"x"}"#, r#"{"t":"boarddrop","id":99}"#, r#"{"t":"boardmove","id":99,"to":0}"#, r#"{"t":"route","id":1,"k":"v9","v":true}"#,
+        r#"{"t":"voice","id":7,"k":"pitch","v":3}"#, r#"{"t":"voice","id":1000,"k":"fx","v":3}"#, r#"{"t":"voice","id":1000,"k":"id","v":3}"#, r#"{"t":"voicedrop","id":7}"#, r#"{"t":"newvoice","from":99}"#, r#"{"t":"newvoice","from":7,"v":{}}"#,
+        &import(serde_json::json!({ "kind": "x" })), &import(serde_json::json!("SiR Audio voice")),
+    ] {
+        let _ = put(&state, t);
+        assert!(state.get() == before, "{t}");
+    }
+    // A voice from a file stays within what the sliders can do.
+    put(&state, &import(serde_json::json!({ "kind": "SiR Audio voice", "name": "Far\u{7} out", "icon": "cat", "color": [1, 2, 3], "fx": { "pitch": 1e9 } }))).unwrap();
+    assert!(state.peek(|c| c.params.disguises[1].fx.pitch == 24.0 && c.params.disguises[1].name == "Far out"));
+    let full = (0..99).find_map(|_| put(&state, r#"{"t":"newvoice"}"#).err()).unwrap();
+    assert!(full.contains("room"));
+    let full = (0..99).find_map(|_| put(&state, r#"{"t":"board","v":"B"}"#).err()).unwrap();
+    assert!(full.contains("24"));
+}
+
+/// Holding ends when the finger, the page or the permission goes away.
+#[test]
+fn what_is_held_never_stays() {
+    let r = Rig::new();
+    r.state.edit(crate::demo::play_things);
+    r.state.edit(|c| c.params.mic.worn = Default::default());
+    let token = r.token();
+    let worn = || r.state.peek(|c| c.params.mic.worn);
+    let plain = worn();
+    let on = crate::disguises::Worn { on: true, id: 12 };
+    let press = r#"{"t":"press","k":"voice","id":12}"#;
+    let mut a = r.open(&token);
+    say(&mut a, press);
+    wait("held", || worn() == on);
+    say(&mut a, r#"{"t":"let","k":"voice","id":12}"#);
+    wait("let go", || worn() == plain);
+    // Still held as long as the page says so, and no longer.
+    say(&mut a, press);
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(400));
+        say(&mut a, r#"{"t":"keep","k":"voice","id":12}"#);
+        assert_eq!(worn(), on);
+    }
+    wait("silent page", || worn() == plain);
+    // Two pages: the last one counts. One of them just vanishes.
+    let mut b = r.open(&token);
+    say(&mut a, press);
+    wait("one", || worn() == on);
+    say(&mut b, press);
+    std::thread::sleep(Duration::from_millis(100));
+    drop(a);
+    for _ in 0..3 {
+        say(&mut b, r#"{"t":"keep","k":"voice","id":12}"#);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    assert_eq!(worn(), on);
+    drop(b);
+    wait("both gone", || worn() == plain);
+    // Only looking from now on.
+    let mut a = r.open(&token);
+    say(&mut a, press);
+    wait("held again", || worn() == on);
+    let id = r.state.remote.devices()[0].0.id.clone();
+    r.state.remote.set_view_only(&id, true);
+    wait("view only", || worn() == plain);
+    say(&mut a, press);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(worn(), plain);
+    // Without a mixer that runs, a sound says why it doesn't play.
+    r.state.remote.set_view_only(&id, false);
+    say(&mut a, r#"{"t":"press","k":"sound","id":2}"#);
+    assert!(next(&mut a, "no").unwrap()["why"].as_str().unwrap().contains("mixer"));
+}
+
+#[test]
+fn a_page_can_send_sounds_but_nothing_else() {
+    let folder = std::env::temp_dir().join(format!("sir-upload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let r = Rig::with(Some(folder.join("config.json")));
+    let token = r.token();
+    let wav = crate::sounds::starter_wav();
+    let own = format!("http://{}", r.host());
+    let send = |token: &str, origin: &str, name: &str, length: usize, body: &[u8]| {
+        let mut s = TcpStream::connect(r.host()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "POST /sound HTTP/1.1\r\nHost: {}\r\nOrigin: {origin}\r\nCookie: sir_dashboard={token}\r\nx-name: {name}\r\nx-board: 1\r\nContent-Length: {length}\r\n\r\n", r.host()).unwrap();
+        let _ = s.write_all(body);
+        if body.len() < length {
+            let _ = s.shutdown(std::net::Shutdown::Write);
+        }
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).to_string()
+    };
+    let count = || r.state.peek(|c| c.sounds.sounds().count());
+    let a = send(&token, &own, "..%2F..%5CMy%20h%C3%B6rn%00.wav", wav.len(), &wav);
+    assert!(a.starts_with("HTTP/1.1 200") && a.contains("\"id\""), "{a}");
+    r.state.peek(|c| {
+        let s = c.sounds.sounds().next().unwrap();
+        assert!(s.name.contains("My h\u{f6}rn") && !s.file.contains("..\\") && !s.file.contains('/'), "{} {}", s.name, s.file);
+        assert!(folder.join("sounds").join(&s.file).is_file());
+    });
+    let junk: Vec<u8> = (0..50_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+    for (token, origin, name, length, body, want) in [
+        (token.as_str(), "http://evil.example", "a.wav", wav.len(), &wav[..], "403"), ("", &own, "a.wav", wav.len(), &wav[..], "401"), (&token, &own, "a.wav", 0, &[][..], "400"),
+        (&token, &own, "a.mp3", junk.len(), &junk[..], "400"), (&token, &own, "a.exe", junk.len(), &junk[..], "400"), (&token, &own, "a.wav", server::UPLOAD + 1, &[][..], "413"),
+        (&token, &own, "a.wav", wav.len() + 5000, &wav[..], "400"), (&token, &own, "%zz", 5, b"12345", "400"),
+    ] {
+        let a = send(token, origin, name, length, body);
+        assert!(a.starts_with(&format!("HTTP/1.1 {want}")), "{name} {length}: {a}");
+    }
+    r.state.remote.set_view_only(&r.state.remote.devices()[0].0.id, true);
+    assert!(send(&token, &own, "a.wav", wav.len(), &wav).starts_with("HTTP/1.1 403"));
+    assert_eq!(count(), 1);
+    assert_eq!(std::fs::read_dir(folder.join("sounds")).unwrap().count(), 1, "nothing is left of the others");
+    assert!(r.get("/").starts_with("HTTP/1.1 200"));
+    drop(r);
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]
@@ -420,6 +578,7 @@ fn settings_arrive_when_they_change_and_only_then() {
 #[test]
 fn a_viewer_sees_but_cannot_touch() {
     let r = Rig::new();
+    r.state.edit(crate::demo::play_things);
     let mut ws = r.open(&r.token());
     let id = r.state.remote.devices()[0].0.id.clone();
     next(&mut ws, "state").unwrap();

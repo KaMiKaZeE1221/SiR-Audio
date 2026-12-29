@@ -1,6 +1,8 @@
 //! Every setting the user can change. This is what gets saved to disk and what
 //! the audio engine reads.
 use crate::config::DeviceRef;
+use crate::disguises::{self, Disguise, DisguiseId, Worn};
+use crate::kept::Kept;
 use serde::{Deserialize, Serialize};
 
 pub const BANDS: usize = 10;
@@ -379,6 +381,8 @@ pub struct Mic {
     pub impact: Toggle,
     pub compressor: Toggle,
     pub smart: Smart,
+    /// The voice changer.
+    pub worn: Worn,
 }
 
 impl Default for Mic {
@@ -395,6 +399,7 @@ impl Default for Mic {
             impact: Toggle { on: false, amount: 0.4 },
             compressor: Toggle { on: false, amount: 0.4 },
             smart: Smart::default(),
+            worn: Worn::default(),
         }
     }
 }
@@ -402,7 +407,7 @@ impl Default for Mic {
 /// Where an added mic gets sound from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Source {
-    /// SiR Mic, just as apps hear it.
+    /// SiR Mic, just as apps hear it, but without the soundboard.
     Sir,
     /// The microphone you speak into, untouched.
     Raw,
@@ -545,6 +550,8 @@ pub struct Params {
     pub mic: Mic,
     pub mic_mark: Mark,
     pub master_mark: Mark,
+    /// Voices that people made themselves.
+    pub disguises: Kept<Vec<Disguise>>,
 }
 
 impl Default for Params {
@@ -565,6 +572,7 @@ impl Default for Params {
             mic: Mic::default(),
             mic_mark: Mark::default(),
             master_mark: Mark::default(),
+            disguises: Kept::default(),
         }
     }
 }
@@ -638,6 +646,41 @@ impl Params {
         }
     }
 
+    pub fn disguise(&self, id: DisguiseId) -> Option<&Disguise> {
+        disguises::ready(id).or_else(|| self.disguises.iter().find(|d| d.id == id))
+    }
+
+    /// A voice of one's own, from a copy of another or from nothing.
+    pub fn add_disguise(&mut self, mut d: Disguise) -> Option<DisguiseId> {
+        if self.disguises.len() >= disguises::MAX_OWN {
+            return None;
+        }
+        d.id = self.disguises.iter().map(|d| d.id + 1).max().unwrap_or(0).max(disguises::OWN);
+        let taken = |n: &str| disguises::READY.iter().chain(self.disguises.iter()).any(|d| d.name.eq_ignore_ascii_case(n));
+        if taken(&d.name) {
+            let base = d.name.clone();
+            d.name = (2..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap_or_default();
+        }
+        let id = d.id;
+        self.disguises.push(d);
+        Some(id)
+    }
+
+    pub fn mics_mut(&mut self) -> impl Iterator<Item = &mut Mic> {
+        std::iter::once(&mut self.mic).chain(self.voices.iter_mut().map(|v| &mut v.mic))
+    }
+
+    /// Mics that wear it go back to the plain voice.
+    pub fn remove_disguise(&mut self, id: DisguiseId) {
+        self.disguises.retain(|d| d.id != id);
+        self.mics_mut().filter(|m| m.worn.id == id).for_each(|m| m.worn = Worn::default());
+    }
+
+    /// What a mic wears right now, if anything.
+    pub fn wearing(&self, m: &Mic) -> Option<&Disguise> {
+        if m.worn.on { self.disguise(m.worn.id) } else { None }
+    }
+
     /// Whether the sound of `from` is part of the mic `id`, directly or through
     /// others. A mic is part of itself.
     pub fn hears(&self, id: ChannelId, from: ChannelId) -> bool {
@@ -681,6 +724,7 @@ impl Params {
 
     /// Takes out what a settings file must not contain, whoever wrote it.
     pub fn tidy(&mut self) {
+        disguises::tidy(&mut self.disguises);
         self.channels.iter_mut().map(|c| &mut c.strip.eq).chain([&mut self.mic.eq]).chain(self.voices.iter_mut().map(|v| &mut v.mic.eq)).for_each(Eq::tidy);
         let mut used: Vec<ChannelId> = self.channels.iter().map(|c| c.id).collect();
         self.voices.retain(|v| {

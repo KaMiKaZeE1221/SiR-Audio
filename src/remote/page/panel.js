@@ -32,6 +32,8 @@ function sections() {
   const g = hello.glyphs;
   return [
     { id: 'mixer', name: 'Mixer', glyph: g.mixer },
+    { id: 'sounds', name: 'Soundboard', glyph: g.board, live: () => playing.size > 0 },
+    { id: 'voices', name: 'Voice changer', glyph: g.changer, live: () => wornBy('mic').on || state.mics.some(m => m.worn.on) },
     { id: 'mix', name: 'ChatMix', glyph: g.mix },
     { id: 'apps', name: 'Apps', glyph: g.app },
     { id: 'tiles', name: 'My pages', glyph: g.edit, about: 'Tiles of your own' },
@@ -47,7 +49,7 @@ function sections() {
     { id: 'general', name: 'General', glyph: g.gear },
   ];
 }
-const sectionName = () => (sections().find(s => s.id === at) || { name: 'SiR Audio' }).name;
+const sectionName = () => (inside() || sections().find(s => s.id === at) || { name: 'SiR Audio' }).name;
 
 let seeking = '', newcomers = null, waiting = false, spotlight = '';
 
@@ -55,6 +57,7 @@ let seeking = '', newcomers = null, waiting = false, spotlight = '';
 function go(id, card = '') {
   // The pop-up belongs to Appearance, but can be found on its own.
   if (id === 'popup') { id = 'look'; card = 'popup'; }
+  if (!wide && id && id === above()) return turn(id);
   if (!wide && !id && history.state && history.state.inside) return history.back();
   if (!wide && id && !at) history.pushState({ inside: true }, '');
   spotlight = card;
@@ -69,7 +72,7 @@ function turn(id) {
   main.scrollTop = 0;
   lightUp();
 }
-addEventListener('popstate', () => { if (state && hello && !simple() && !wide && at) { closeSheet(); if (editing) { editing = null; } spotlight = ''; turn(''); } });
+addEventListener('popstate', () => { if (state && hello && !simple() && !wide && at) { closeSheet(); if (editing) { editing = null; } spotlight = ''; const up = above(); if (up) history.pushState({ inside: true }, ''); turn(up); } });
 
 function lightUp() {
   const box = spotlight && !waiting && main.querySelector(`[data-card="${spotlight}"]`);
@@ -87,7 +90,8 @@ function navigation() {
   const entry = s => {
     const name = el('span.grow', {}, s.name, s.about ? el('small', {}, s.about) : null), off = icon('');
     const b = el('button.row', { onclick: () => { if (s.card !== undefined) { seeking = ''; box.value = ''; } go(s.id, s.card); }, c: s.color }, icon(s.glyph), name, off, wide ? null : sign('right'));
-    if (s.card === undefined) updates.push(() => { b.classList.toggle('here', s.id === at); b.setAttribute('aria-current', s.id === at ? 'page' : 'false'); });
+    if (s.card === undefined) updates.push(() => { const here = s.id === (above() || at); b.classList.toggle('here', here); b.setAttribute('aria-current', here ? 'page' : 'false'); });
+    if (s.live) { off.className = 'livedot'; updates.push(() => { off.hidden = !s.live(); }); }
     if (s.sound) updates.push(() => {
       const t = find(s.id);
       if (!t) return;
@@ -118,7 +122,7 @@ const draw1 = (i, glyph) => draw(i, glyph);
 function everything() {
   const out = [];
   const add = (s, title, card, more = '') => out.push({ id: s.id, card, name: title, about: s.name === title ? '' : s.name, glyph: s.glyph, color: s.color, words: `${title} ${s.name} ${more}`.toLowerCase() });
-  const homes = { stream: 'mixer', defaults: 'devices', start: 'general', updates: 'general', log: 'general' };
+  const homes = { sounds: 'sounds', duck: 'sounds', stream: 'mixer', defaults: 'devices', start: 'general', updates: 'general', log: 'general' };
   const all = sections().filter(s => s.id), by = id => all.find(s => s.id === id);
   for (const s of all) {
     add(s, s.name, '');
@@ -728,17 +732,20 @@ function wideEqualizer(id, kind) {
 
 /** Icon and colour, for a channel, the mic or Master. */
 function face(of) {
-  const now = () => find(of), own = of === 'mic' || of === 'master';
+  const own = of === 'mic' || of === 'master';
+  return [marks(() => find(of), v => send({ t: 'color', id: of, v }), v => send({ t: 'icon', id: of, v })),
+    own ? el('div.actions', {}, button('undo', 'Use the usual ones again', () => { send({ t: 'icon', id: of, v: null }); send({ t: 'color', id: of, v: null }); })) : null];
+}
+function marks(now, setColor, setIcon) {
   const colours = el('div.chips.colours'), glyphs = el('div.icons');
   watch(colours, () => now().raw, () => hello.colors.map(c => {
     const o = JSON.stringify(c) === JSON.stringify(now().raw);
-    const b = el('button.swatch' + (o ? '.on' : ''), { 'aria-pressed': String(o), 'aria-label': 'Colour ' + c.join(' '), onclick: act(() => send({ t: 'color', id: of, v: c })) });
+    const b = el('button.swatch' + (o ? '.on' : ''), { 'aria-pressed': String(o), 'aria-label': 'Colour ' + c.join(' '), onclick: act(() => setColor(c)) });
     b.style.setProperty('--s', rgb(c));
     return b;
   }));
-  watch(glyphs, () => now().icon, () => hello.choices.map(([key, name, glyph]) => el('button' + (glyph === now().icon ? '.on' : ''), { 'aria-label': name, title: name, 'aria-pressed': String(glyph === now().icon), onclick: act(() => send({ t: 'icon', id: of, v: key })) }, icon(glyph))));
-  return [el('h3', {}, 'Colour'), colours, el('h3', {}, 'Icon'), glyphs,
-    own ? el('div.actions', {}, button('undo', 'Use the usual ones again', () => { send({ t: 'icon', id: of, v: null }); send({ t: 'color', id: of, v: null }); })) : null];
+  watch(glyphs, () => now().icon, () => hello.choices.map(([key, name, glyph]) => el('button' + (glyph === now().icon ? '.on' : ''), { 'aria-label': name, title: name, 'aria-pressed': String(glyph === now().icon), onclick: act(() => setIcon(key)) }, icon(glyph))));
+  return [el('h3', {}, 'Colour'), colours, el('h3', {}, 'Icon'), glyphs];
 }
 
 function identity(id) {
@@ -1012,19 +1019,20 @@ function generalPage() {
 
 // ---------------------------------------------------------------- Putting it together
 
-const PAGES = { mix: mixPage, apps: appsPage, mic: micPage, devices: devicesPage, look: lookPage, general: generalPage };
+const PAGES = { sounds: soundsPage, voices: voicesPage, mix: mixPage, apps: appsPage, mic: micPage, devices: devicesPage, look: lookPage, general: generalPage };
 
 function buildPanel() {
   const top = main.scrollTop;
   gateBar = null;
-  waiting = !!at && (!det.app || (isSound(at) && !det[at]));
+  const at = where(), inner = /^(sound|voice):(\d+)$/.exec(at);
+  waiting = !!at && (!det.app || !det.sounds || !det.voices || (isSound(at) && !det[at]));
   if (waiting) return main.replaceChildren(el('div.empty', {}, 'One moment…'));
   if (!at) {
     const n = navigation();
     on(n.update);
     main.replaceChildren(n.e);
   } else {
-    const page = el('div.panel', {}, ...[(PAGES[at] || (() => (isAdded(at) ? voicePage : channelPage)(at)))()].flat().filter(Boolean));
+    const page = el('div.panel', {}, ...[(inner ? () => (inner[1] === 'sound' ? soundPage : voiceEditor)(+inner[2]) : PAGES[at] || (() => (isAdded(at) ? voicePage : channelPage)(at)))()].flat().filter(Boolean));
     if (isSound(at)) on(() => { const t = find(at); if (t) { page.style.setProperty('--c', t.color); page.style.setProperty('--ink-c', t.ink); } });
     main.replaceChildren(page);
   }

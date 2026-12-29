@@ -41,22 +41,22 @@ fn effects_on(s: &Strip) -> usize {
 
 /// The channel that something of type `T` is being dragged for, if it was let
 /// go over `rect`.
-fn dropped<T: Send + Sync + 'static>(ui: &Ui, rect: Rect) -> Option<Arc<T>> {
+pub(super) fn dropped<T: Send + Sync + 'static>(ui: &Ui, rect: Rect) -> Option<Arc<T>> {
     let here = ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.any_released());
     if here && DragAndDrop::has_payload_of_type::<T>(ui.ctx()) { DragAndDrop::take_payload::<T>(ui.ctx()) } else { None }
 }
 
-fn over<T: Send + Sync + 'static>(ui: &Ui, rect: Rect) -> bool {
+pub(super) fn over<T: Send + Sync + 'static>(ui: &Ui, rect: Rect) -> bool {
     DragAndDrop::has_payload_of_type::<T>(ui.ctx()) && ui.rect_contains_pointer(rect)
 }
 
-fn dragging<T: Send + Sync + 'static>(ui: &Ui) -> bool {
+pub(super) fn dragging<T: Send + Sync + 'static>(ui: &Ui) -> bool {
     DragAndDrop::has_payload_of_type::<T>(ui.ctx())
 }
 
 /// Marks a place where what is being dragged can go: a soft glow for every one,
 /// and a strong one for the place it would go to now.
-fn place(ui: &Ui, rect: Rect, round: f32, color: Color32, here: bool) {
+pub(super) fn place(ui: &Ui, rect: Rect, round: f32, color: Color32, here: bool) {
     let t = here as u8 as f32;
     let p = ui.painter();
     if here {
@@ -77,7 +77,7 @@ fn no_place(ui: &Ui, rect: Rect, round: CornerRadius, back: Color32) {
 }
 
 /// Follows the pointer while something is dragged.
-fn ghost(ui: &Ui, id: Id, glyph: &str, name: &str, color: Color32) {
+pub(super) fn ghost(ui: &Ui, id: Id, glyph: &str, name: &str, color: Color32) {
     let Some(at) = ui.input(|i| i.pointer.interact_pos()) else { return };
     let p = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, id));
     let g = p.layout_no_wrap(name.to_string(), strong(14.0), pal().text);

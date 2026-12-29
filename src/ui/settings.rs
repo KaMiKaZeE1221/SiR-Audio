@@ -205,8 +205,46 @@ impl App {
                 self.key_button(ui, c, status, Action::MixLeft, w);
                 self.key_button(ui, c, status, Action::MixRight, w);
             });
+            ui.add_space(4.0);
+            hairline(ui);
+            let held = c.hotkeys.iter().any(|h| matches!(h.0, Action::Wear(_) | Action::WearHeld(_)));
+            head(ui, ["", "Press", if held { "Only while held" } else { "" }, ""]);
+            ui.horizontal(|ui| {
+                name(ui, icons::BOARD, pal().dim, "Stop all sounds");
+                self.key_button(ui, c, status, Action::StopSounds, w);
+            });
+            let mics: Vec<_> = std::iter::once(Target::Mic).chain(c.params.voices.iter().map(|v| Target::Voice(v.id))).collect();
+            for t in mics {
+                ui.horizontal(|ui| {
+                    name(ui, icons::CHANGER, pal().dim, &if t == Target::Mic { "Voice changer".into() } else { format!("Voice changer, {}", t.name(&c.params)) });
+                    self.key_button(ui, c, status, Action::Disguise(t), w);
+                });
+            }
+            // Those of sounds and voices are set on their own pages.
+            let of_voice = |a: &Action| if let Action::Wear(id) | Action::WearHeld(id) = a { c.params.disguise(*id).cloned() } else { None };
+            let mut voices: Vec<Disguise> = Vec::new();
+            for d in c.hotkeys.iter().filter_map(|h| of_voice(&h.0)) {
+                if voices.iter().all(|v| v.id != d.id) {
+                    voices.push(d);
+                }
+            }
+            for d in voices {
+                ui.horizontal(|ui| {
+                    name(ui, icons::channel(&d.icon), rgb(d.color), &d.name);
+                    self.key_button(ui, c, status, Action::Wear(d.id), w);
+                    self.key_button(ui, c, status, Action::WearHeld(d.id), w);
+                });
+            }
+            let sounds: Vec<Sound> = c.hotkeys.iter().filter_map(|h| if let Action::Play(id) = h.0 { c.sounds.sound(id).cloned() } else { None }).collect();
+            for s in sounds {
+                ui.horizontal(|ui| {
+                    name(ui, icons::channel(&s.icon), rgb(s.color), &s.name);
+                    self.key_button(ui, c, status, Action::Play(s.id), w);
+                });
+            }
+            caption(ui, "Every sound and every voice can have its own shortcut. Set it on its page.");
             if !c.lost_keys.is_empty() {
-                let names: Vec<_> = c.lost_keys.iter().map(|a| a.label(&c.params)).collect();
+                let names: Vec<_> = c.lost_keys.iter().map(|a| c.label(*a)).collect();
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     glyph(ui, icons::WARN, 16.0, pal().warn);

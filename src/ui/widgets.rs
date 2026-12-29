@@ -455,40 +455,65 @@ pub fn switch_row(ui: &mut Ui, on: &mut bool, color: Color32, label: &str) -> bo
     .inner
 }
 
+/// How a slider runs.
+pub struct Scale<'a> {
+    pub range: std::ops::RangeInclusive<f32>,
+    /// Even steps to the ear, as for a pitch in Hz.
+    pub log: bool,
+    /// Where a double-click takes it.
+    pub rest: f32,
+    /// Least width of the label, so that sliders line up.
+    pub room: f32,
+    pub hint: &'a str,
+}
+
 /// Label, slider and value on one line.
 pub fn slide(ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, color: Color32, fmt: impl Fn(f32) -> String) -> bool {
+    let rest = if *range.start() < 0.0 { 0.0 } else { f32::NAN };
+    slide_on(ui, label, v, Scale { range, log: false, rest, room: 74.0, hint: "" }, color, fmt)
+}
+
+pub fn slide_on(ui: &mut Ui, label: &str, v: &mut f32, scale: Scale, color: Color32, fmt: impl Fn(f32) -> String) -> bool {
     let mut changed = false;
+    let range = scale.range;
     ui.horizontal(|ui| {
         let name = ui.painter().layout_no_wrap(label.into(), plain(14.0), pal().dim);
-        let room = name.size().x.max(if ui.available_width() < 250.0 { 0.0 } else { 74.0 }) + 4.0;
-        let (r, _) = ui.allocate_exact_size(vec2(room, 26.0), Sense::hover());
+        let room = name.size().x.max(if ui.available_width() < 250.0 { 0.0 } else { scale.room }) + 4.0;
+        let (r, name_r) = ui.allocate_exact_size(vec2(room, 26.0), Sense::hover());
+        if !scale.hint.is_empty() {
+            name_r.on_hover_text(scale.hint);
+        }
         ui.painter().galley(pos2(r.left(), r.center().y - name.size().y / 2.0), name, pal().dim);
         let w = (ui.available_width() - 64.0).max(50.0);
         let (rect, mut r) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click_and_drag());
         let (lo, hi) = (*range.start(), *range.end());
         let track = Rect::from_center_size(rect.center(), vec2(w - 16.0, 4.0));
+        let part = |v: f32| if scale.log { (v / lo).ln() / (hi / lo).ln() } else { (v - lo) / (hi - lo) };
+        let value = |t: f32| if scale.log { lo * (hi / lo).powf(t) } else { lo + (hi - lo) * t };
         if let Some(p) = r.interact_pointer_pos().filter(|_| r.dragged() || r.is_pointer_button_down_on()) {
             let t = ((p.x - track.left()) / track.width()).clamp(0.0, 1.0);
-            let step = if hi - lo > 5.0 { 0.5 } else { 0.01 };
-            *v = ((lo + (hi - lo) * t) / step).round() * step;
+            let new = value(t);
+            // Three digits are enough for anyone.
+            let step = if scale.log { 10f32.powf(new.log10().floor() - 2.0) } else if hi - lo > 5.0 { 0.5 } else { 0.01 };
+            *v = ((new / step).round() * step).clamp(lo, hi);
             r.mark_changed();
         }
-        if r.double_clicked() && lo < 0.0 {
-            *v = 0.0;
+        if r.double_clicked() && !scale.rest.is_nan() {
+            *v = scale.rest;
             r.mark_changed();
         }
         if r.has_focus() {
             ui.memory_mut(|m| m.set_focus_lock_filter(r.id, EventFilter { horizontal_arrows: true, ..Default::default() }));
             let d = ui.input(|i| i.num_presses(Key::ArrowRight) as i32 - i.num_presses(Key::ArrowLeft) as i32);
             if d != 0 {
-                *v = (*v + d as f32 * (hi - lo) / 50.0).clamp(lo, hi);
+                *v = value((part(*v) + d as f32 / 50.0).clamp(0.0, 1.0)).clamp(lo, hi);
                 r.mark_changed();
             }
         }
         let shown = *v as f64;
         let enabled = ui.is_enabled();
         r.widget_info(|| WidgetInfo::slider(enabled, shown, label));
-        let x = |v: f32| track.left() + track.width() * ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let x = |v: f32| track.left() + track.width() * part(v).clamp(0.0, 1.0);
         let c = if enabled { color } else { pal().faint };
         let from = x(if lo < 0.0 && hi > 0.0 { 0.0 } else { lo });
         let p = ui.painter();

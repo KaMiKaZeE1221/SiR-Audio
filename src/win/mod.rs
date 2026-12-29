@@ -5,6 +5,7 @@ pub mod keys;
 pub mod network;
 pub mod osd;
 pub mod pace;
+pub mod pick;
 pub mod policy;
 pub mod process;
 pub mod runtime;

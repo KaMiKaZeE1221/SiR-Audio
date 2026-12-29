@@ -192,6 +192,16 @@ pub static APP: LazyLock<Vec<Card<Config>>> = LazyLock::new(|| {
             switch!("popup.on", "Show the volume on screen", "", "", show_volume),
             slide!("popup.seconds", "Stays for", "", "", range::STAYS, Seconds, popup.seconds),
         ]),
+        card("sounds", "sound", "Volume of all sounds", "How loud they are for others and for you.", vec![
+            slide!("sounds.others", "Others", "", "", range::PART, Percent, sounds.others),
+            slide!("sounds.me", "You", "", "", range::PART, Percent, sounds.me),
+            switch!("sounds.even", "Make all sounds equally loud", "", "", sounds.even),
+            switch!("sounds.muted", "Play while muted", "Others hear sounds even while your mic is muted. Your voice stays muted.", "", sounds.through_mute),
+        ]),
+        card("duck", "background", "Lower my voice", "Turns your voice down while a sound plays, and back up right after. It never touches your mic's own volume.", vec![
+            switch!("duck.on", "Lower my voice", "", "", sounds.duck),
+            slide!("duck.by", "By", "", "", crate::sounds::DUCK, Loudness, sounds.duck_db),
+        ]),
         card("start", "power", "Starting and closing", "", vec![
             switch!("tray.close", "Keep running in the tray when closed", "", "", close_to_tray),
             switch!("tray.minimize", "Minimize to the tray", "", "", minimize_to_tray),
@@ -311,7 +321,7 @@ mod tests {
     /// The page says the same as the app, and takes the same values.
     #[test]
     fn the_page_offers_what_the_app_does() {
-        let app = concat!(include_str!("../ui/channel.rs"), include_str!("../ui/settings.rs"), include_str!("../ui/looks.rs"), include_str!("../ui/eq_view.rs"));
+        let app = concat!(include_str!("../ui/channel.rs"), include_str!("../ui/settings.rs"), include_str!("../ui/looks.rs"), include_str!("../ui/eq_view.rs"), include_str!("../ui/sounds.rs"));
         check(&STRIP, app);
         check(&VOICE, app);
         check(&APP, app);

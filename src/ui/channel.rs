@@ -197,19 +197,27 @@ impl App {
                 (&mut ch.name, &mut ch.icon, &mut ch.color, "Channel")
             }
         };
+        debug_assert!((icons::channel(icon), rgb(*shade)) == (glyph, color));
+        self.face_and_name(ui, ("name", id), rect, (name, icon, shade), usual);
+    }
+
+    /// The round mark and the name of anything that has both. `usual` is what it
+    /// is called if the name is left empty.
+    pub(super) fn face_and_name(&mut self, ui: &mut Ui, key: impl std::hash::Hash + std::fmt::Debug, rect: Rect, (name, icon, shade): (&mut String, &mut String, &mut [u8; 3]), usual: &str) {
+        let (glyph, color) = (icons::channel(icon), rgb(*shade));
         let mut m = Mark { icon: Some(icon.clone()), color: Some(*shade) };
         face(ui, rect, &mut m, glyph, color, false);
         (*icon, *shade) = (m.icon.unwrap_or_default(), m.color.unwrap_or(*shade));
 
         ui.add_space(2.0);
-        let field = ui.scope_id().with(("name", id));
+        let field = Id::unique(("named", key));
         let editing = ui.memory(|m| m.has_focus(field));
         let g = ui.painter().layout_no_wrap(name.clone(), strong(24.0), pal().text);
         let width = (g.size().x + 30.0).clamp(120.0, (ui.available_width() - 330.0).max(140.0));
         let edit = TextEdit::singleline(name)
             .id(field)
             .font(strong(24.0))
-            .char_limit(32)
+            .char_limit(40)
             .desired_width(width)
             .frame(Frame::new().fill(if editing { pal().well } else { Color32::TRANSPARENT }).corner_radius(rd(8.0)).inner_margin(Margin::symmetric(8, 4)));
         let r = ui.add(edit);
@@ -363,8 +371,10 @@ impl App {
         let read = |v: &std::sync::atomic::AtomicU32| f32::from_bits(v.load(Relaxed));
         let shared = &self.state.shared;
         let live = (read(&shared.gate_level), shared.gate_open.load(Relaxed));
-        let (d, m) = (&mut c.devices, &mut c.params.mic);
+        let m = &mut c.params.mic;
         card(ui, |ui| clean_voice(ui, &mut m.denoise, color));
+        self.disguise_card(ui, c, Target::Mic, color);
+        let (d, m) = (&mut c.devices, &mut c.params.mic);
         let n = columns(ui);
         let (mic, mic_out, gain, out) = (&mut d.mic, &mut d.mic_out, &mut m.gain_db, &mut m.out);
         let (background, impact) = (&mut m.background, &mut m.impact);
@@ -545,7 +555,7 @@ pub(super) fn face_menu(ui: &mut Ui, m: &mut Mark, glyph: &str, color: Color32, 
         });
     }
     menu_heading(ui, "Icon");
-    for row in icons::CHOICES.chunks(6) {
+    for row in icons::CHOICES.chunks(9) {
         ui.horizontal(|ui| {
             for (key, name, sign) in row {
                 let (rect, r) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());

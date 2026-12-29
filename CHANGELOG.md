@@ -6,6 +6,23 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
+## [0.10.0] - 2026-12-29
+
+### Added
+- **A soundboard.** Add MP3, OGG (Vorbis and Opus), WAV and FLAC files by dropping them on the page or choosing them. The app keeps its own copies. Sounds sit on boards you name and arrange, with search, icons and colours. Each has its volume, start and end on a waveform, fades, repeat, a shortcut, and one of five ways to play: once, restart, start and stop, while held, or overlapping. Sounds can be made equally loud, and one button or shortcut stops them all.
+- Each board plays into SiR Mic, any added mic, your headphones, or several of these, and a sound can differ from its board. Others and you have separate volumes. Your voice can be lowered while a sound plays; that is off unless you turn it on.
+- **A voice changer**, for SiR Mic and each added mic: 20 ready-made voices, and an editor to make your own from any of them or from nothing. Compare before and after, undo, duplicate, and share voices as files. Pitch and body size are separate. Voices that shift pitch add up to about 30 ms.
+- Shortcuts for every sound and voice, for voices also while a key is held, for stopping all sounds, and for turning the voice changer on and off. The rules are the same as before.
+- A voice that is on is shown in the sidebar, on the mic and in the tray. After a restart it is off, unless you choose otherwise.
+- **Both on the dashboard**, with large buttons that show what is playing and which voice is on. They are pages in Advanced, tiles for your own pages, and tabs in Basic if you turn them on. Sounds of up to 25 MB can be sent from a phone, and voices can be edited there. Devices set to view only can't do any of this.
+
+### Good to know
+- Start and end, a route of its own and the shortcut of a sound are set on the PC, not on the dashboard.
+- Going back to 0.9.2 works; it ignores the new shortcuts, and the next change you make there forgets sounds and voices. The sound files stay.
+
+### Not confirmed yet
+- The voices were checked with measurements and recordings, not in a real call. How they suit your own voice is for your ears.
+
 ## [0.9.2] - 2026-12-29
 
 ### Fixed

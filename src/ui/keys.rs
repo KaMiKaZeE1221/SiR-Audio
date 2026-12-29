@@ -90,7 +90,7 @@ impl App {
             Some(h) => keys_name(&h),
             None => "Not set".into(),
         };
-        let said = format!("{}: {text}", action.label(&c.params));
+        let said = format!("{}: {text}", c.label(action));
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &said));
         let p = ui.painter();
         let rest = if bound.is_some() { pal().raised } else { pal().well };
@@ -131,7 +131,7 @@ impl App {
         } else if let Some(why) = no_use {
             r.on_hover_text(why);
         } else {
-            r.on_hover_text(action.label(&c.params));
+            r.on_hover_text(c.label(action));
         }
     }
 
@@ -192,7 +192,7 @@ impl App {
         let shown = Modal::new(Id::unique("conflict")).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             heading(ui, icons::KEYS, "Those keys are taken", "", pal().warn, |_| {});
-            ui.label(format!("{} is already the shortcut for “{}”.", keys_name(&keys), owner.label(&c.params)));
+            ui.label(format!("{} is already the shortcut for “{}”.", keys_name(&keys), c.label(owner)));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if button(ui, "", "Use it here instead", Look::Main).clicked() {

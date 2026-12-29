@@ -1,6 +1,8 @@
 //! The mixer itself. No devices in here: audio goes in, mixes come out.
-use crate::dsp::{db, dynamics::*, eq::{Curve, EqChain}, from_db, noise::*, spatial::Virtualizer};
+use crate::disguises::Fx;
+use crate::dsp::{db, disguise::Wardrobe, dynamics::*, eq::{Curve, EqChain}, from_db, noise::*, spatial::Virtualizer};
 use crate::params::*;
+use crate::sounds::player::{Deck, Player};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +22,8 @@ struct Plan {
     mic_curve: Arc<Curve>,
     channel_curves: Vec<Arc<Curve>>,
     voice_curves: Vec<Arc<Curve>>,
+    /// What each mic wears: SiR Mic first, then the added ones.
+    worn: Vec<Option<(u32, Fx)>>,
 }
 
 impl Plan {
@@ -36,7 +40,8 @@ impl Plan {
         let voice_curves = params.voices.iter().map(|v| {
             make(&v.mic.eq, last.and_then(|l| l.params.voices.iter().zip(&l.voice_curves).find(|o| o.0.id == v.id)).map(|o| (&o.0.mic.eq, o.1)))
         }).collect();
-        Self { params, mic_curve, channel_curves, voice_curves }
+        let worn = std::iter::once(&params.mic).chain(params.voices.iter().map(|v| &v.mic)).map(|m| params.wearing(m).map(|d| (d.id, d.fx.clone()))).collect();
+        Self { params, mic_curve, channel_curves, voice_curves, worn }
     }
 }
 
@@ -60,7 +65,16 @@ struct Mailbox {
     known_voices: Vec<ChannelId>,
     fresh_voices: Vec<Box<VoiceNode>>,
     retired_voices: Vec<Box<VoiceNode>>,
+    /// Mics that have a voice changer, or are about to get it. None is made
+    /// before it is first used.
+    dressed: Vec<ChannelId>,
+    fresh_wear: Vec<(ChannelId, Box<Wardrobe>)>,
     old: Vec<Arc<Plan>>,
+}
+
+/// The mics that wear something.
+fn wearers(p: &Params) -> impl Iterator<Item = ChannelId> + '_ {
+    std::iter::once((MIC, &p.mic)).chain(p.voices.iter().map(|v| (v.id, &v.mic))).filter(|m| p.wearing(m.1).is_some()).map(|m| m.0)
 }
 
 /// Shared between the audio thread and the window.
@@ -79,6 +93,12 @@ pub struct Shared {
     denoise: Mutex<Denoise>,
     pub gate_open: AtomicBool,
     pub gate_level: AtomicU32,
+    /// The way to the soundboard's player, and what it plays.
+    pub deck: Arc<Deck>,
+    /// How much later SiR Mic comes out because of the voice changer.
+    pub worn_ms: AtomicU32,
+    /// What a voice is turned down to while a sound plays.
+    pub duck: AtomicU32,
 }
 
 impl Shared {
@@ -86,6 +106,8 @@ impl Shared {
         Arc::new(Self {
             denoise: Mutex::new(p.mic.denoise),
             mail: Mutex::new(Mailbox {
+                dressed: wearers(&p).collect(),
+                fresh_wear: Vec::with_capacity(MAX_MICS + 1),
                 known: p.channels.iter().map(|c| c.id).collect(),
                 known_voices: p.voices.iter().map(|v| v.id).collect(),
                 fresh_voices: Vec::with_capacity(MAX_MICS * 2),
@@ -102,6 +124,9 @@ impl Shared {
             tap: Mutex::new(vec![0.0; TAP]),
             gate_open: AtomicBool::new(true),
             gate_level: AtomicU32::new((-60f32).to_bits()),
+            deck: Arc::default(),
+            worn_ms: AtomicU32::new(0),
+            duck: AtomicU32::new(1f32.to_bits()),
         })
     }
 
@@ -112,10 +137,11 @@ impl Shared {
         let last = self.mail.lock().unwrap().params.clone();
         let new = Arc::new(Plan::new(p.clone(), Some(&last)));
         let has_voice = |id: ChannelId| p.voices.iter().any(|v| v.id == id);
-        let (known, known_voices) = {
+        let (known, known_voices, dressed) = {
             let m = self.mail.lock().unwrap();
-            (m.known.clone(), m.known_voices.clone())
+            (m.known.clone(), m.known_voices.clone(), m.dressed.clone())
         };
+        let made_wear: Vec<_> = wearers(p).filter(|id| !dressed.contains(id)).map(|id| (id, Box::new(Wardrobe::new(BLOCK)))).collect();
         let made: Vec<_> = p.channels.iter().filter(|c| !known.contains(&c.id)).map(|c| Box::new(Node::new(c.id))).collect();
         let made_voices: Vec<_> = p.voices.iter().filter(|v| !known_voices.contains(&v.id)).map(|v| Box::new(VoiceNode::new(v.id))).collect();
         let rubbish = {
@@ -134,6 +160,14 @@ impl Shared {
                     m.fresh_voices.push(node);
                 }
             }
+            m.dressed.retain(|id| *id == MIC || has_voice(*id));
+            for (id, w) in made_wear {
+                if !m.dressed.contains(&id) {
+                    m.dressed.push(id);
+                    m.fresh_wear.push((id, w));
+                }
+            }
+            let unworn: Vec<_> = m.fresh_wear.extract_if(.., |w| w.0 != MIC && !has_voice(w.0)).collect();
             let last = std::mem::replace(&mut m.params, new);
             self.version.fetch_add(1, Relaxed);
             let nodes: Vec<_> = m.retired.drain(..).collect();
@@ -141,7 +175,7 @@ impl Shared {
             let unused: Vec<_> = m.fresh.extract_if(.., |n| !has(n.id)).collect();
             let voices: Vec<_> = m.retired_voices.drain(..).collect();
             let unused_voices: Vec<_> = m.fresh_voices.extract_if(.., |n| !has_voice(n.id)).collect();
-            (nodes, old, unused, last, voices, unused_voices)
+            (nodes, old, unused, last, voices, unused_voices, unworn)
         };
         drop(rubbish);
     }
@@ -271,6 +305,7 @@ struct MicFx {
     gate: NoiseGate,
     comp: Compressor,
     smart: SmartVolume,
+    wear: Option<Box<Wardrobe>>,
     gain: Glide,
     to_monitor: Glide,
     to_stream: Glide,
@@ -279,12 +314,17 @@ struct MicFx {
 
 impl MicFx {
     /// The effects of a mic. Returns the level its gate goes by.
-    fn process(&mut self, m: &Mic, mic: &mut [f32]) -> f32 {
+    fn process(&mut self, m: &Mic, worn: &Option<(u32, Fx)>, mic: &mut [f32]) -> f32 {
         self.gain.scale(from_db(m.gain_db), mic);
         self.reduction.process(m.background, m.impact, mic);
         // Right before the gate: this is what the threshold is compared with.
         let raw = mic.iter().fold(0.0f32, |a, s| a.max(s.abs()));
         self.gate.process(m.gate, mic);
+        // After everything that listens for noise, so that it hears a plain
+        // voice, and an echo isn't cut off.
+        if let Some(w) = &mut self.wear {
+            w.process(worn.as_ref().map(|w| (w.0, &w.1)), mic);
+        }
         self.eq.process(mic);
         self.comp.process(m.compressor, mic);
         self.smart.process(m.smart, mic);
@@ -329,6 +369,7 @@ pub struct Engine {
     /// In the same order as `params.voices`.
     voices: Vec<Box<VoiceNode>>,
     fx: MicFx,
+    player: Player,
     master: Glide,
     stream_master: Glide,
     limiters: [Limiter; 3],
@@ -344,18 +385,29 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(shared: Arc<Shared>) -> Self {
-        let params = shared.mail.lock().unwrap().params.clone();
+        let (params, dressed) = {
+            let mut m = shared.mail.lock().unwrap();
+            // One that came before had them; so does this one.
+            drop(m.fresh_wear.drain(..).collect::<Vec<_>>());
+            (m.params.clone(), m.dressed.clone())
+        };
+        let wear = |id: ChannelId| dressed.contains(&id).then(|| Box::new(Wardrobe::new(BLOCK)));
         let mut nodes = Vec::with_capacity(MAX_CHANNELS * 2);
         nodes.extend(params.channels.iter().map(|c| Box::new(Node::new(c.id))));
         let mut voices = Vec::with_capacity(MAX_MICS * 2);
-        voices.extend(params.voices.iter().map(|v| Box::new(VoiceNode::new(v.id))));
+        voices.extend(params.voices.iter().map(|v| {
+            let mut n = Box::new(VoiceNode::new(v.id));
+            n.fx.wear = wear(v.id);
+            n
+        }));
         Self {
             params,
+            player: Player::new(shared.deck.clone(), BLOCK),
             shared,
             version: 0,
             nodes,
             voices,
-            fx: MicFx::default(),
+            fx: MicFx { wear: wear(MIC), ..Default::default() },
             master: Glide::default(),
             stream_master: Glide::default(),
             limiters: Default::default(),
@@ -410,6 +462,13 @@ impl Engine {
             }
         }
         self.fx.eq.set(&self.params.mic_curve);
+        while let Some((id, w)) = m.fresh_wear.pop() {
+            if id == MIC {
+                self.fx.wear = Some(w);
+            } else if let Some(n) = self.voices.iter_mut().find(|n| n.id == id) {
+                n.fx.wear = Some(w);
+            }
+        }
     }
 
     /// Starts a block of silence.
@@ -478,7 +537,7 @@ impl Engine {
                     }
                 }
                 let m = &v.mic;
-                n.fx.process(m, &mut n.buf);
+                n.fx.process(m, &p.worn[i + 1], &mut n.buf);
                 shared.write_tap(v.id, &n.buf);
                 shared.meter(VOICE_METER + i, &n.buf, m.out.gain());
                 n.fx.to_out.add(m.out.gain(), &n.buf, &mut n.out);
@@ -515,7 +574,10 @@ impl Engine {
         }
 
         let (m, fx, mic) = (&p.mic, &mut self.fx, &mut self.mic);
-        let raw = fx.process(m, mic);
+        let raw = fx.process(m, &p.worn[0], mic);
+        if let Some(w) = &fx.wear {
+            shared.worn_ms.store(w.delay_ms().to_bits(), Relaxed);
+        }
         shared.gate_open.store(fx.gate.open, Relaxed);
         shared.gate_level.store(db(raw).to_bits(), Relaxed);
         shared.write_tap(MIC, mic);
@@ -524,9 +586,17 @@ impl Engine {
         let side = if m.sidetone.on { m.sidetone.amount * m.sidetone.amount } else { 0.0 };
         fx.to_monitor.add(side, mic, &mut self.monitor);
         let stream = if p.streamer_mode { m.stream.gain() } else { 0.0 };
-        fx.to_stream.add(stream, mic, &mut self.stream);
+        fx.to_stream.add(stream * self.player.duck(), mic, &mut self.stream);
         self.limiters[2].process(&mut self.mic_out);
         self.process_voices();
+        // After everything a voice goes through, and after added mics have taken
+        // theirs: nothing cuts a sound up or plays it twice.
+        if !self.player.idle() {
+            let duck = f32::from_bits(shared.duck.load(Relaxed));
+            let sir = std::iter::once((MIC, &mut self.mic_out[..]));
+            let mics = p.voices.iter().zip(&mut self.voices).map(|(v, n)| (v.id, &mut n.out[..]));
+            self.player.process(duck, &mut self.monitor, &mut self.stream, sir.chain(mics));
+        }
 
         self.master.scale(p.master.gain(), &mut self.monitor);
         self.stream_master.scale(p.stream_master.gain(), &mut self.stream);

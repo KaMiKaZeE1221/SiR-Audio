@@ -23,12 +23,25 @@ struct Heard {
     choosing: bool,
     /// Assigned keys that are down, to tell a press from holding on.
     down: HashSet<u32>,
-    fired: Vec<Action>,
+    fired: Vec<(Action, u32)>,
     pressed: Option<Hotkey>,
 }
 
 thread_local! {
     static HEARD: RefCell<Heard> = RefCell::default();
+}
+
+/// Whether the main key of a shortcut is down.
+pub fn is_down(key: u32) -> bool {
+    // With Num Lock off, the number pad has other codes.
+    const OFF: [u32; 10] = [0x2D, 0x23, 0x28, 0x22, 0x25, 0x0C, 0x27, 0x24, 0x26, 0x21];
+    let other = match key {
+        0x60..=0x69 => OFF[key as usize - 0x60],
+        0x6E => 0x2E,
+        _ => key,
+    };
+    let down = |k: u32| unsafe { GetAsyncKeyState(k as i32) } < 0;
+    down(key) || down(other)
 }
 
 pub struct Ears {
@@ -73,7 +86,7 @@ fn hear(h: &mut Heard, key: u32, up: bool, m: (bool, bool, bool)) {
         h.down.remove(&key);
     } else if let Some((action, _)) = h.want.iter().find(|w| w.1 == keys) {
         if h.down.insert(key) || action.repeats() {
-            h.fired.push(*action);
+            h.fired.push((*action, key));
         }
     }
 }
@@ -170,7 +183,7 @@ impl Ears {
 
     /// Call often. Listens only while there is something to listen for, and
     /// returns what the pressed keys ask for.
-    pub fn update(&mut self, state: &State) -> Vec<Action> {
+    pub fn update(&mut self, state: &State) -> Vec<(Action, u32)> {
         let choosing = state.choosing_keys.load(Relaxed);
         let want: Vec<_> = state.peek(|c| c.hotkeys.iter().filter(|h| h.1.shared()).copied().collect());
         let on = choosing || !want.is_empty();
@@ -179,7 +192,7 @@ impl Ears {
             let mut h = h.borrow_mut();
             if h.want != want {
                 for (action, keys) in want.iter().filter(|w| !h.want.contains(w)) {
-                    note!("Shortcut {} = {}: shared with other programs", state.peek(|c| action.label(&c.params)), crate::ui::keys_name(keys));
+                    note!("Shortcut {} = {}: shared with other programs", state.peek(|c| c.label(*action)), crate::ui::keys_name(keys));
                 }
                 h.want = want;
             }
@@ -230,7 +243,7 @@ mod tests {
             hear(&mut h, 0x6B, false, NONE);
             hear(&mut h, 0x6D, false, NONE);
         }
-        assert_eq!(h.fired, [up, mute, up, up]);
+        assert_eq!(h.fired.iter().map(|f| f.0).collect::<Vec<_>>(), [up, mute, up, up]);
         hear(&mut h, 0x6D, true, NONE);
         hear(&mut h, 0x6D, false, NONE);
         assert_eq!(h.fired.len(), 5);

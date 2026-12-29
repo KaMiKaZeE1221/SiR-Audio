@@ -1,10 +1,12 @@
 //! Saved settings, and the live copy every part of the app shares.
 use crate::cards::{CardState, Format, Key, Plugged, Wanted};
+use crate::disguises::DisguiseId;
 use crate::engine::Shared;
 use crate::log::Level;
 use crate::looks::Looks;
 use crate::params::*;
 use crate::presets::Preset;
+use crate::sounds::SoundId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -91,6 +93,15 @@ pub enum Action {
     Down(Target),
     MixLeft,
     MixRight,
+    /// Whatever pressing the sound's button does.
+    Play(SoundId),
+    StopSounds,
+    /// The voice changer of a mic, on or off.
+    Disguise(Target),
+    /// Puts a voice on SiR Mic, or takes it off again.
+    Wear(DisguiseId),
+    /// For as long as the keys are held.
+    WearHeld(DisguiseId),
 }
 
 impl Target {
@@ -111,12 +122,27 @@ impl Target {
             Self::Voice(id) => p.voice_mut(id).map(|v| &mut v.mic.out),
         }
     }
+
+    pub fn mic(self, p: &mut Params) -> Option<&mut Mic> {
+        match self {
+            Self::Mic => Some(&mut p.mic),
+            Self::Voice(id) => p.voice_mut(id).map(|v| &mut v.mic),
+            _ => None,
+        }
+    }
+}
+
+/// Up to 0.9.2, a settings file with a shortcut it doesn't know couldn't be read
+/// at all. So newer kinds are kept apart, where it doesn't look, and anything
+/// unknown in there is left out.
+fn known<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(Action, Hotkey)>, D::Error> {
+    Ok(Vec::<Value>::deserialize(d)?.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
 }
 
 impl Action {
     pub fn target(self) -> Option<Target> {
         match self {
-            Self::Mute(t) | Self::Up(t) | Self::Down(t) => Some(t),
+            Self::Mute(t) | Self::Up(t) | Self::Down(t) | Self::Disguise(t) => Some(t),
             _ => None,
         }
     }
@@ -128,12 +154,22 @@ impl Action {
             Self::Down(t) => format!("{}, volume down", t.name(p)),
             Self::MixLeft => "ChatMix to the left".into(),
             Self::MixRight => "ChatMix to the right".into(),
+            // Its name is known to the soundboard; see `Config::label`.
+            Self::Play(_) => "A sound".into(),
+            Self::StopSounds => "Stop all sounds".into(),
+            Self::Disguise(t) => format!("{}, voice changer", t.name(p)),
+            Self::Wear(id) => format!("Voice: {}", p.disguise(id).map_or("removed", |d| &d.name)),
+            Self::WearHeld(id) => format!("Voice: {}, while held", p.disguise(id).map_or("removed", |d| &d.name)),
         }
     }
 
-    /// Holding the keys keeps going, except for mute, which would flicker.
+    /// Holding the keys keeps going. Mute and the like would flicker.
     pub fn repeats(self) -> bool {
-        !matches!(self, Self::Mute(_))
+        matches!(self, Self::Up(_) | Self::Down(_) | Self::MixLeft | Self::MixRight)
+    }
+
+    fn new_in_0_10(&self) -> bool {
+        matches!(self, Self::Play(_) | Self::StopSounds | Self::Disguise(_) | Self::Wear(_) | Self::WearHeld(_))
     }
 
     pub fn apply(self, p: &mut Params) {
@@ -156,6 +192,17 @@ impl Action {
             }
             Self::MixLeft => p.chatmix = nudge(p.chatmix, -0.1).max(-1.0),
             Self::MixRight => p.chatmix = nudge(p.chatmix, 0.1).min(1.0),
+            Self::Disguise(t) => {
+                if let Some(m) = t.mic(p) {
+                    m.worn.on ^= true;
+                }
+            }
+            Self::Wear(id) if p.disguise(id).is_some() => {
+                let w = &mut p.mic.worn;
+                *w = crate::disguises::Worn { on: !(w.on && w.id == id), id };
+            }
+            Self::WearHeld(id) if p.disguise(id).is_some() => p.mic.worn = crate::disguises::Worn { on: true, id },
+            Self::Wear(_) | Self::WearHeld(_) | Self::Play(_) | Self::StopSounds => {}
         }
     }
 }
@@ -300,6 +347,9 @@ pub struct Config {
     pub catch_all: Option<ChannelId>,
     pub presets: Vec<Preset>,
     pub hotkeys: Vec<(Action, Hotkey)>,
+    /// Only in the file: those that 0.9.2 doesn't know.
+    #[serde(deserialize_with = "known")]
+    pub more_hotkeys: Vec<(Action, Hotkey)>,
     /// Show the volume on screen for a moment when a shortcut changes it.
     pub show_volume: bool,
     pub popup: VolumePopup,
@@ -316,6 +366,9 @@ pub struct Config {
     /// Shortcuts that a new version had to take off their keys.
     pub lost_keys: Vec<Action>,
     pub looks: Looks,
+    pub sounds: crate::sounds::Shelf,
+    /// A voice that is on stays on after a restart.
+    pub keep_voice: bool,
     pub dashboard: crate::remote::Settings,
     /// Apps sent to one of our devices or the spare output, by exe path, with what they used before.
     /// Windows only lets an app be put back while it runs, so closed ones wait
@@ -335,6 +388,7 @@ impl Default for Config {
             catch_all: Some(GAME),
             presets: Vec::new(),
             hotkeys: Vec::new(),
+            more_hotkeys: Vec::new(),
             show_volume: true,
             popup: VolumePopup::default(),
             check_updates: true,
@@ -346,6 +400,8 @@ impl Default for Config {
             logging: Level::default(),
             lost_keys: Vec::new(),
             looks: Looks::default(),
+            sounds: Default::default(),
+            keep_voice: false,
             dashboard: Default::default(),
             moved: BTreeMap::new(),
         }
@@ -451,6 +507,10 @@ impl Config {
         if self.params != before.params {
             window.params = self.params.clone();
         }
+        // Files arrive in their own time, and none may get lost.
+        if self.sounds != before.sounds {
+            window.sounds = self.sounds.clone();
+        }
         // A phone may have changed something else in the same moment.
         macro_rules! untouched {
             ($($($part:ident).+),+ $(,)?) => {
@@ -461,9 +521,27 @@ impl Config {
         }
         untouched!(
             devices, guessed, running, rules, catch_all, presets, hotkeys, show_volume, popup, check_updates, close_to_tray, minimize_to_tray,
-            start_minimized, cards.on, cards.mic, cards.stream, cards.take_defaults, cards.chosen, cards.format, cards.formats, logging, lost_keys, looks, dashboard,
+            start_minimized, cards.on, cards.mic, cards.stream, cards.take_defaults, cards.chosen, cards.format, cards.formats, logging, lost_keys, looks, dashboard, keep_voice,
         );
         *self = window;
+    }
+
+    /// What a shortcut is called.
+    pub fn label(&self, action: Action) -> String {
+        match action {
+            Action::Play(id) => format!("Sound: {}", self.sounds.sound(id).map_or("removed", |s| &s.name)),
+            _ => action.label(&self.params),
+        }
+    }
+
+    /// Lets go of the shortcuts of sounds and voices that are gone.
+    pub fn tidy_keys(&mut self) {
+        let (sounds, params) = (&self.sounds, &self.params);
+        self.hotkeys.retain(|(a, _)| match a {
+            Action::Play(id) => sounds.sound(*id).is_some(),
+            Action::Wear(id) | Action::WearHeld(id) => params.disguise(*id).is_some(),
+            _ => true,
+        });
     }
 
     pub fn hotkey(&self, action: Action) -> Option<Hotkey> {
@@ -493,11 +571,26 @@ impl Config {
         // A typing key on its own would be useless for typing.
         let (good, bad): (Vec<_>, Vec<_>) = c.hotkeys.into_iter().partition(|h| h.1.allowed());
         c.hotkeys = good;
+        for (a, k) in std::mem::take(&mut c.more_hotkeys) {
+            if k.allowed() && c.used_by(k).is_none() {
+                c.hotkeys.push((a, k));
+            }
+        }
         c.params.tidy();
+        c.sounds.tidy();
+        c.tidy_keys();
         c.cards.format = c.cards.format.valid(false);
         c.cards.formats.iter_mut().for_each(|(key, f)| *f = f.valid(key.records()));
         c.lost_keys.extend(bad.into_iter().map(|h| h.0));
         Ok((c, old))
+    }
+
+    /// As it should be right after the app starts.
+    fn fresh(mut self) -> Self {
+        if !self.keep_voice {
+            self.params.mics_mut().for_each(|m| m.worn.on = false);
+        }
+        self
     }
 
     /// Why the mixer can't start with these devices, if it can't. `own` says
@@ -692,8 +785,11 @@ pub struct State {
     /// Asks for the Windows defaults to be taken again.
     pub retake: AtomicBool,
     pub asks: Mutex<Vec<Ask>>,
+    /// What the window should tell the user, and whether it is good news.
+    pub said: Mutex<Vec<(bool, String)>>,
     pub remote: crate::remote::Remote,
     pub updates: crate::update::Updates,
+    pub sounds: crate::sounds::Store,
     path: Option<PathBuf>,
     /// Held while writing the file.
     writing: Mutex<()>,
@@ -714,19 +810,43 @@ impl Status {
 
 impl State {
     pub fn new(config: Config, path: Option<PathBuf>) -> Arc<Self> {
+        let shared = Shared::new(config.params.clone());
+        shared.duck.store(config.sounds.duck_gain().to_bits(), Relaxed);
         Arc::new(Self {
-            shared: Shared::new(config.params.clone()),
+            shared,
             inner: Mutex::new(Inner { config, dirty: None }),
             status: Mutex::default(),
             choosing_keys: AtomicBool::new(false),
             edits: AtomicU32::new(0),
             retake: AtomicBool::new(false),
             asks: Mutex::default(),
+            said: Mutex::default(),
             remote: crate::remote::Remote::new(path.as_ref().map(|p| p.with_file_name("dashboard.json"))),
             updates: Default::default(),
+            sounds: crate::sounds::Store::new(path.as_ref().map(|p| p.with_file_name("sounds"))),
             path,
             writing: Mutex::new(()),
         })
+    }
+
+    pub fn tell(&self, good: bool, text: impl Into<String>) {
+        self.said.lock().unwrap().push((good, text.into()));
+    }
+
+    /// Adds a voice from a file that someone saved.
+    pub fn import_voice(&self, path: &std::path::Path) {
+        use std::io::Read;
+        let mut text = String::new();
+        // Never more than a voice can be, whatever the file is.
+        let read = std::fs::File::open(path).and_then(|f| f.take(20_001).read_to_string(&mut text));
+        match read.ok().and_then(|_| crate::disguises::import(&text)) {
+            Some(d) => {
+                let name = d.name.clone();
+                let ok = self.edit(|c| c.params.add_disguise(d)).is_some();
+                self.tell(ok, if ok { format!("Added the voice {name}.") } else { "There is no room for another voice.".into() });
+            }
+            None => self.tell(false, "That file isn't a SiR Audio voice."),
+        }
     }
 
     pub fn default_path() -> Option<PathBuf> {
@@ -761,7 +881,11 @@ impl State {
             }
             None => Config::default(),
         };
-        Self::new(config, path)
+        let state = Self::new(config.fresh(), path);
+        if state.peek(|c| !c.sounds.gone.is_empty()) {
+            state.edit(|c| state.sounds.clean_up(&mut c.sounds));
+        }
+        state
     }
 
     pub fn get(&self) -> Config {
@@ -774,10 +898,14 @@ impl State {
 
     pub fn edit<R>(&self, f: impl FnOnce(&mut Config) -> R) -> R {
         let mut g = self.inner.lock().unwrap();
-        let before = g.config.params.clone();
+        let (before, sounds) = (g.config.params.clone(), g.config.sounds.clone());
         let r = f(&mut g.config);
-        if g.config.params != before {
+        let changed = g.config.params != before;
+        if changed {
             self.shared.set_params(&g.config.params);
+        }
+        if changed || g.config.sounds != sounds {
+            self.adjust_sounds(&g.config.sounds, &g.config.params);
         }
         g.dirty.get_or_insert_with(Instant::now);
         self.edits.fetch_add(1, Relaxed);
@@ -787,7 +915,7 @@ impl State {
     /// Writes to disk if something changed at least a second ago (or now, if forced).
     pub fn save(&self, now: bool) {
         let _turn = self.writing.lock().unwrap();
-        let config = {
+        let mut config = {
             let mut g = self.inner.lock().unwrap();
             match g.dirty {
                 Some(t) if now || t.elapsed() > Duration::from_secs(1) => g.dirty = None,
@@ -796,6 +924,7 @@ impl State {
             g.config.clone()
         };
         let Some(path) = &self.path else { return };
+        config.more_hotkeys = config.hotkeys.extract_if(.., |h| h.0.new_in_0_10()).collect();
         let Ok(text) = serde_json::to_string_pretty(&config) else { return };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -813,6 +942,34 @@ mod tests {
 
     fn dev(name: &str) -> DeviceRef {
         DeviceRef { id: name.into(), name: name.into() }
+    }
+
+    #[test]
+    fn a_settings_file_with_new_shortcuts_can_be_read_by_0_9_2() {
+        let folder = std::env::temp_dir().join(format!("sir-keys-{}", std::process::id()));
+        let path = folder.join("config.json");
+        let mut c = Config::default();
+        let k = |key| Hotkey { ctrl: true, alt: false, shift: false, key };
+        c.bind(Action::Up(Target::Master), Some(k(65)));
+        c.bind(Action::StopSounds, Some(k(66)));
+        c.bind(Action::Wear(7), Some(k(67)));
+        c.bind(Action::WearHeld(3), Some(k(68)));
+        c.params.mic.worn = crate::disguises::Worn { on: true, id: 7 };
+        let state = State::new(c.clone(), Some(path.clone()));
+        state.edit(|_| {});
+        state.save(true);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["hotkeys"].as_array().unwrap().len(), 1);
+        let back = Config::read(&text).unwrap().0;
+        assert_eq!(back, c);
+        // From a version after this one.
+        let odd = text.replace("StopSounds", "BrewCoffee");
+        assert_eq!(Config::read(&odd).unwrap().0.hotkeys.len(), 3);
+        // The voice changer doesn't surprise anyone after a restart.
+        assert!(!back.clone().fresh().params.mic.worn.on);
+        assert!(Config { keep_voice: true, ..back }.fresh().params.mic.worn.on);
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
@@ -1040,6 +1197,18 @@ mod tests {
         assert_eq!(c.hotkeys[..3], [(Action::Mute(media), key(0x6A)), (Action::Up(media), key(0x6B)), (Action::Down(media), key(0x6D))]);
         assert!(c.hotkeys[..3].iter().all(|h| h.1.shared()) && c.params.channel(2).is_some() && c.lost_keys.is_empty());
         assert!(matches!(c.hotkeys[3].0, Action::Mute(Target::Voice(id)) if c.params.voice(id).is_some()));
+    }
+
+    /// Nothing plays and nobody sounds different until they ask for it.
+    #[test]
+    fn settings_from_0_9_2_lose_nothing() {
+        let text = include_str!("../tests/config-0.9.2.json");
+        let old: Value = serde_json::from_str(text).unwrap();
+        let (c, converted) = Config::read(text).unwrap();
+        assert!(!converted && keeps(&serde_json::to_value(&c).unwrap(), &old));
+        assert!(c.params.voices.len() == 2 && c.hotkeys.len() == old["hotkeys"].as_array().unwrap().len());
+        assert!(c.sounds.sounds().next().is_none() && c.params.disguises.is_empty() && !c.keep_voice);
+        assert!(!c.params.mic.worn.on && c.params.voices.iter().all(|v| !v.mic.worn.on));
     }
 
     #[test]

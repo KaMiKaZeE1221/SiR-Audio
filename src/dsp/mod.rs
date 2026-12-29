@@ -1,3 +1,4 @@
+pub mod disguise;
 pub mod dynamics;
 pub mod eq;
 pub mod noise;

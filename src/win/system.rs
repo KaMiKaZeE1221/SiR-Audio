@@ -148,7 +148,7 @@ fn show() {
     }
 }
 
-fn window() -> Option<HWND> {
+pub(super) fn window() -> Option<HWND> {
     let h = WINDOW.load(Relaxed);
     (h != 0).then_some(HWND(h as *mut _))
 }
@@ -295,7 +295,8 @@ fn desktop(state: Arc<State>) {
     if ears.is_none() {
         note!("Shortcuts on single keys don't work: Windows gave no window to listen with");
     }
-    let mut was_muted = false;
+    let mut was = (false, None);
+    let mut holds = crate::press::Holds::default();
     let mut looked: Option<Instant> = None;
     loop {
         LOWER.store(state.peek(|c| c.minimize_to_tray), Relaxed);
@@ -322,54 +323,115 @@ fn desktop(state: Arc<State>) {
             state.status.lock().unwrap().deaf = true;
         }
         if let Some(e) = &mut ears {
-            for action in e.update(&state) {
-                act(action, &state, &mut osd);
+            for (action, key) in e.update(&state) {
+                act(action, key, &state, &mut holds, &mut osd);
             }
         }
         if watch.tick(&state, window()) {
             repaint();
         }
-        let muted = state.peek(|c| c.params.mic.out.mute);
-        if muted != was_muted {
-            was_muted = muted;
+        holds.check(&state, |key| super::keys::is_down(*key));
+        let now = state.peek(|c| (c.params.mic.out.mute, voice_on(&c.params)));
+        if now != was {
             if let Some(t) = &mut tray {
-                let _ = t.set_icon(tray_art(muted));
-                let _ = t.set_tooltip(Some(if muted { "SiR Audio, mic muted" } else { "SiR Audio" }));
+                let _ = t.set_icon(tray_art(now.0, now.1.is_some()));
+                let _ = t.set_tooltip(Some(tray_tip(now.0, now.1.as_deref())));
             }
+            was = now;
         }
         if let Some(o) = &mut osd {
             o.serve(&state);
             o.tick();
         }
         unsafe {
-            MsgWaitForMultipleObjects(None, false, 60, QS_ALLINPUT);
+            // Letting go of a key has to be noticed quickly.
+            MsgWaitForMultipleObjects(None, false, if holds.is_empty() { 60 } else { 12 }, QS_ALLINPUT);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message != WM_HOTKEY {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
-                } else if let Some((action, _)) = keys.want.get((msg.wParam.0 as usize).wrapping_sub(1)) {
-                    act(*action, &state, &mut osd);
+                } else if let Some((action, k)) = keys.want.get((msg.wParam.0 as usize).wrapping_sub(1)) {
+                    act(*action, k.key, &state, &mut holds, &mut osd);
                 }
             }
         }
     }
 }
 
-fn act(action: Action, state: &State, osd: &mut Option<super::osd::Osd>) {
-    let reading = state.edit(|c| {
-        action.apply(&mut c.params);
+fn act(action: Action, key: u32, state: &State, holds: &mut crate::press::Holds<u32>, osd: &mut Option<super::osd::Osd>) {
+    let failed = holds.press(key, action, state).err();
+    // Sounds are heard; there is something to see only if nothing is.
+    if failed.is_none() && matches!(action, Action::Play(_) | Action::StopSounds) {
+        return;
+    }
+    let live = state.status.lock().unwrap().live;
+    let shown = state.peek(|c| {
         crate::ui::theme::set(&c.looks);
-        c.show_volume.then(|| (reading(action, &mut c.params), c.popup.clone()))
+        let r = match action {
+            Action::Play(id) => sound_reading(c.sounds.sound(id), live),
+            _ => reading(action, &mut c.params.clone()),
+        };
+        c.show_volume.then(|| (r, c.popup.clone()))
     });
-    if let (Some(o), Some((r, popup))) = (osd, reading) {
+    if let (Some(o), Some((r, popup))) = (osd, shown) {
         o.show(r, &popup);
     }
+}
+
+/// Why a sound's shortcut did nothing.
+fn sound_reading(s: Option<&crate::sounds::Sound>, live: bool) -> super::osd::Reading {
+    use crate::ui::{icons, theme};
+    super::osd::Reading {
+        icon: icons::BOARD,
+        name: s.map_or("Soundboard".into(), |s| s.name.clone()),
+        value: if live { "File is gone" } else { "Mixer is off" }.into(),
+        color: theme::pal().warn.to_array()[..3].try_into().unwrap(),
+        dimmed: true,
+        shades: theme::shades(),
+        ..Default::default()
+    }
+}
+
+/// The voice that apps hear instead of the user's own.
+fn voice_on(p: &Params) -> Option<String> {
+    std::iter::once(&p.mic).chain(p.voices.iter().map(|v| &v.mic)).find_map(|m| p.wearing(m)).map(|d| d.name.clone())
+}
+
+fn tray_tip(muted: bool, voice: Option<&str>) -> String {
+    let mut s = String::from("SiR Audio");
+    if muted {
+        s += ", mic muted";
+    }
+    if let Some(v) = voice {
+        // Windows allows 127 characters.
+        s += &format!("\nVoice changer on: {}", v.chars().take(40).collect::<String>());
+    }
+    s
 }
 
 /// What the volume display says after a shortcut.
 pub(crate) fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
     use crate::ui::{icons, theme};
+    let voice = match action {
+        Action::Disguise(t) => t.mic(p).map(|m| m.worn),
+        Action::Wear(_) | Action::WearHeld(_) => Some(p.mic.worn),
+        _ => None,
+    };
+    if let Some(w) = voice {
+        let d = p.disguise(w.id);
+        let color = d.map_or(theme::pal().accent, |d| theme::rgb(d.color));
+        return super::osd::Reading {
+            icon: icons::CHANGER,
+            name: d.map_or("Voice changer".into(), |d| d.name.clone()),
+            value: if w.on { "On" } else { "Off" }.into(),
+            level: w.on as u8 as f32,
+            centred: false,
+            color: color.to_array()[..3].try_into().unwrap(),
+            dimmed: !w.on,
+            shades: theme::shades(),
+        };
+    }
     let Some(target) = action.target() else {
         let mix = p.chatmix;
         let value = match (mix.abs() * 100.0).round() as i32 {
@@ -407,13 +469,49 @@ pub(crate) fn reading(action: Action, p: &mut Params) -> super::osd::Reading {
 }
 
 /// The app's icon from the exe, or the one with the mute mark.
-fn tray_art(muted: bool) -> Option<tray_icon::Icon> {
+fn tray_art(muted: bool, voice: bool) -> Option<tray_icon::Icon> {
+    if voice {
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
+        return tray_icon::Icon::from_rgba(voice_art(muted, size), size, size).ok();
+    }
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32;
     let from_exe = tray_icon::Icon::from_resource(if muted { 2 } else { 1 }, Some((size, size)));
     from_exe.ok().or_else(|| {
         let art = crate::ui::app_mark();
         tray_icon::Icon::from_rgba(art.rgba, art.width, art.height).ok()
     })
+}
+
+/// The app's icon with a bright dot in the corner: apps hear another voice.
+pub fn voice_art(muted: bool, size: u32) -> Vec<u8> {
+    let art = if muted { crate::ui::muted_mark() } else { crate::ui::app_mark() };
+    let n = art.width as f32 / size as f32;
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (mut sum, mut count) = ([0.0f32; 4], 0.0);
+            for v in (y as f32 * n) as u32..((y + 1) as f32 * n).ceil() as u32 {
+                for u in (x as f32 * n) as u32..((x + 1) as f32 * n).ceil() as u32 {
+                    let i = ((v.min(art.height - 1) * art.width + u.min(art.width - 1)) * 4) as usize;
+                    let a = art.rgba[i + 3] as f32;
+                    (0..3).for_each(|k| sum[k] += art.rgba[i + k] as f32 * a);
+                    (sum[3], count) = (sum[3] + a, count + 1.0);
+                }
+            }
+            let a = sum[3].max(1e-6);
+            let mut c = [sum[0] / a, sum[1] / a, sum[2] / a, sum[3] / count];
+            // Bottom left; the mute mark is on the right.
+            let r = size as f32 * 0.27;
+            let d = ((x as f32 + 0.5 - r).powi(2) + (y as f32 + 0.5 - (size as f32 - r)).powi(2)).sqrt();
+            for (radius, shade) in [(r, [18.0, 20.0, 26.0]), (r - size as f32 / 14.0, [255.0, 176.0, 32.0])] {
+                let t = (radius - d + 0.5).clamp(0.0, 1.0);
+                (0..3).for_each(|k| c[k] += (shade[k] - c[k]) * t);
+                c[3] += (255.0 - c[3]) * t;
+            }
+            out.extend(c.map(|v| v.round() as u8));
+        }
+    }
+    out
 }
 
 fn add_tray(state: Arc<State>) -> Option<tray_icon::TrayIcon> {
@@ -426,7 +524,7 @@ fn add_tray(state: Arc<State>) -> Option<tray_icon::TrayIcon> {
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .with_tooltip("SiR Audio")
-        .with_icon(tray_art(false)?)
+        .with_icon(tray_art(false, false)?)
         .build()
         .ok()?;
     TrayIconEvent::set_event_handler(Some(move |e| {
@@ -496,7 +594,7 @@ impl Shortcuts {
             if !*held {
                 *held = register(i as i32 + 1, *keys, action.repeats());
                 if !again || *held {
-                    let what = format!("{} = {}", state.peek(|c| action.label(&c.params)), crate::ui::keys_name(keys));
+                    let what = format!("{} = {}", state.peek(|c| c.label(*action)), crate::ui::keys_name(keys));
                     note!("Shortcut {what}: {}", if *held { "ready" } else { "another program has these keys" });
                 }
             }

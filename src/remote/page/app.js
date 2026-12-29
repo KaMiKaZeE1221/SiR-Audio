@@ -24,10 +24,13 @@ let hello = null, state = null, viewer = false, ws = null;
 let layout = null, page = 0, editing = null, tiles = [];
 /** Advanced mode: the open section, '' for the list of them on a phone. */
 let at = '', wide = false, dual = false;
+/** Basic mode: '' for the mixer, or 'sounds' or 'voices' if this device shows them. */
+let tab = '';
+const where = () => simple() ? tab : at;
 /** In the mixer: '' for what you hear, 's:' for the stream. */
 let ear = '';
 /** All settings, by channel, 'mic' and 'app', and what shows them. */
-let det = {}, parts = [], nav = null;
+let det = {}, parts = [], nav = null, revision = 0;
 function refresh() {
   tiles.forEach(t => t.update());
   parts.forEach(p => p());
@@ -99,7 +102,7 @@ addEventListener('visibilitychange', () => {
 addEventListener('online', () => { if (!ws && !$('.pair form')) connect(); });
 
 function hear(m) {
-  if (m.t === 'm') { gateLevel(m.gate); return meters(m.v); }
+  if (m.t === 'm') { gateLevel(m.gate); showPlaying(m.p); return meters(m.v); }
   if (m.t === 'hello') {
     // The app was updated: so is this page.
     if (hello && hello.version !== m.version) return location.reload();
@@ -110,11 +113,12 @@ function hear(m) {
     if (!editing) layout = clean(m.layout);
     return;
   }
-  if (m.t === 'you') { viewer = m.view; hello.name = m.name; if (viewer) closeSheet(); header(); return refresh(); }
+  if (m.t === 'you') { viewer = m.view; letGo(); hello.name = m.name; if (viewer) closeSheet(); header(); return refresh(); }
   if (m.t === 'no') { held.clear(); note(m.why, 5000); return refresh(); }
   if (m.t === 'part') {
     const turned = det[m.id] && det[m.id].wide !== m.v.wide;
     det[m.id] = m.v;
+    if (m.id === 'sounds' || m.id === 'voices') { m.v.rev = ++revision; if (state) { newThings(); waiting ? build() : refresh(); } return; }
     if (!state) return;
     if (turned && m.id === at) return build();
     if (waiting) return build();
@@ -310,6 +314,11 @@ const KINDS = {
   fx: { name: 'Effect switch', about: 'Noise gate, compressor and others', glyph: 'gate', of: 'sound', w: 2, h: 1 },
   power: { name: 'Mixer on and off', about: 'Asks before it turns off', glyph: 'power', w: 2, h: 1 },
   label: { name: 'Heading', about: 'Your own words', glyph: 'text', w: 4, h: 1 },
+  sound: { name: 'Sound', about: 'Plays one sound of the soundboard', glyph: 'play', num: 'sound', w: 2, h: 1 },
+  board: { name: 'Board', about: 'All sounds of one board', glyph: 'board', num: 'board', w: 4, h: 3 },
+  stop: { name: 'Stop all sounds', about: 'One button for silence', glyph: 'stop', w: 2, h: 1 },
+  voice: { name: 'Voice', about: 'Puts one voice on your mic, or takes it off', glyph: 'changer', num: 'voice', w: 2, h: 1 },
+  changer: { name: 'Voice changer on and off', about: 'Shows the voice that is on', glyph: 'changer', w: 2, h: 1 },
   space: { name: 'Empty space', about: 'Keeps tiles apart', glyph: 'size', w: 1, h: 1 },
 };
 const EFFECTS = {
@@ -343,12 +352,17 @@ function clean(v) {
       theme: one(l.theme, hello.themes), style: one(l.style, hello.styles), icons: one(l.icons, hello.sets), bars: one(l.bars, hello.bars),
       accent: colour, size: ['small', 'large'].includes(l.size) ? l.size : 'normal', awake: l.awake !== false,
     },
+    // Off until someone wants them: Basic stays basic.
+    basic: { sounds: !!(v.basic && v.basic.sounds === true), voices: !!(v.basic && v.basic.voices === true) },
+    held: v.held === true,
     pages: Array.isArray(v.pages) && v.pages.length ? v.pages.slice(0, MOST.pages).map((p, i) => ({
       name: text(p && p.name, 24, 'Page ' + (i + 1)),
       tiles: (p && Array.isArray(p.tiles) ? p.tiles : []).filter(t => t && Object.hasOwn(KINDS, t.kind)).slice(0, MOST.tiles).map(t => {
         const k = KINDS[t.kind], o = { kind: t.kind, w: whole(t.w, 1, 12, k.w), h: whole(t.h, 1, 8, k.h) };
         Object.assign(o, least(o.kind, o.w, o.h));
         if (k.of) o.of = target(t.of);
+        if (k.num) o.num = whole(t.num, 0, 4294967295, 0);
+        if (t.kind === 'voice') o.held = t.held === true;
         if (t.kind === 'fx') o.fx = Object.hasOwn(EFFECTS, t.fx) ? t.fx : 'denoise';
         if (t.kind === 'label') o.text = text(t.text, 40, 'Heading');
         return o;
@@ -397,7 +411,7 @@ function plain() {
 }
 function setMode(mode) {
   layout.mode = mode;
-  at = '';
+  at = tab = '';
   page = 0;
   main.scrollTop = 0;
   save();
@@ -762,6 +776,11 @@ function build() {
   parts = [];
   // A channel that was open may have been removed.
   if (/^[cv]\d/.test(at) && !find(at)) at = wide ? 'mixer' : '';
+  const inner = /^(sound|voice):(\d+)$/.exec(at);
+  if (inner && det.sounds && det.voices && !thing(inner[1], +inner[2])) at = inner[1] + 's';
+  if (tab && !layout.basic[tab]) tab = '';
+  endCompare(at.startsWith('voice:') ? +at.slice(6) : 0);
+  letGo();
   const listed = !simple() && !editing && wide;
   side.hidden = !listed;
   if (listed) {
@@ -772,7 +791,7 @@ function build() {
   // The list takes room from the page.
   if (main.clientWidth !== room) measure();
   document.body.classList.toggle('edit', !!editing);
-  if (!simple() && !editing && at !== 'mixer' && at !== 'tiles') { tiles = []; return buildPanel(); }
+  if (!editing && (simple() ? tab : at !== 'mixer' && at !== 'tiles')) { tiles = []; return buildPanel(); }
   waiting = !simple() && at === 'mixer' && !det.app;
   const list = pages();
   page = clamp(page, 0, list.length - 1);
@@ -782,12 +801,12 @@ function build() {
     place(box, spec);
     let made = null;
     t.update = () => {
-      const it = KINDS[spec.kind].of ? find(spec.of) : {};
+      const k = KINDS[spec.kind], it = k.of ? find(spec.of) : k.num ? thing(k.num, spec.num) : {};
       // A channel can go away and come back.
-      if (!it !== !made || !box.firstChild) {
+      if (!it !== !made || !box.firstChild || (!it && k.num)) {
         box.replaceChildren();
         made = it ? MAKE[spec.kind](spec, box) : null;
-        if (!it) box.append(el('div.gone', {}, spec.of.includes('v') ? 'This mic was removed' : 'This channel was removed'));
+        if (!it) box.append(el('div.gone', {}, k.num ? det.sounds && det.voices ? `This ${k.num} was removed` : '' : spec.of.includes('v') ? 'This mic was removed' : 'This channel was removed'));
         if (editing) handles(t);
         if (box.isConnected) { if (made && made.fit) made.fit(); gather(); }
       }
@@ -851,9 +870,11 @@ function header() {
   document.body.classList.toggle('basic', flat());
   bar.hidden = false;
   const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only volumes, mutes, ChatMix and mic' : 'All settings, and pages of your own' }, label);
-  if (simple()) return bar.replaceChildren(...[el('div.title', {}, 'SiR Audio'), viewer ? el('span.chip', {}, 'View only') : null, other('advanced', 'Advanced')].filter(Boolean));
+  const shows = simple() ? ['sounds', 'voices'].filter(k => layout.basic[k]) : [];
+  const title = shows.length ? el('div.tabs', { role: 'tablist' }, ['', ...shows].map(k => el('button.tab' + (k === tab ? '.on' : ''), { role: 'tab', 'aria-selected': k === tab, onclick: () => { tab = k; main.scrollTop = 0; header(); measure(); build(); } }, k === 'sounds' ? 'Sounds' : k ? 'Voices' : 'Mixer'))) : el('div.title', {}, 'SiR Audio');
+  if (simple()) return bar.replaceChildren(...[title, viewer ? el('span.chip', {}, 'View only') : null, other('advanced', 'Advanced')].filter(Boolean));
   const tool = (name, label, go) => el('button.tool', { onclick: go, 'aria-label': label, title: label }, sign(name));
-  const back = wide || !at || editing ? null : el('button.tool', { onclick: () => go(''), 'aria-label': 'Back to all sections', title: 'Back' }, sign('left'));
+  const back = wide || !at || editing ? null : el('button.tool', { onclick: () => go(above()), 'aria-label': 'Back to all sections', title: 'Back' }, sign('left'));
   if (!editing && at !== 'tiles') return bar.replaceChildren(...[back, el('div.title', {}, sectionName()), viewer ? el('span.chip', {}, 'View only') : null, other('basic', 'Basic')].filter(Boolean));
   const old = bar.querySelector('.tabs'), left = old ? old.scrollLeft : 0;
   const tabs = el('div.tabs', { role: 'tablist' }, pages().map((p, i) =>
@@ -951,6 +972,7 @@ function deviceLook() {
     el('h3', {}, 'Icons'), chips(like(hello.sets), l.icons, set('icons')),
     el('h3', {}, 'Level bars'), chips(like(hello.bars), l.bars, set('bars')),
     el('h3', {}, 'Size'), chips([['small', 'Small'], ['normal', 'Normal'], ['large', 'Large']], l.size, set('size')),
+    el('h3', {}, 'Also in Basic mode'), basicChoice(),
     el('h3', {}, 'Keep the screen on'), chips([[true, 'Yes'], [false, 'No']], l.awake, set('awake')),
     el('div.hint', {}, "Not every browser allows this. If the screen still turns off, change it in the device's own settings."),
     el('h3', {}, 'Pages and look'),
@@ -1066,6 +1088,7 @@ function addSheet() {
   choice('Add', Object.entries(KINDS).map(([kind, k]) => ({
     label: k.name, about: k.about, glyph: hello.glyphs[k.glyph], go: () => {
       if (kind === 'label') return add(kind, { text: 'Heading' });
+      if (k.num) return pickThing(k.num, null, num => add(kind, { num }));
       if (!k.of) return add(kind, {});
       choice(k.name, pickTarget(kind, null, of => {
         if (kind !== 'fx') return add(kind, { of });
@@ -1091,6 +1114,11 @@ function tileSheet(t) {
     const it = find(s.of);
     body.push(el('div.list', {}, line({ label: it ? it.name : 'Removed channel', about: 'What it controls', glyph: it ? it.icon : hello.glyphs.warn, color: it && it.color, go: () => choice('What it controls', pickTarget(s.kind, s.of, of => { s.of = of; if (s.kind === 'fx' && !(s.fx in find(of).fx)) s.fx = 'gate'; again(); })) })));
     if (s.kind === 'fx' && it) body.push(el('div.list', {}, line({ label: EFFECTS[s.fx][0], about: 'Effect', glyph: hello.glyphs[EFFECTS[s.fx][1]], go: () => choice('Effect', pickEffect(s.of, s.fx, fx => { s.fx = fx; again(); })) })));
+  }
+  if (k.num) {
+    const it = thing(k.num, s.num);
+    body.push(el('div.list', {}, line({ label: it ? it.name : `Removed ${k.num}`, about: k.name, glyph: it ? it.icon : hello.glyphs.warn, color: it && it.color, go: () => pickThing(k.num, s.num, num => { s.num = num; again(); }) })));
+    if (s.kind === 'voice') body.push(chips([[false, 'On and off'], [true, 'Only while held']], !!s.held, v => { s.held = v; again(); }));
   }
   body.push(size('w', 12), size('h', 8));
   const shift = d => { const n = clamp(list.indexOf(s) + d, 0, list.length - 1); list.splice(list.indexOf(s), 1); list.splice(n, 0, s); again(); };

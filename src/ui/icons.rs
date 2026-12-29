@@ -66,10 +66,14 @@ pub const LOOP: &str = p::REPEAT;
 pub const QUALITY: &str = p::WAVE_SINE;
 pub const DRAW: &str = p::PENCIL_LINE;
 pub const SELECT: &str = p::SELECTION;
+pub const BOARD: &str = p::GRID_NINE;
+pub const STOP: &str = p::STOP;
+pub const CUT: &str = p::SCISSORS;
+pub const LEAVE: &str = p::DOTS_SIX_VERTICAL;
 
 /// Offered for channels: the name saved in the settings, what it shows, and
 /// the icon itself.
-pub const CHOICES: [(&str, &str, &str); 42] = [
+pub const CHOICES: [(&str, &str, &str); 80] = [
     ("game", "Game controller", p::GAME_CONTROLLER),
     ("chat", "Speech bubbles", p::CHATS_CIRCLE),
     ("music", "Music notes", p::MUSIC_NOTES),
@@ -112,6 +116,44 @@ pub const CHOICES: [(&str, &str, &str); 42] = [
     ("alien", "Alien", p::ALIEN),
     ("skull", "Skull", p::SKULL),
     ("fire", "Fire", p::FIRE),
+    ("megaphone", "Megaphone", p::MEGAPHONE),
+    ("siren", "Siren", p::SIREN),
+    ("ringing", "Ringing bell", p::BELL_RINGING),
+    ("lightning", "Lightning", p::LIGHTNING),
+    ("storm", "Thunderstorm", p::CLOUD_LIGHTNING),
+    ("bomb", "Bomb", p::BOMB),
+    ("confetti", "Confetti", p::CONFETTI),
+    ("clap", "Applause", p::HANDS_CLAPPING),
+    ("thumb", "Thumb up", p::THUMBS_UP),
+    ("wave-hand", "Waving hand", p::HAND_WAVING),
+    ("wink", "Winking face", p::SMILEY_WINK),
+    ("sad", "Sad face", p::SMILEY_SAD),
+    ("drama", "Sad mask", p::MASK_SAD),
+    ("baby", "Baby", p::BABY),
+    ("person", "Person", p::PERSON),
+    ("detective", "Detective", p::DETECTIVE),
+    ("crown", "Crown", p::CROWN),
+    ("wand", "Magic wand", p::MAGIC_WAND),
+    ("dog", "Dog", p::DOG),
+    ("bird", "Bird", p::BIRD),
+    ("rabbit", "Rabbit", p::RABBIT),
+    ("cow", "Cow", p::COW),
+    ("horse", "Horse", p::HORSE),
+    ("bug", "Bug", p::BUG),
+    ("fish", "Fish", p::FISH),
+    ("mountains", "Mountains", p::MOUNTAINS),
+    ("church", "Church", p::CHURCH),
+    ("planet", "Planet", p::PLANET),
+    ("piano", "Piano keys", p::PIANO_KEYS),
+    ("metronome", "Metronome", p::METRONOME),
+    ("tape", "Cassette", p::CASSETTE_TAPE),
+    ("clock", "Clock", p::CLOCK),
+    ("question", "Question mark", p::QUESTION),
+    ("target", "Target", p::TARGET),
+    ("dice", "Dice", p::DICE_FIVE),
+    ("gift", "Gift", p::GIFT),
+    ("eye", "Eye", p::EYE),
+    ("knife", "Knife", p::KNIFE),
 ];
 
 pub fn channel(key: &str) -> &'static str {
@@ -176,6 +218,13 @@ pub fn all() -> impl Iterator<Item = &'static str> {
         LEFT_OUT,
         SAVE,
         PASTE,
+        BOARD,
+        STOP,
+        CUT,
+        PLAY,
+        LOOP,
+        CHANGER,
+        VOICE,
     ]
     .into_iter()
     .chain(CHOICES.map(|c| c.2))

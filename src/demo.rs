@@ -87,6 +87,30 @@ pub fn add_mics(p: &mut Params, count: usize) -> ChannelId {
     first
 }
 
+/// A soundboard with something on it, and a few voices of one's own.
+pub fn play_things(c: &mut Config) {
+    use crate::disguises::{ready, Worn};
+    use crate::sounds::{Play, Sound};
+    let list = [("Air horn", "megaphone", 1900, Play::Restart), ("Rimshot", "drum", 1100, Play::Overlap), ("Sad notes", "sad", 3400, Play::Toggle), ("Applause", "clap", 5200, Play::Toggle),
+        ("Laser", "lightning", 600, Play::Overlap), ("Suspense", "ghost", 6100, Play::Hold), ("Victory fanfare that goes on and on", "trophy", 8300, Play::Restart), ("Menu music", "music", 184_000, Play::Toggle), ("Door bell", "ringing", 1500, Play::Restart)];
+    let id = c.sounds.boards[0].id;
+    for (i, (name, icon, ms, how)) in list.into_iter().enumerate() {
+        c.sounds.add(id, Sound { name: name.into(), icon: icon.into(), color: COLORS[i % COLORS.len()], file: format!("{i}.wav"), ms, how, repeat: name.contains("music"), ..Default::default() });
+    }
+    for name in ["Memes", "Music", "Raid night"] {
+        c.sounds.add_board(name);
+    }
+    let first = c.sounds.sounds().next().map_or(0, |s| s.id);
+    c.bind(Action::Play(first), Some(Hotkey { ctrl: false, alt: false, shift: false, key: 0x61 }));
+    c.bind(Action::Play(first + 2), Some(Hotkey { ctrl: true, alt: true, shift: false, key: 0x53 }));
+    c.bind(Action::StopSounds, Some(Hotkey { ctrl: false, alt: false, shift: false, key: 0x60 }));
+    c.bind(Action::Wear(7), Some(Hotkey { ctrl: false, alt: false, shift: false, key: 0x67 }));
+    let mut own = ready(12).unwrap().clone();
+    (own.name, own.icon) = ("Swamp king".into(), "crown".into());
+    c.params.add_disguise(own);
+    c.params.mic.worn = Worn { on: true, id: 7 };
+}
+
 const OUTPUTS: [&str; 4] =
     ["Headphones (USB Audio Device)", "Monitor (High Definition Audio)", "CABLE Input (VB-Audio Virtual Cable)", "CABLE-A Input (VB-Audio Cable A)"];
 const INPUTS: [&str; 2] = ["Microphone (USB Microphone)", "Webcam (HD Camera)"];
@@ -205,7 +229,12 @@ impl Synth {
 
 /// As if everything were installed.
 pub fn state() -> Arc<State> {
-    let state = State::new(config(4, false), None);
+    state_in(None)
+}
+
+/// With a folder of its own, where sounds can be added.
+pub fn state_in(config_file: Option<std::path::PathBuf>) -> Arc<State> {
+    let state = State::new(config(4, false), config_file);
     state.status.lock().unwrap().driver = DriverState::Ready;
     state
 }
@@ -223,6 +252,7 @@ pub fn start(state: Arc<State>) {
                 synth.fill(&mut engine, &ids, &feeds, 480);
                 done += 480;
             }
+            state.shared.deck.tidy();
             std::thread::sleep(Duration::from_millis(10));
         }
     });

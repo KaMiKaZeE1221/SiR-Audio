@@ -316,6 +316,8 @@ impl App {
                 caption(ui, "SiR mics bring their own noise cancellation, so it isn't done again for them. This is for other sources.");
             }
         });
+        self.disguise_card(ui, c, Target::Voice(id), color);
+        let Some(v) = c.params.voice_mut(id) else { return };
         let n = columns(ui);
         let m = &mut v.mic;
         let (gain, out, sidetone) = (&mut m.gain_db, &mut m.out, &mut m.sidetone);

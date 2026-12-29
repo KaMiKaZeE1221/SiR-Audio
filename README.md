@@ -1,6 +1,6 @@
 # SiR Audio
 
-An audio mixer for Windows. Give games, chat, music and anything else a channel of their own, with volume, equalizer and shortcuts, clean up your microphone, and control it all from your phone. Free, without an account, and written in Rust.
+An audio mixer for Windows. Give games, chat, music and anything else a channel of their own, with volume, equalizer and shortcuts, clean up your microphone, play sounds and change your voice, and control it all from your phone. Free, without an account, and written in Rust.
 
 ![Mixer](docs/screenshots/mixer.png)
 
@@ -8,9 +8,13 @@ An audio mixer for Windows. Give games, chat, music and anything else a channel 
 | --- | --- |
 | ![Channel with equalizer](docs/screenshots/channel.png) | ![Mic with noise cancellation](docs/screenshots/mic.png) |
 
-| Equalizer with 32 bands | A mic for a voice changer |
+| Soundboard | Voice changer |
 | --- | --- |
-| ![The advanced equalizer](docs/screenshots/equalizer-advanced.png) | ![Setting up a voice changer](docs/screenshots/voice-changer.png) |
+| ![Soundboard](docs/screenshots/soundboard.png) | ![Voice changer](docs/screenshots/voices.png) |
+
+| Equalizer with 32 bands | A mic for another voice changer |
+| --- | --- |
+| ![The advanced equalizer](docs/screenshots/equalizer-advanced.png) | ![Setting up another voice changer](docs/screenshots/voice-changer.png) |
 
 | Themes, styles, icons and graphs | Shortcuts |
 | --- | --- |
@@ -26,6 +30,10 @@ A remote control for the mixer, in the browser, with nothing to install on the p
 
 <img src="docs/screenshots/dashboard-tablet-moving.png" width="620" alt="Moving a tile on a tablet: every place it can go has a glowing outline">
 
+| Soundboard | Voices on a phone |
+| --- | --- |
+| <img src="docs/screenshots/dashboard-soundboard.png" width="620" alt="The soundboard in a browser"> | <img src="docs/screenshots/dashboard-phone-voices.png" width="220" alt="Voice buttons on a phone"> |
+
 ## Download
 
 **[Download the newest installer](https://github.com/KaMiKaZeE1221/SiR-Audio/releases/latest)** for 64-bit Windows 10 or 11. Take `SiR-Audio-Setup-….exe` and run it. After that the app tells you when there is a new version.
@@ -33,7 +41,7 @@ A remote control for the mixer, in the browser, with nothing to install on the p
 - **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 - **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
 - **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. The driver may ask for a restart, but nothing restarts by itself.
-- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.9.2.exe` in PowerShell.
+- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.10.0.exe` in PowerShell.
 
 Versions before 0.8.0 are source only. You can also [build it yourself](#build).
 
@@ -44,7 +52,9 @@ To remove it, use **Settings > Apps > Installed apps** in Windows. Apps get thei
 - As many channels as you like, each with its own name, icon, volume, mute, level meter and shortcuts. Drag apps between them.
 - Its own sound devices in Windows (SiR Game, SiR Mic and so on), with an optional driver.
 - ChatMix slider, and a streamer mode with a second set of faders for what your stream hears.
-- Up to eight more microphones, each with its own name, sources, volume, effects and shortcuts, and a guide for [voice changers](#more-microphones-and-voice-changers).
+- Up to eight more microphones, each with its own name, sources, volume, effects and shortcuts, and a guide for [other voice changers](#more-microphones-and-other-voice-changers).
+- A [soundboard](#the-soundboard) for MP3, OGG (Vorbis and Opus), WAV and FLAC files, on boards of your own, with a shortcut for every sound.
+- A [voice changer](#the-voice-changer) with 20 ready-made voices and an editor for your own.
 - A quality of your choice for each of those devices, from 16-bit 44.1 kHz to 32-bit 192 kHz.
 - Parametric equalizer per channel and mic with live spectrum: 10 bands and bass/voice/treble sliders in Basic, 32 bands to draw a curve with in Advanced. Presets you can save and share as text.
 - Spatial audio, smart volume and volume boost.
@@ -68,7 +78,7 @@ Without the driver there is another way. Windows can send each app to a chosen o
 
 Windows only lets an app be put back while it is open. Apps you closed while the mixer was on are put back the next time you open them with SiR Audio running (the mixer can be off). The window lists the ones still waiting.
 
-### More microphones and voice changers
+### More microphones and other voice changers
 
 In the mixer or the sidebar, choose **Add mic**. For a voice changer that lets you choose where it plays, SiR Audio adds a mic and an output for it:
 
@@ -77,6 +87,18 @@ In the mixer or the sidebar, choose **Add mic**. For a voice changer that lets y
 3. In Discord or your game, choose **SiR Voice** as the microphone.
 
 For one that brings its own microphone, choose that as the source of the new mic. SiR Audio stops loops it can see. It can't look inside another program, so never let a voice changer record the mic that it feeds. Added mics need the sound device driver.
+
+### The soundboard
+
+Drop files on the page or choose **Add sounds**. They are copied to `%APPDATA%\SiR Audio\sounds`, so the originals can be moved or deleted. A file can be up to 100 MB and 10 minutes long. For each sound: name, icon, colour, volume, start and end on its waveform, fades, repeat, a shortcut, and what pressing it does: play once, restart, start and stop, play while held, or overlap. Each board says which mics its sounds go into and whether you hear them; a sound can differ from its board. Others and you have separate volumes.
+
+Sounds join after noise cancellation, the gate and the voice changer, so none of those cut them up. If you turn on **Lower my voice**, it applies to the mix only and ends with the sound; the mic's own volume in Windows is never touched. The eight starter sounds are worked out by the app itself.
+
+### The voice changer
+
+Twenty voices, from Deep and High to Robot, Whisper and Two-way radio, for SiR Mic and each added mic. Copy one or start from nothing to make your own: pitch and body size (formants) apart from each other, melody, robot, whisper, metal, chorus, tremble, distortion, filters, echo and room, with an A/B comparison. Voices can be shared as small files.
+
+It changes your voice with effects. It doesn't imitate a particular person and uses no AI. Voices that shift pitch add 12 to 30 ms and the others none; one voice takes up to 1.3% of one processor core. After a restart it is off, unless you choose otherwise.
 
 ### Sample rates
 
@@ -92,7 +114,7 @@ The strong engine is [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet
 
 ### The dashboard
 
-A small web server in the app (`src/remote`), off by default. It only answers devices with a private address in your own network. The firewall rule covers this app and the local subnet; Windows asks before it is added, and the uninstaller removes it. A device pairs once, with a QR code or six digits that work once and for three minutes; the PC keeps only a hash of its key. It can use a fixed list of mixer commands and nothing else. The page loads nothing from the internet. The connection is plain HTTP, so it is not encrypted.
+A small web server in the app (`src/remote`), off by default. It only answers devices with a private address in your own network. The firewall rule covers this app and the local subnet; Windows asks before it is added, and the uninstaller removes it. A device pairs once, with a QR code or six digits that work once and for three minutes; the PC keeps only a hash of its key. It can use a fixed list of mixer commands and send sound files of up to 25 MB, and nothing else. A device set to view only can do neither. The page loads nothing from the internet. The connection is plain HTTP, so it is not encrypted.
 
 ### The window
 
@@ -132,6 +154,7 @@ After changing dependencies, rebuild the licence list: `node installer/licences.
 
 - [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT or Apache 2.0) and [RNNoise](https://github.com/xiph/rnnoise) through [nnnoiseless](https://github.com/jneem/nnnoiseless) (BSD) for noise cancellation
 - [usbip-audio](https://github.com/network-audio/usbip-audio) (MIT) and [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD) for the sound devices, with a [shared USB ID](https://github.com/obdev/v-usb/blob/master/usbdrv/USB-IDs-for-free.txt) listed by Objective Development
+- [Symphonia](https://github.com/pdeljanov/Symphonia) and [symphonia-opus](https://crates.io/crates/symphonia-opus) (MPL 2.0) for reading sound files
 - [egui](https://github.com/emilk/egui) (MIT or Apache 2.0) for the window
 - [Phosphor](https://phosphoricons.com) icons (MIT) and the [Barlow](https://github.com/jpt/barlow) typeface (SIL Open Font License)
 
