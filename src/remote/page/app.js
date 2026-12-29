@@ -106,19 +106,19 @@ function hear(m) {
       document.body.classList.remove('lost');
       wait = 400;
       quiet();
-      skin();
       header();
+      skin();
       build();
     } else {
       if (looks !== JSON.stringify(m.looks)) { skin(); }
-      if (before !== shape()) { header(); build(); }
+      if (before !== shape()) { header(); measure(); build(); }
     }
     tiles.forEach(t => t.update());
   }
 }
 
 /** What decides which tiles there are, as long as no own pages were made. */
-const shape = () => state.channels.map(c => c.id).join() + state.stream;
+const shape = () => state.channels.map(c => c.id + (c.side || '')).join() + state.stream;
 
 // ---------------------------------------------------------------- Pairing
 
@@ -235,8 +235,9 @@ function skin() {
 }
 
 /** How many cells fit. A strip four cells high also fits a phone on its side. */
-let cols = 4, row = 84;
+let cols = 4, row = 84, lying = true;
 function measure() {
+  if (state && simple()) return measurePlain();
   const size = { small: .8, normal: 1, large: 1.3 }[layout ? layout.look.size : 'normal'];
   const w = main.clientWidth - 16, h = innerHeight - 50;
   cols = clamp(Math.round(w / (92 * size)), w < 340 ? 3 : 4, 24);
@@ -245,6 +246,20 @@ function measure() {
   root.setProperty('--cols', cols);
   root.setProperty('--row', row + 'px');
   for (const t of tiles) place(t.box, t.spec);
+}
+function measurePlain() {
+  const w = main.clientWidth - 16, h = main.clientHeight - 22;
+  const count = state.channels.length + 2, turned = lying;
+  lying = w < 560;
+  // Strips side by side if they fit, in rows of the same length if not.
+  const most = Math.max(1, Math.floor((w + 8) / 96)), lines = Math.ceil(count / most);
+  cols = lying ? 4 : Math.ceil(count / lines);
+  row = lying ? clamp((h + 8) / (count + 1) - 8, 76, 128) : clamp((h - 32) / 5, 50, 150);
+  const root = document.documentElement.style;
+  root.setProperty('--cols', cols);
+  root.setProperty('--row', row + 'px');
+  if (turned !== lying && tiles.length) return build();
+  for (const t of tiles) { if (t.spec.kind !== 'strip') t.spec.w = cols; place(t.box, t.spec); }
 }
 let resizing = 0;
 addEventListener('resize', () => { cancelAnimationFrame(resizing); resizing = requestAnimationFrame(() => { if (state) { measure(); tiles.forEach(t => t.fit && t.fit()); } }); });
@@ -282,6 +297,8 @@ function clean(v) {
   const colour = Array.isArray(l.accent) && l.accent.length === 3 ? l.accent.map(x => whole(x, 0, 255, 0)) : l.accent === null ? null : 'app';
   return {
     v: 1,
+    // Devices from before there was a choice keep what they had.
+    mode: v.mode === 'basic' ? 'basic' : 'advanced',
     look: {
       theme: one(l.theme, hello.themes), style: one(l.style, hello.styles), icons: one(l.icons, hello.sets), bars: one(l.bars, hello.bars),
       accent: colour, size: ['small', 'large'].includes(l.size) ? l.size : 'normal', awake: l.awake !== false,
@@ -312,7 +329,26 @@ function usual() {
   if (state.stream) pages.splice(1, 0, { name: 'Stream', tiles: all.map(of => t('strip', { of: 's:' + of })) });
   return pages;
 }
-const pages = () => (editing || layout).pages || usual();
+const pages = () => simple() ? [plain()] : (editing || layout).pages || usual();
+
+/** Basic mode: volumes, mutes, ChatMix and mic, as large as they fit. */
+const simple = () => !editing && !!layout && layout.mode === 'basic';
+function plain() {
+  const all = ['master', ...state.channels.map(c => c.id), 'mic'];
+  const tiles = all.map(of => lying ? { kind: 'slider', of, w: cols, h: 1 } : { kind: 'strip', of, w: 1, h: 4 });
+  // Without a channel on each side there is nothing to balance.
+  if ([-1, 1].every(s => state.channels.some(c => c.side === s))) tiles.push({ kind: 'mix', w: cols, h: 1 });
+  return { name: 'Mixer', tiles };
+}
+function setMode(mode) {
+  layout.mode = mode;
+  page = 0;
+  main.scrollTop = 0;
+  save();
+  skin();
+  header();
+  build();
+}
 
 function save() {
   send({ t: 'layout', v: layout });
@@ -687,7 +723,10 @@ requestAnimationFrame(frame);
 function header() {
   if (!state) return;
   document.body.classList.toggle('viewer', viewer);
+  document.body.classList.toggle('basic', simple());
   bar.hidden = false;
+  const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only volumes, mutes, ChatMix and mic' : 'Pages, tiles and looks of your own' }, label);
+  if (simple()) return bar.replaceChildren(...[el('div.title', {}, 'SiR Audio'), viewer ? el('span.chip', {}, 'View only') : null, other('advanced', 'Advanced')].filter(Boolean));
   const tool = (name, label, go) => el('button.tool', { onclick: go, 'aria-label': label, title: label }, sign(name));
   const old = bar.querySelector('.tabs'), at = old ? old.scrollLeft : 0;
   const tabs = el('div.tabs', { role: 'tablist' }, pages().map((p, i) =>
@@ -696,7 +735,7 @@ function header() {
       page = i; main.scrollTop = 0; header(); build();
     } }, p.name, editing && i === page ? sign('edit') : null)));
   if (editing) bar.replaceChildren(tabs, tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
-  else bar.replaceChildren(...[tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('looks', 'Look and options', optionsSheet), tool('edit', 'Edit this page', startEdit)].filter(Boolean));
+  else bar.replaceChildren(...[tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('looks', 'Look and options', optionsSheet), tool('edit', 'Edit this page', startEdit), other('basic', 'Basic')].filter(Boolean));
   tabs.scrollLeft = at;
   const on = tabs.querySelector('.on');
   if (on && (on.offsetLeft < tabs.scrollLeft || on.offsetLeft + on.offsetWidth > tabs.scrollLeft + tabs.clientWidth)) tabs.scrollLeft = on.offsetLeft - 20;
@@ -812,7 +851,7 @@ function importSheet() {
     if (!v || !Array.isArray(v.pages) || !v.pages.length) return note("That isn't an exported dashboard");
     const c = clean(v);
     if (new Blob([JSON.stringify(c)]).size > 60000) return note('That is too large');
-    layout = c;
+    layout = { ...c, mode: 'advanced' };
     page = 0;
     closeSheet(); save(); skin(); header(); build();
     note('Imported');

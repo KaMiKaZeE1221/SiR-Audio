@@ -216,6 +216,150 @@ impl App {
             heading(ui, icons::SOUND, "Show the volume on screen", "A small display appears for a moment when you use a shortcut. It never takes the focus away from your game, but some full-screen games hide it.", shade, |ui| {
                 switch(ui, &mut c.show_volume, pal().accent, "Show the volume on screen");
             });
+            if c.show_volume {
+                self.popup(ui, &mut c.popup);
+            }
+        });
+    }
+
+    /// Where the volume display goes and how long it stays.
+    fn popup(&mut self, ui: &mut Ui, p: &mut VolumePopup) {
+        let before = p.clone();
+        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            // A small screen with the nine places on it.
+            let (rect, _) = ui.allocate_exact_size(vec2(230.0, 130.0), Sense::hover());
+            let painter = ui.painter().clone();
+            painter.rect(rect, rd(8.0), pal().well, Stroke::new(1.0, pal().edge), StrokeKind::Inside);
+            let names = [["Top left", "Top", "Top right"], ["Left", "Centre", "Right"], ["Bottom left", "Bottom", "Bottom right"]];
+            let cell = rect.size() / 3.0;
+            for (y, row) in names.iter().enumerate() {
+                for (x, name) in row.iter().enumerate() {
+                    let area = Rect::from_min_size(rect.min + vec2(cell.x * x as f32, cell.y * y as f32), cell);
+                    let r = ui.interact(area, ui.scope_id().with(("spot", x, y)), Sense::click()).on_hover_text(*name);
+                    let on = p.spot == Spot::At(x as u8, y as u8);
+                    r.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *name));
+                    if r.clicked() {
+                        p.spot = Spot::At(x as u8, y as u8);
+                    }
+                    let mark = Rect::from_center_size(area.center(), vec2(44.0, 12.0));
+                    let color = if on { pal().accent } else if r.hovered() || r.has_focus() { pal().hover } else { pal().raised };
+                    painter.rect_filled(mark, rd(4.0), color);
+                }
+            }
+            if let Spot::Own(x, y) = p.spot {
+                let size = vec2(44.0, 12.0);
+                let at = rect.min + vec2(6.0, 6.0) + (rect.size() - size - Vec2::splat(12.0)) * vec2(x, y);
+                painter.rect_filled(Rect::from_min_size(at, size), rd(4.0), pal().accent);
+            }
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                #[cfg(windows)]
+                {
+                    use crate::win::osd;
+                    let all = osd::screens();
+                    let label = match &p.screen {
+                        None => "The screen in use".to_string(),
+                        Some(id) => all.iter().find(|s| s.id == *id).map_or("Not connected, so the one in use".to_string(), |s| s.label.clone()),
+                    };
+                    let w = ui.available_width().min(380.0);
+                    let r = field(ui, w, icons::SCREEN, None, &label, pal().dim);
+                    Popup::menu(&r).show(|ui| {
+                        menu_fit(ui, w - 16.0, all.iter().map(|s| s.label.as_str()));
+                        if menu_row(ui, icons::SCREEN, "The screen in use", p.screen.is_none()).clicked() {
+                            p.screen = None;
+                        }
+                        for s in &all {
+                            if menu_row(ui, icons::SCREEN, &s.label, p.screen.as_ref() == Some(&s.id)).clicked() {
+                                p.screen = Some(s.id.clone());
+                            }
+                        }
+                    });
+                }
+                ui.scope(|ui| {
+                    ui.set_max_width(380.0);
+                    slide(ui, "Stays for", &mut p.seconds, 0.5..=10.0, pal().accent, |v| format!("{v:.1} s"));
+                });
+                #[cfg(windows)]
+                ui.horizontal(|ui| {
+                    use crate::win::osd;
+                    if osd::being_placed() {
+                        if button(ui, icons::CHECK, "Done", Look::Main).clicked() {
+                            osd::let_drag(false);
+                        }
+                        caption(ui, "Drag it to where you want it.");
+                    } else {
+                        if button(ui, icons::MOVE, "Drag it into place", Look::Plain).clicked() {
+                            osd::let_drag(true);
+                            ui.ctx().request_repaint_after_secs(0.2);
+                        }
+                        if button(ui, icons::PLAY, "Show it", Look::Plain).clicked() {
+                            osd::preview();
+                        }
+                    }
+                });
+            });
+        });
+        // Choosing a place shows it there right away.
+        #[cfg(windows)]
+        if (p.spot, &p.screen) != (before.spot, &before.screen) {
+            crate::win::osd::preview();
+        }
+        #[cfg(not(windows))]
+        let _ = before;
+    }
+
+    fn updates(&mut self, ui: &mut Ui, c: &mut Config) {
+        use crate::update::{self, Phase, VERSION};
+        let state = self.state.clone();
+        let phase = state.updates.phase();
+        let mb = |b: u64| b as f64 / 1e6;
+        card(ui, |ui| {
+            heading(ui, icons::UPDATE, "Updates", "Looks at this app's releases on GitHub shortly after it starts and once a day. Nothing is downloaded or installed without you. GitHub sees an ordinary web request, nothing about your setup.", pal().accent, |_| {});
+            switch_row(ui, &mut c.check_updates, pal().accent, "Look for new versions");
+            let (text, color) = match &phase {
+                Phase::Idle => (format!("You have version {VERSION}."), pal().dim),
+                Phase::Checking => ("Looking…".into(), pal().dim),
+                Phase::Current => (format!("You have the newest version, {VERSION}."), pal().live),
+                Phase::Found(l) => (format!("Version {} is available. You have {VERSION}.", l.version), pal().live),
+                Phase::Loading(l, got) => {
+                    ui.ctx().request_repaint_after_secs(0.25);
+                    (format!("Downloading version {}: {:.0} of {:.0} MB", l.version, mb(*got), mb(l.size)), pal().dim)
+                }
+                Phase::Ready(l, _) => (format!("Version {} is downloaded and its checksum is right. The installer closes SiR Audio, so sound from the mixer stops for a moment.", l.version), pal().live),
+                Phase::Failed(e) => (e.clone(), pal().warn),
+            };
+            ui.add(Label::new(RichText::new(text).size(13.5).color(color)).wrap());
+            ui.horizontal(|ui| {
+                match &phase {
+                    Phase::Found(l) => {
+                        if button(ui, icons::UPDATE, &format!("Download ({:.0} MB)", mb(l.size)), Look::Main).clicked() {
+                            update::download(&state, l.clone());
+                        }
+                    }
+                    #[cfg(windows)]
+                    Phase::Ready(l, path) => {
+                        if button(ui, icons::CHECK, "Open the installer", Look::Main).clicked() {
+                            if let Err(e) = update::install(l, path) {
+                                state.updates.set(Phase::Failed(e));
+                            }
+                        }
+                    }
+                    Phase::Checking | Phase::Loading(..) => {}
+                    _ => {
+                        if button(ui, icons::LOOK_AGAIN, "Look now", Look::Plain).clicked() {
+                            update::check(&state, true);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                if let Phase::Found(l) | Phase::Ready(l, _) = &phase {
+                    if button(ui, icons::LOG, "What's new", Look::Plain).clicked() {
+                        update::open_page(&l.page());
+                    }
+                }
+            });
         });
     }
 
@@ -259,6 +403,7 @@ impl App {
                 }
             }),
         ]);
+        self.updates(ui, c);
         card(ui, |ui| {
             heading(ui, icons::LOG, "Log", "Notes for finding out what went wrong. They stay on this PC, never contain sound or what you type, and old ones are deleted.", pal().accent, |_| {});
             ui.horizontal(|ui| {

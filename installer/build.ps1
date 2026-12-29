@@ -17,12 +17,24 @@ $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version =
 Push-Location $root
 # Settings for quick test builds must not end up in the real one.
 $kept = @{}
-foreach ($n in 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+foreach ($n in 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO', 'SIR_AUDIO_USB_ID', 'CARGO_ENCODED_RUSTFLAGS') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+# Leaves this PC's folder names out of the program. Set here, the flags replace
+# the ones in .cargo\config.toml, so that one is repeated.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+$flags = '-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=sir-audio"
+[Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', ($flags -join [char]0x1f))
 try { cargo build --release --bin sir-audio } finally {
     Pop-Location
     foreach ($n in $kept.Keys) { [Environment]::SetEnvironmentVariable($n, $kept[$n]) }
 }
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+
+$text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes("$root\target\release\sir-audio.exe"))
+foreach ($private in $env:USERPROFILE, $root) {
+    foreach ($form in $private, $private.Replace('\', '/')) {
+        if ($text.IndexOf($form, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "The app contains the folder name $form" }
+    }
+}
 
 $built = (Get-Item "$root\target\release\sir-audio.exe").VersionInfo.ProductVersion
 if ($built -notlike "$version*") { throw "The app that was built says it is $built, not $version" }
@@ -31,4 +43,5 @@ New-Item -ItemType Directory -Force "$root\dist" | Out-Null
 $out = "$root\dist\SiR-Audio-Setup-$version.exe"
 & $makensis /V2 /WX /INPUTCHARSET UTF8 "/DVERSION=$version" "/DSRCDIR=$root\target\release" "/DROOTDIR=$root" "/DDRIVER=$driver" "/DOUTFILE=$out" "$PSScriptRoot\sir-audio.nsi"
 if ($LASTEXITCODE -ne 0) { throw "makensis failed ($LASTEXITCODE)" }
+& "$PSScriptRoot\write-latest-yml.ps1" -Installer $out -Version $version
 Get-Item $out | Select-Object FullName, Length

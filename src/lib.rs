@@ -12,5 +12,6 @@ pub mod remote;
 pub mod routing;
 pub mod steady;
 pub mod ui;
+pub mod update;
 #[cfg(windows)]
 pub mod win;

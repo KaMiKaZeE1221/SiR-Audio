@@ -50,7 +50,7 @@ impl App {
         card(ui, |ui| {
             heading(ui, icons::INFO, "Good to know", "", pal().accent, |_| {});
             caption(ui, "Only devices you paired can see or change anything, and only the mixer: no files, programs or other settings.");
-            caption(ui, "What they send isn't encrypted, as is usual inside a home network. Someone who can already listen in on your network could read it, so leave this off in networks you share with strangers.");
+            caption(ui, "The connection isn't encrypted, so leave this off in networks you share with strangers.");
             caption(ui, "It never goes over the internet. A VPN on the PC or the phone may need its option for local network sharing turned on.");
         });
     }
@@ -71,20 +71,14 @@ impl App {
                         ui.add(Label::new(RichText::new(&url).font(strong(17.0))).selectable(true));
                         if icon_button(ui, icons::COPY, "Copy the address", 30.0).clicked() {
                             ui.ctx().copy_text(url);
+                            self.say(ui, icons::COPY, "Copied the address");
                         }
                     });
                 }
             }
-            Report::Waiting(Access::Public) => {
-                say(ui, icons::WARN, pal().warn, "Windows treats your network as a public one, like in a café, so the dashboard stays closed. If this is your home network, open its page in Windows, choose Private network, and come back.");
-                #[cfg(windows)]
-                if button(ui, icons::SETTINGS, "Open Windows' network settings", Look::Plain).clicked() {
-                    crate::win::network::open_network_settings();
-                }
-            }
             Report::Waiting(Access::Firewall) => {
                 static ASKING: AtomicBool = AtomicBool::new(false);
-                say(ui, icons::WARN, pal().warn, "One step left: Windows Firewall has to let your phone reach SiR Audio. Windows will ask you to confirm. It only opens this app, only in private networks, and only to devices in the same network.");
+                say(ui, icons::WARN, pal().warn, "One step left: Windows Firewall has to let your phone reach SiR Audio. Windows will ask you to confirm. It only opens this app, and only to devices in the same network.");
                 ui.add_enabled_ui(!ASKING.load(Relaxed), |ui| {
                     if button(ui, icons::CHECK, "Allow in Windows Firewall", Look::Plain).clicked() && !ASKING.swap(true, Relaxed) {
                         let state = self.state.clone();

@@ -2,12 +2,11 @@
 //! rule it needs.
 use crate::remote::{Access, Place};
 use std::net::Ipv4Addr;
-use windows::core::{w, Interface, BSTR, GUID, HSTRING, PCWSTR};
+use windows::core::{w, Interface, BSTR, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, VARIANT_TRUE};
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
-use windows::Win32::Networking::NetworkListManager::*;
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::System::Ole::IEnumVARIANT;
@@ -22,23 +21,18 @@ const WIFI: u32 = 71;
 /// Looks at the networks and the firewall, changing nothing.
 pub fn access() -> Access {
     super::devices::init_com();
-    let found = networks();
-    if found.is_empty() {
-        return Access::NoNetwork;
-    }
-    let home: Vec<Place> = found.iter().filter(|n| n.1).map(|n| n.0).collect();
+    let home = networks();
     if home.is_empty() {
-        return Access::Public;
+        return Access::NoNetwork;
     }
     // Listening without a rule would make Windows ask in its own words, and
     // offer to open far more than is needed.
     if allowed().unwrap_or(false) { Access::Ready(home) } else { Access::Firewall }
 }
 
-/// Addresses on real network cards that lead to a router, and whether Windows
-/// treats that network as private. Leaves out VPNs and virtual machines.
-fn networks() -> Vec<(Place, bool)> {
-    let private = private_adapters().unwrap_or_default();
+/// Private addresses on real network cards that lead to a router. Leaves out
+/// VPNs and virtual machines.
+fn networks() -> Vec<Place> {
     let mut out = Vec::new();
     unsafe {
         let mut size = 32 * 1024;
@@ -60,7 +54,6 @@ fn networks() -> Vec<(Place, bool)> {
             if a.OperStatus != IfOperStatusUp || ![ETHERNET, WIFI].contains(&a.IfType) || a.FirstGatewayAddress.is_null() {
                 continue;
             }
-            let id = a.AdapterName.to_string().unwrap_or_default().to_uppercase();
             let mut one = a.FirstUnicastAddress;
             while let Some(u) = one.as_ref() {
                 one = u.Next;
@@ -70,37 +63,12 @@ fn networks() -> Vec<(Place, bool)> {
                 }
                 let ip = Ipv4Addr::from(u32::from_be(s.sin_addr.S_un.S_addr));
                 if ip.is_private() {
-                    out.push((Place { ip, prefix: u.OnLinkPrefixLength }, private.contains(&id)));
+                    out.push(Place { ip, prefix: u.OnLinkPrefixLength });
                 }
             }
         }
     }
     out
-}
-
-/// Ids of the network cards whose network Windows treats as private.
-fn private_adapters() -> windows::core::Result<Vec<String>> {
-    let mut out = Vec::new();
-    unsafe {
-        let list: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL)?;
-        let all = list.GetNetworkConnections()?;
-        loop {
-            let mut one = [None];
-            let mut n = 0;
-            if all.Next(&mut one, Some(&mut n)).is_err() || n == 0 {
-                break;
-            }
-            let Some(c) = one[0].take() else { break };
-            if c.GetNetwork().and_then(|n| n.GetCategory()) == Ok(NLM_NETWORK_CATEGORY_PRIVATE) {
-                out.push(braces(&c.GetAdapterId()?));
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn braces(g: &GUID) -> String {
-    format!("{{{g:?}}}").to_uppercase()
 }
 
 fn this_program() -> String {
@@ -112,46 +80,67 @@ fn allowed() -> windows::core::Result<bool> {
     unsafe {
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL)?;
         // Turned off, or another firewall is in charge.
-        if policy.get_FirewallEnabled(NET_FW_PROFILE2_PRIVATE)? != VARIANT_TRUE {
+        let now = policy.CurrentProfileTypes()?;
+        let kinds = [NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC];
+        if kinds.iter().filter(|k| now & k.0 != 0).all(|k| policy.get_FirewallEnabled(*k).is_ok_and(|e| e != VARIANT_TRUE)) {
             return Ok(true);
         }
+        Ok(ours(&policy)?.iter().any(|r| good(r)))
+    }
+}
+
+/// The rules for this program. There can be others of the same name, from when
+/// the app was in another folder.
+unsafe fn ours(policy: &INetFwPolicy2) -> windows::core::Result<Vec<INetFwRule>> {
+    unsafe {
+        let mut out = Vec::new();
         let rules = policy.Rules()?;
-        let Ok(first) = rules.Item(&BSTR::from(RULE)) else { return Ok(false) };
-        if good(&first) {
-            return Ok(true);
+        if rules.Item(&BSTR::from(RULE)).is_err() {
+            return Ok(out);
         }
-        // The app was moved: another rule of the same name may be the right one.
         let all: IEnumVARIANT = rules._NewEnum()?.cast()?;
         loop {
             let mut one = [VARIANT::default()];
             let mut n = 0;
             if all.Next(&mut one, &mut n).is_err() || n == 0 {
-                return Ok(false);
+                return Ok(out);
             }
             let v = &one[0].Anonymous.Anonymous.Anonymous.pdispVal;
-            if v.as_ref().and_then(|d| d.cast::<INetFwRule>().ok()).is_some_and(|r| good(&r)) {
-                return Ok(true);
-            }
+            out.extend(v.as_ref().and_then(|d| d.cast::<INetFwRule>().ok()).filter(|r| {
+                r.Name().is_ok_and(|n| n == RULE) && r.ApplicationName().is_ok_and(|a| String::from_utf16_lossy(&a).eq_ignore_ascii_case(&this_program()))
+            }));
         }
     }
 }
 
 unsafe fn good(r: &INetFwRule) -> bool {
-    r.Name().is_ok_and(|n| n == RULE)
-        && r.Enabled().is_ok_and(|e| e == VARIANT_TRUE)
+    r.Enabled().is_ok_and(|e| e == VARIANT_TRUE)
         && r.Action().is_ok_and(|a| a == NET_FW_ACTION_ALLOW)
-        && r.Profiles().is_ok_and(|p| p & NET_FW_PROFILE2_PRIVATE.0 != 0)
-        && r.ApplicationName().is_ok_and(|a| String::from_utf16_lossy(&a).eq_ignore_ascii_case(&this_program()))
+        && r.Profiles().is_ok_and(every_kind)
 }
 
-/// Only this program, only private networks, only devices in the same network.
-fn rule(program: &str) -> String {
-    format!("advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow enable=yes profile=private remoteip=localsubnet protocol=TCP program=\"{program}\" description=\"Lets phones and tablets you paired reach SiR Audio.\"")
+/// Whether a rule counts in every kind of network. 0.5.0 made one for private
+/// networks only.
+fn every_kind(profiles: i32) -> bool {
+    let all = NET_FW_PROFILE2_DOMAIN.0 | NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0;
+    profiles & all == all
 }
 
-/// Asks Windows, which asks the user, to add the rule. Waits for the answer.
+/// Only this program, and only devices in the same network. A rule that is there
+/// already is changed, so that Windows asks once and there is still just one.
+fn rule(program: &str, there: bool) -> String {
+    if there {
+        return format!("advfirewall firewall set rule name=\"{RULE}\" dir=in program=\"{program}\" new action=allow enable=yes profile=any remoteip=localsubnet protocol=TCP");
+    }
+    format!("advfirewall firewall add rule name=\"{RULE}\" dir=in action=allow enable=yes profile=any remoteip=localsubnet protocol=TCP program=\"{program}\" description=\"Lets phones and tablets you paired reach SiR Audio.\"")
+}
+
+/// Asks Windows, which asks the user, to add or change the rule. Waits for the
+/// answer.
 pub fn ask_for_rule() -> bool {
-    let ok = netsh(&rule(&this_program()));
+    super::devices::init_com();
+    let there = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_ALL).and_then(|p| ours(&p)) }.is_ok_and(|r| !r.is_empty());
+    let ok = netsh(&rule(&this_program(), there));
     note!("Dashboard: firewall rule {}", if ok { "added" } else { "not added" });
     ok
 }
@@ -198,11 +187,6 @@ fn netsh(args: &str) -> bool {
     }
 }
 
-/// Windows' own page for the network, where it can be made private.
-pub fn open_network_settings() {
-    let _ = std::process::Command::new("explorer.exe").arg("ms-settings:network-status").spawn();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,18 +195,23 @@ mod tests {
     #[test]
     fn only_home_networks_are_offered() {
         crate::win::devices::init_com();
-        for (p, private) in networks() {
-            println!("prefix /{}, private network: {private}", p.prefix);
+        for p in networks() {
+            println!("prefix /{}", p.prefix);
             assert!(p.ip.is_private() && p.prefix >= 8);
         }
-        println!("private cards: {}, rule there: {:?}", private_adapters().unwrap().len(), allowed());
+        println!("rule there: {:?}", allowed());
     }
 
     #[test]
     fn the_rule_is_as_narrow_as_it_can_be() {
-        let r = rule(r"C:\Program Files\SiR Audio\sir-audio.exe");
-        for part in ["dir=in", "profile=private", "remoteip=localsubnet", "protocol=TCP", r#"program="C:\Program Files\SiR Audio\sir-audio.exe""#] {
-            assert!(r.contains(part), "{part}");
+        for there in [false, true] {
+            let r = rule(r"C:\Program Files\SiR Audio\sir-audio.exe", there);
+            for part in ["dir=in", "profile=any", "remoteip=localsubnet", "protocol=TCP", r#"program="C:\Program Files\SiR Audio\sir-audio.exe""#] {
+                assert!(r.contains(part), "{part}");
+            }
         }
+        // 0.5.0's rule has to be brought up to date.
+        assert!(!every_kind(NET_FW_PROFILE2_PRIVATE.0));
+        assert!(every_kind(NET_FW_PROFILE2_ALL.0) && every_kind(7));
     }
 }

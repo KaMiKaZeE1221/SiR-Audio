@@ -52,6 +52,11 @@ fn shots() -> Vec<Shot> {
         shot("settings-shortcuts-small", Settings(Tab::Shortcuts), SMALL, 1.0, 6, false),
         shot("settings-general", Settings(Tab::General), DEFAULT, 1.0, 4, false),
     ];
+    let newer = || sir_audio::update::read(&format!("version: 9.9.9\npath: SiR-Audio-Setup-9.9.9.exe\nsize: 42000000\nsha256: {}\n", "0".repeat(64))).unwrap();
+    use sir_audio::update::Phase;
+    all.push(Shot { set: Box::new(move |s| s.updates.set(Phase::Found(newer()))), ..shot("settings-update-found", Settings(Tab::General), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(move |s| s.updates.set(Phase::Ready(newer(), Default::default()))), ..shot("settings-update-ready", Settings(Tab::General), DEFAULT, 1.0, 4, false) });
+    all.push(Shot { set: Box::new(|s| s.updates.set(Phase::Failed("GitHub couldn't be reached.".into()))), ..shot("settings-update-failed", Settings(Tab::General), SMALL, 1.0, 4, false) });
     let stream = |s: &State| s.edit(|c| c.params.streamer_mode = true);
     all.push(Shot { set: Box::new(stream), ..shot("mixer-stream", Mixer, DEFAULT, 1.0, 4, false) });
     all.push(Shot { set: Box::new(stream), ..shot("mixer-stream-small-12", Mixer, SMALL, 1.0, 12, false) });
@@ -86,7 +91,6 @@ fn shots() -> Vec<Shot> {
     dash("dashboard-open", DEFAULT, open(), false);
     dash("dashboard-pairing", DEFAULT, open(), true);
     dash("dashboard-pairing-small", SMALL, open(), true);
-    dash("dashboard-public", DEFAULT, Report::Waiting(Access::Public), false);
     dash("dashboard-firewall", DEFAULT, Report::Waiting(Access::Firewall), false);
     let marks = |s: &State| {
         s.edit(|c| {

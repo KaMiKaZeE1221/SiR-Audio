@@ -1,0 +1,105 @@
+# Changelog
+
+All notable changes to SiR Audio are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
+
+"Known faults" were found after a version was made. The version that fixed each one is named.
+
+## [0.6.0] - 2026-12-29
+
+### Added
+- **Basic and Advanced mode on the phone and tablet dashboard.** Basic shows large volumes, mutes, the mic and ChatMix, with nothing to set up. Advanced has everything from before. Switch at the top of the page; each device remembers its choice. New devices start in Basic, and devices you already paired keep what they had.
+- **Move the volume display.** Pick one of nine places or drag it where you want it, choose the screen, and set how long it stays, from half a second to ten. "Show it" tries it out. It always stays on a screen, even if monitors change.
+- **Update checker.** Looks at this app's GitHub releases shortly after the start and once a day, and marks Settings when there is a new version. Nothing is downloaded or installed until you click, and the installer is checked against its published SHA-256 first. It can be turned off.
+
+### Changed
+- The dashboard works whether Windows calls your network private or public. The firewall rule still covers only this app and your local network. A rule from 0.5.0 is updated the next time you allow the dashboard, with one question from Windows.
+- The USB id of the app's sound devices is one build setting. Channels, app choices and defaults don't depend on it.
+
+### Fixed
+- **Copying works.** Copy buttons for the dashboard's address and for presets, and pasting presets, never reached the Windows clipboard.
+- The build no longer leaves folder names of the PC it was made on in the program.
+
+## [0.5.0] - 2026-12-29
+
+### Added
+- **Dashboard for phones and tablets**: a remote control for the mixer in the browser, with pages, tiles and looks of its own. Off by default. It answers only devices in your own network, and each pairs once with a QR code or six digits.
+- **Icon and colour for the mic and for Master**, like every other channel.
+
+### Changed
+- **Lighter window.** It draws only while something on it moves and can be seen, not while it is minimized or covered. Closed to the tray it is really gone, with its graphics memory.
+- Windows is asked about devices and apps far less often.
+
+### Known faults
+- The copy button for the dashboard's address didn't copy (fixed in 0.6.0).
+- The dashboard refused networks that Windows calls public (changed in 0.6.0).
+
+## [0.4.0] - 2026-12-29
+
+### Added
+- **The app's own devices become the Windows defaults** while the mixer runs, and apps play straight into the device of their channel. Everything is put back afterwards.
+- **Stronger AI noise cancellation** for the mic with DeepFilterNet 3, presets and more settings.
+- **Themes, styles, icon sets, level bars and equalizer graphs.**
+- The mixer lists the apps that are using the microphone.
+- A log with two levels.
+
+### Changed
+- Single keys, such as + on the number pad, work as shortcuts and still do their normal job in other programs.
+
+### Removed
+- **The whine filter and howl protection for the mic.** They could turn the microphone down by themselves.
+- Mic options in the mixer that were already in the mic's own settings.
+
+### Fixed
+- Apps such as Steam jumping between channels, and the mixer switching itself on and off.
+
+### Known faults
+- The mic couldn't have its own icon and colour (added in 0.5.0).
+
+## [0.3.1] - 2026-12-29
+
+### Added
+- `/NODRIVER` for the installer.
+
+### Fixed
+- Devices are found again after they move to another USB port.
+- The window no longer overwrites the notes used to clean up sound devices after a crash.
+
+### Known faults
+- **The mixer could switch itself on and off over and over, and apps such as Steam could jump between channels** (fixed in 0.4.0).
+- **The whine filter and howl protection could turn the microphone down** (removed in 0.4.0).
+- A shortcut on a single key, such as + on the number pad, took that key away from every other program (fixed in 0.4.0).
+
+## [0.3.0] - 2026-12-29
+
+### Added
+- **The app's own sound devices in Windows**, such as SiR Game and SiR Mic. They are software sound cards that exist while the mixer is on, and need the USBip driver, which the installer can add. Without it everything works as before.
+
+### Known faults
+- The same as in 0.3.1.
+- A device that moved to another USB port wasn't found again (fixed in 0.3.1).
+
+## [0.2.0] - 2026-12-29
+
+### Added
+- **As many channels as you like**, each with a name, icon and colour. Add, rename, reorder, duplicate and remove them. Settings from 0.1.0 are carried over.
+- **Shortcuts for every channel**, the mic and Master, to mute and change the volume, with a small display that shows the change.
+- **New window**: mixer, channel and settings pages, new icons, the real icons of apps, and a tray icon that shows a muted mic.
+- A filter for USB whine on the mic, and protection against howling while hearing yourself (removed again in 0.4.0).
+- The licences of everything the app is built with.
+
+### Known faults
+- The whine filter and howl protection could turn the microphone down (removed in 0.4.0).
+- A shortcut on a single key took that key away from every other program (fixed in 0.4.0).
+
+## [0.1.0] - 2026-12-28
+
+### Added
+- First version: Game, Chat, Media and Aux channels with volume, mute and level meters, ChatMix, and streamer mode.
+- Parametric equalizer with live spectrum, presets, spatial audio, smart volume and volume boost.
+- Mic with noise cancellation, noise gate and compressor.
+- Global keyboard shortcuts, tray icon and start with Windows.
+- Installer for your own user account. Closing the mixer gives every app its earlier output back.
+
+### Known faults
+- Preset text couldn't be copied to or pasted from other programs (up to 0.5.0, fixed in 0.6.0).
+- The installer carried only the licence of the typeface, not those of the libraries (fixed in 0.2.0).

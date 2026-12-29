@@ -347,3 +347,17 @@ fn only_neighbours_in_a_private_network_count() {
     assert!(!p([8, 8, 8, 8], 24).neighbour([8, 8, 8, 9].into()));
     assert!(!p([192, 168, 1, 20], 0).neighbour([8, 8, 8, 8].into()));
 }
+
+#[test]
+fn new_devices_start_simple_and_older_ones_keep_what_they_had() {
+    let file = std::env::temp_dir().join(format!("sir-audio-mode-test-{}.json", std::process::id()));
+    // As 0.5.0 wrote it, for one that never changed its pages.
+    std::fs::write(&file, r#"[{"id":"a","name":"Old phone","token":"x","view_only":false,"seen":1,"layout":null}]"#).unwrap();
+    let r = Remote::new(Some(file.clone()));
+    r.offer();
+    r.pair(&r.offered().unwrap().code, "New phone").unwrap();
+    let layouts = |r: &Remote| r.devices().into_iter().map(|d| d.0.layout).collect::<Vec<_>>();
+    assert_eq!(layouts(&r), [Value::Null, serde_json::json!({ "mode": "basic" })]);
+    assert_eq!(layouts(&Remote::new(Some(file.clone()))), layouts(&r));
+    std::fs::remove_file(file).unwrap();
+}

@@ -14,12 +14,41 @@ use std::time::{Duration, Instant};
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
 use usbip_audio::{MonotonicClock, Server};
 
-/// pid.codes, a vendor id shared by open projects, and one of its ids for
-/// private use. The serial number is what sets our cards apart.
-const VENDOR: u16 = 0x1209;
-const PRODUCT: u16 = 0x000A;
-/// How Windows names a USB device with these ids.
-pub const HARDWARE: &str = r"USB\VID_1209&PID_000A\";
+/// The USB vendor and product id of our cards, set in `.cargo/config.toml`.
+/// The serial number is what sets them apart from each other.
+const USB_ID: (u16, u16) = usb_id(env!("SIR_AUDIO_USB_ID"));
+/// Ids that earlier builds used. Never given to a card again, but still
+/// recognised, so that one left over from an update isn't taken for a real
+/// sound card. Up to 0.5.0 it was one of pid.codes' ids for private tests.
+/// Nothing else has to move to a new id: channels, apps and defaults are saved
+/// by channel and app, never by the Windows id of a card.
+const EARLIER_IDS: [(u16, u16); 1] = [(0x1209, 0x000A)];
+
+/// "1209:000A", checked while compiling.
+const fn usb_id(text: &str) -> (u16, u16) {
+    let t = text.as_bytes();
+    assert!(t.len() == 9 && t[4] == b':', "SIR_AUDIO_USB_ID must look like 1209:000A");
+    let mut parts = [0u16; 2];
+    let mut i = 0;
+    while i < 9 {
+        if i != 4 {
+            let digit = match t[i] {
+                c @ b'0'..=b'9' => c - b'0',
+                c @ b'A'..=b'F' => c - b'A' + 10,
+                c @ b'a'..=b'f' => c - b'a' + 10,
+                _ => panic!("SIR_AUDIO_USB_ID must be hexadecimal"),
+            };
+            parts[i / 5] = parts[i / 5] << 4 | digit as u16;
+        }
+        i += 1;
+    }
+    (parts[0], parts[1])
+}
+
+/// How Windows names a USB device with this id.
+fn hardware(id: (u16, u16)) -> String {
+    format!(r"USB\VID_{:04X}&PID_{:04X}\", id.0, id.1)
+}
 /// Frames kept between a card and the mixer (20 ms). Windows delivers in lumps.
 const BUFFER: usize = 960;
 /// How long to leave a card alone after it failed.
@@ -57,7 +86,7 @@ impl Key {
     /// The reverse, from the device id Windows gives a card.
     pub fn from_device_id(id: &str) -> Option<Self> {
         let id = id.to_ascii_uppercase();
-        let serial = id.strip_prefix(HARDWARE)?;
+        let serial = std::iter::once(USB_ID).chain(EARLIER_IDS).find_map(|i| id.strip_prefix(&hardware(i)))?;
         let number = u32::from_str_radix(serial.get(4..12)?, 16).ok()?;
         match serial.get(..4)? {
             "SIRC" => Some(Self::Channel(number)),
@@ -206,8 +235,8 @@ impl Cards {
     fn plug(&mut self, key: Key, name: &str) -> Result<(), String> {
         let channels = |yes: bool| if yes { 2 } else { 0 };
         let config = Uac2Config {
-            vendor_id: VENDOR,
-            product_id: PRODUCT,
+            vendor_id: USB_ID.0,
+            product_id: USB_ID.1,
             bcd_device: 0x0100,
             manufacturer: "SiR Audio".into(),
             product: name.into(),
@@ -396,7 +425,7 @@ mod tests {
             let mut u = Self { s, seq: 0 };
             let reply = u.read(8 + 312);
             assert_eq!(at(&reply, 4), 0, "refused");
-            assert_eq!(&reply[308..312], [0x12, 0x09, 0x00, 0x0A], "vendor and product");
+            assert_eq!(&reply[308..312], [USB_ID.0.to_be_bytes(), USB_ID.1.to_be_bytes()].concat(), "vendor and product");
             u
         }
 
@@ -622,12 +651,22 @@ mod tests {
         assert_eq!(game.text(2), "SiR Spiel für zwei");
         let serial = game.text(3);
         assert!(serial.chars().all(|c| c.is_ascii_alphanumeric()), "{serial}");
-        assert_eq!(Key::from_device_id(&format!("{HARDWARE}{serial}")), Some(Key::Channel(GAME)));
+        assert_eq!(Key::from_device_id(&format!("{}{serial}", hardware(USB_ID))), Some(Key::Channel(GAME)));
         let serial = connect(&f, 1).text(3);
-        assert_eq!(Key::from_device_id(&format!("{HARDWARE}{serial}")), Some(Key::Mic));
+        assert_eq!(Key::from_device_id(&format!("{}{serial}", hardware(USB_ID))), Some(Key::Mic));
+        // One that an earlier version left behind.
+        assert_eq!(Key::from_device_id(&format!(r"USB\VID_1209&PID_000A\{serial}")), Some(Key::Mic));
         for other in [r"USB\VID_1209&PID_000A\0001", r"USB\VID_1038&PID_12AA\SIRC0000000000000000", "", r"USB\VID_1209&PID_000A\ÄÖÜ"] {
             assert_eq!(Key::from_device_id(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn reads_the_usb_id_setting() {
+        assert_eq!(usb_id("1209:000A"), (0x1209, 0x000A));
+        assert_eq!(usb_id("1d50:61Ff"), (0x1D50, 0x61FF));
+        assert!(std::panic::catch_unwind(|| usb_id("1209-000A")).is_err());
+        assert!(std::panic::catch_unwind(|| usb_id("1209:00G0")).is_err());
     }
 
     #[test]

@@ -1,3 +1,9 @@
 # Build the C runtime in, so the app doesn't need the Visual C++ redistributable.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# USB vendor and product id of SiR Audio's own sound devices: the only place to
+# change it. 1209:000A is for private tests, and pid.codes doesn't allow it in
+# anything that is given to others. installer/publish-release.ps1 refuses it.
+SIR_AUDIO_USB_ID = "1209:000A"

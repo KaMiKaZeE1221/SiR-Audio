@@ -51,8 +51,6 @@ pub enum Access {
     Ready(Vec<Place>),
     /// Windows Firewall has no rule for the dashboard yet.
     Firewall,
-    /// Windows treats the network as public, where nothing should listen.
-    Public,
     NoNetwork,
 }
 
@@ -293,7 +291,7 @@ impl Remote {
             let token = hex(&random::<32>());
             let name = clean_name(name);
             note!("Dashboard: paired {name}");
-            g.devices.push(Device { id: hex(&random::<8>()), name, token: hash(&token), seen: now(), ..Default::default() });
+            g.devices.push(Device { id: hex(&random::<8>()), name, token: hash(&token), seen: now(), layout: serde_json::json!({ "mode": "basic" }), ..Default::default() });
             Ok(token)
         })
     }

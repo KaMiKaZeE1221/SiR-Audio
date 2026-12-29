@@ -251,7 +251,12 @@ impl App {
             let (glyph, color) = look(Target::Mic, &c.params);
             self.rail_item(ui, Page::Channel(MIC), glyph, "Mic", color, c.params.mic.out.mute)
         };
-        self.rail_item(ui, Page::Settings(Tab::Devices), icons::SETTINGS, "Settings", pal().accent, false);
+        let news = self.state.updates.waiting();
+        let r = self.rail_item(ui, Page::Settings(if news { Tab::General } else { Tab::Devices }), icons::SETTINGS, "Settings", pal().accent, false);
+        if news {
+            ui.painter().circle_filled(pos2(r.rect.right() - 18.0, r.rect.center().y), 4.0, pal().live);
+            r.on_hover_text("A new version is available");
+        }
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(16.0);
             let problem = c.device_problem(c.own_devices(&status.driver));
@@ -495,6 +500,7 @@ mod tests {
         state: Arc<State>,
         size: Vec2,
         time: f64,
+        copied: Vec<String>,
     }
 
     impl Window {
@@ -503,7 +509,7 @@ mod tests {
             crate::demo::fill_status(&state);
             let ctx = Context::default();
             let app = App::new(&ctx, state.clone());
-            Self { ctx, app, state, size, time: 0.0 }
+            Self { ctx, app, state, size, time: 0.0, copied: Vec::new() }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -516,7 +522,8 @@ mod tests {
                 ..Default::default()
             };
             let app = &mut self.app;
-            let _ = self.ctx.run_ui(input, |ui| app.draw(ui));
+            let out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            self.copied.extend(out.platform_output.commands.into_iter().filter_map(|c| if let OutputCommand::CopyText(t) = c { Some(t) } else { None }));
         }
 
         fn button(&mut self, at: Pos2, pressed: bool) {
@@ -592,6 +599,31 @@ mod tests {
         let p: Params = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(look(Target::Mic, &p), (icons::channel("cat"), rgb(COLORS[1])));
         assert_eq!(look(Target::Master, &p), (icons::OUTPUT, rgb(COLORS[2])));
+    }
+
+    #[test]
+    fn the_whole_address_is_copied() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        w.state.edit(|c| c.dashboard.on = true);
+        w.state.remote.pretend(crate::remote::Report::Open(vec!["192.168.1.20:47800".parse().unwrap()]));
+        w.app.page = Page::Settings(Tab::Dashboard);
+        (0..3).for_each(|_| w.frame(vec![]));
+        w.click(pos2(484.0, 158.0));
+        assert_eq!(w.copied, ["http://192.168.1.20:47800"]);
+    }
+
+    #[test]
+    fn a_place_for_the_volume_display_can_be_chosen() {
+        let mut w = Window::new(4, vec2(1240.0, 800.0));
+        w.app.page = Page::Settings(Tab::Shortcuts);
+        (0..3).for_each(|_| w.frame(vec![]));
+        w.click(pos2(437.0, 626.0));
+        assert_eq!(w.state.peek(|c| c.popup.spot), Spot::At(2, 0));
+        // Kept with the settings, and older settings get the usual place.
+        let c: Config = serde_json::from_str(&serde_json::to_string(&w.state.get()).unwrap()).unwrap();
+        assert_eq!(c.popup.spot, Spot::At(2, 0));
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(c.popup == VolumePopup::default() && c.check_updates);
     }
 
     #[test]

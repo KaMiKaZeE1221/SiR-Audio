@@ -31,6 +31,8 @@ const out = [
   `${rule}\nBarlow typeface\n${rule}\n\n${read('Barlow-OFL.txt')}`,
   `${rule}\nPhosphor icons\n${rule}\n\n${read('Phosphor-MIT.txt')}`,
   `${rule}\nusbip-win2, the sound device driver (its unmodified installer comes with ours)\n${rule}\n\n${read('usbip-win2-BSD.txt')}`,
+  `${rule}\nCLI11, inside the usbip-win2 installer\n${rule}\n\n${read('CLI11-BSD.txt')}`,
+  `${rule}\nwxWidgets, inside the usbip-win2 installer (source: https://github.com/wxWidgets/wxWidgets)\n${rule}\n\n${read('wxWidgets-licence.txt')}`,
   `${rule}\nRust libraries\n${rule}\n\n${packages.map((p) => `${p.name} ${p.version}: ${p.license ?? 'see below'}`).join('\n')}`,
   ...[...texts].map(([text, names]) => `${rule}\n${[...new Set(names)].join(', ')}\n${rule}\n\n${text}`),
 ].join('\n\n');

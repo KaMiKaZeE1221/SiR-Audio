@@ -43,6 +43,9 @@ fn main() -> eframe::Result {
     #[cfg(not(windows))]
     let network = sir_audio::remote::loopback;
     sir_audio::remote::start(state.clone(), network);
+    if !demo_mode {
+        sir_audio::update::start(state.clone());
+    }
     let result = loop {
         let mut result = open(state.clone(), demo_mode, true);
         if let Err(e) = &result {

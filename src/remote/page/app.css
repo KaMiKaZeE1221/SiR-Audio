@@ -189,3 +189,28 @@ textarea { height: 130px; font: 13px/1.4 ui-monospace, monospace; }
 .pair p { max-width: 380px; color: var(--dim); }
 #note { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(18px + env(safe-area-inset-bottom)); background: var(--raised); border: 1px solid var(--edge); padding: 10px 16px; border-radius: 99px; z-index: 30; max-width: 92%; display: flex; gap: 9px; align-items: center; box-shadow: 0 4px 20px #0008; }
 #wake { position: fixed; width: 2px; height: 2px; opacity: .01; bottom: 0; right: 0; pointer-events: none; }
+
+/* Basic mode: fewer things, all of them larger. */
+.title { flex: 1; font-size: 18px; font-weight: 600; padding-left: 6px; }
+header .do { height: 38px; font-size: 14px; margin: 0 4px; }
+.basic .name { font-size: 16px; }
+.basic .num { font-size: 18px; }
+.basic .slider { padding: 8px 8px 8px 12px; gap: 12px; }
+.basic .slider .key { width: 64px; font-size: 26px; }
+.basic .strip { padding: 12px 8px 8px; }
+.basic .strip .key { height: 56px; font-size: 26px; }
+.basic .badge { width: 44px; height: 44px; font-size: 24px; }
+.basic .mix { padding: 9px 14px 7px; }
+.basic .mix .ends { font-size: 15px; }
+/* A phone on its side: the faders get the room. */
+@media (max-height: 430px) and (min-width: 560px) {
+  .basic .strip { padding: 8px 6px 6px; }
+  .basic .strip .badge { display: none; }
+  .basic .strip .key { height: 42px; }
+  .basic .mix { flex-direction: row; align-items: center; gap: 8px; padding: 0 14px; }
+  .basic .mix .ends { display: contents; }
+  .basic .mix .ends > span { flex: none; max-width: 24%; }
+  .basic .mix .ends > span:last-child, .basic .mix .ends button { order: 2; }
+  .basic .mix .fader { order: 1; align-self: stretch; }
+  .basic .mix .ends button { display: none; }
+}

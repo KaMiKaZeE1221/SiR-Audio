@@ -32,8 +32,12 @@ struct Seat {
     maximized: bool,
 }
 
-fn repaint() {
-    if let Some(ctx) = &*VIEW.lock().unwrap() {
+pub(super) fn view() -> Option<eframe::egui::Context> {
+    VIEW.lock().unwrap().clone()
+}
+
+pub fn repaint() {
+    if let Some(ctx) = view() {
         ctx.request_repaint();
     }
 }
@@ -235,6 +239,7 @@ fn desktop(state: Arc<State>) {
             }
         }
         if let Some(o) = &mut osd {
+            o.serve(&state);
             o.tick();
         }
         unsafe {
@@ -256,10 +261,10 @@ fn act(action: Action, state: &State, osd: &mut Option<super::osd::Osd>) {
     let reading = state.edit(|c| {
         action.apply(&mut c.params);
         crate::ui::theme::set(&c.looks);
-        c.show_volume.then(|| reading(action, &mut c.params))
+        c.show_volume.then(|| (reading(action, &mut c.params), c.popup.clone()))
     });
-    if let (Some(o), Some(r)) = (osd, reading) {
-        o.show(r);
+    if let (Some(o), Some((r, popup))) = (osd, reading) {
+        o.show(r, &popup);
     }
 }
 

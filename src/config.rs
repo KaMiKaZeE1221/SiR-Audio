@@ -228,6 +228,37 @@ pub enum DriverState {
     Ready,
 }
 
+/// Where the volume display appears and for how long.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolumePopup {
+    pub spot: Spot,
+    /// The screen it stays on, as Windows names it. Without one it follows the
+    /// window in use.
+    pub screen: Option<String>,
+    pub seconds: f32,
+}
+
+impl Default for VolumePopup {
+    fn default() -> Self {
+        Self { spot: Spot::default(), screen: None, seconds: 1.3 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Spot {
+    /// Column and row, 0 to 2 each: corners, edges and the centre.
+    At(u8, u8),
+    /// Where it was dragged to: parts of the free space, 0 to 1.
+    Own(f32, f32),
+}
+
+impl Default for Spot {
+    fn default() -> Self {
+        Spot::At(1, 2)
+    }
+}
+
 /// Format of the settings file. 0.1.0 wrote none.
 const FORMAT: u32 = 2;
 
@@ -249,6 +280,9 @@ pub struct Config {
     pub hotkeys: Vec<(Action, Hotkey)>,
     /// Show the volume on screen for a moment when a shortcut changes it.
     pub show_volume: bool,
+    pub popup: VolumePopup,
+    /// Look for a new version now and then.
+    pub check_updates: bool,
     pub close_to_tray: bool,
     pub undo: Option<Undo>,
     pub cards: CardSettings,
@@ -276,6 +310,8 @@ impl Default for Config {
             presets: Vec::new(),
             hotkeys: Vec::new(),
             show_volume: true,
+            popup: VolumePopup::default(),
+            check_updates: true,
             close_to_tray: true,
             undo: None,
             cards: CardSettings::default(),
@@ -571,6 +607,7 @@ pub struct State {
     /// Asks for the Windows defaults to be taken again.
     pub retake: AtomicBool,
     pub remote: crate::remote::Remote,
+    pub updates: crate::update::Updates,
     path: Option<PathBuf>,
     /// Held while writing the file.
     writing: Mutex<()>,
@@ -586,6 +623,7 @@ impl State {
             edits: AtomicU32::new(0),
             retake: AtomicBool::new(false),
             remote: crate::remote::Remote::new(path.as_ref().map(|p| p.with_file_name("dashboard.json"))),
+            updates: Default::default(),
             path,
             writing: Mutex::new(()),
         })

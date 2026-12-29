@@ -1,6 +1,34 @@
 # SiR Audio
 
-A Sonar-style audio mixer for Windows, written in Rust with a native Rust window (egui).
+An audio mixer for Windows. Give games, chat, music and anything else a channel of their own, with volume, equalizer and shortcuts, clean up your microphone, and control it all from your phone. Free, without an account, and written in Rust.
+
+![Mixer](docs/screenshots/mixer.png)
+
+| Channel | Mic |
+| --- | --- |
+| ![Channel with equalizer](docs/screenshots/channel.png) | ![Mic with noise cancellation](docs/screenshots/mic.png) |
+
+| Themes, styles, icons and graphs | Shortcuts and the volume display |
+| --- | --- |
+| ![Appearance](docs/screenshots/settings-appearance.png) | ![Shortcuts](docs/screenshots/settings-shortcuts.png) |
+
+## On your phone or tablet
+
+A remote control for the mixer, in the browser, with nothing to install on the phone. **Basic** is large volumes and mutes. **Advanced** adds pages, tiles and looks you arrange yourself.
+
+| Basic | Advanced | Tablet |
+| --- | --- | --- |
+| <img src="docs/screenshots/dashboard-phone-basic.png" width="220" alt="Basic on a phone"> | <img src="docs/screenshots/dashboard-phone-advanced.png" width="220" alt="Advanced on a phone"> | <img src="docs/screenshots/dashboard-tablet-basic.png" width="460" alt="Basic on a tablet"> |
+
+## Download
+
+Get `SiR-Audio-Setup-<version>.exe` from [Releases](https://github.com/KaMiKaZeE1221/SiR-Audio/releases). It needs 64-bit Windows 10 or 11.
+
+- **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
+- **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
+- **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. The driver may ask for a restart, but nothing restarts by itself.
+
+To remove it, use **Settings > Apps > Installed apps** in Windows. Apps get their earlier outputs back. The driver has its own entry there, as other programs may use it, and your settings stay in `%APPDATA%\SiR Audio`.
 
 ## What it does
 
@@ -12,8 +40,14 @@ A Sonar-style audio mixer for Windows, written in Rust with a native Rust window
 - Mic: AI noise cancellation with two engines and presets, noise gate, compressor, background and impact noise reduction, and hearing yourself. The mixer lists the apps that are using the mic. Channels have a lighter noise cancellation, a gate and a compressor.
 - Global keyboard shortcuts, tray icon, start with Windows. Single keys on the number pad, function and media keys work as shortcuts without being taken from other programs.
 - Eight themes, an accent colour, four styles, five icon sets, five level bars and five equalizer graphs.
-- A dashboard for phones and tablets: a remote control for the mixer in their browser, with pages, tiles and looks of their own. Off until you turn it on.
+- A small display for volume changes, anywhere on any screen.
+- A dashboard for phones and tablets, off until you turn it on.
+- Updates: it tells you about a new version, and downloads and installs it only when you click.
 - A log with two levels, in `%APPDATA%\SiR Audio\logs`, never larger than 5 MB.
+
+## Privacy
+
+Sound is processed on your PC and never recorded or sent. The app goes online for one thing: asking GitHub for this app's newest version. GitHub sees an ordinary web request, with your IP address like any website, and nothing about your setup. You can turn it off in Settings > General. The dashboard works only in your own network. Its connection isn't encrypted, so leave it off in networks you share with strangers.
 
 ## How it works
 
@@ -29,7 +63,7 @@ The strong engine is [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet
 
 ### The dashboard
 
-A small web server in the app (`src/remote`), off by default. It only answers devices in the same private network, and only if Windows treats that network as private. The firewall rule covers this app, private networks and the local subnet; Windows asks before it is added, and the uninstaller removes it. A device pairs once, with a QR code or six digits that work once and for three minutes; the PC keeps only a hash of its key. It can use a fixed list of mixer commands and nothing else. The page loads nothing from the internet. The connection is plain HTTP, so it is not encrypted.
+A small web server in the app (`src/remote`), off by default. It only answers devices with a private address in your own network. The firewall rule covers this app and the local subnet; Windows asks before it is added, and the uninstaller removes it. A device pairs once, with a QR code or six digits that work once and for three minutes; the PC keeps only a hash of its key. It can use a fixed list of mixer commands and nothing else. The page loads nothing from the internet. The connection is plain HTTP, so it is not encrypted.
 
 ### The window
 
@@ -37,7 +71,7 @@ Drawn with Direct3D 12, or OpenGL if that fails. It draws only while something o
 
 ### Its own sound devices
 
-Each is a USB sound card that exists only in software (`src/cards.rs`, on top of [usbip-audio](https://github.com/network-audio/usbip-audio)), served on 127.0.0.1 and plugged into Windows by the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, version 0.9.8.1 or later. The installer carries that driver's own unmodified installer. The devices exist while the mixer is on. A switch in Settings keeps them from becoming the Windows defaults.
+Each is a USB sound card that exists only in software (`src/cards.rs`, on top of [usbip-audio](https://github.com/network-audio/usbip-audio)), served on 127.0.0.1 and plugged into Windows by the [usbip-win2](https://github.com/vadimgrn/usbip-win2) driver, version 0.9.8.1 or later. Their USB id is set in `.cargo/config.toml`. The installer carries that driver's own unmodified installer. The devices exist while the mixer is on. A switch in Settings keeps them from becoming the Windows defaults.
 
 Without the driver, sending the processed mic or the stream mix to *other apps* needs a virtual cable, such as VB-CABLE.
 
@@ -49,8 +83,17 @@ If the app is ever killed while running, start it again: it undoes what was left
     cargo build --release
     powershell -File installer\build.ps1
 
-The app is `target/release/sir-audio.exe`; the last line needs NSIS 3 and `driver\USBip-0.9.8.1-x64.exe` (its checksum is in the script), and puts the installer in `dist`. `sir-audio.exe --restore` closes a running copy and undoes its changes without opening a window. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
+The app is `target/release/sir-audio.exe`; the last line needs NSIS 3 and `driver\USBip-0.9.8.1-x64.exe` (from [its releases](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1); the checksum is in the script), and puts the installer and `latest.yml` in `dist`. `installer\publish-release.ps1` makes the GitHub release. `sir-audio.exe --restore` closes a running copy and undoes its changes without opening a window. `sir-audio.exe --demo` shows the window with made-up sound and touches no devices.
 
 `sir-audio-probe.exe` checks what this PC's audio allows. It only touches its own test sound and one unused output, and writes `probe-report.txt`.
 
-The licences of everything it is built with are in `assets/Licences.txt`. After changing dependencies: `node installer/licences.mjs`.
+After changing dependencies, rebuild the licence list: `node installer/licences.mjs`.
+
+## Credits and licence
+
+- [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet) (MIT or Apache 2.0) and [RNNoise](https://github.com/xiph/rnnoise) through [nnnoiseless](https://github.com/jneem/nnnoiseless) (BSD) for noise cancellation
+- [usbip-audio](https://github.com/network-audio/usbip-audio) (MIT) and [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD) for the sound devices
+- [egui](https://github.com/emilk/egui) (MIT or Apache 2.0) for the window
+- [Phosphor](https://phosphoricons.com) icons (MIT) and the [Barlow](https://github.com/jpt/barlow) typeface (SIL Open Font License)
+
+The full texts are in [assets/Licences.txt](assets/Licences.txt) and come with the app. See [CHANGELOG.md](CHANGELOG.md) for what changed in each version. SiR Audio is free software under the [GNU General Public License version 3](LICENSE.txt).
