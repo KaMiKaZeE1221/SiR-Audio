@@ -494,6 +494,7 @@ pub fn version_is_enough(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
     use crate::engine::{Engine, Shared};
     use crate::params::*;
     use std::io::{Read, Write};
@@ -1138,6 +1139,54 @@ mod tests {
         }
         drop(k);
         assert!(f.ports.lock().unwrap().is_empty());
+    }
+
+    /// A driver that is slow and now and then refuses.
+    #[derive(Clone)]
+    struct Slow(Fake, Arc<AtomicU32>);
+
+    impl Driver for Slow {
+        fn attach(&self, tcp: u16, bus: &str) -> Result<u32, String> {
+            let n = self.1.fetch_add(1, Relaxed).wrapping_mul(2654435761) >> 16;
+            std::thread::sleep(Duration::from_millis(n as u64 % 9));
+            if n % 7 == 0 { Err("not now".into()) } else { self.0.attach(tcp, bus) }
+        }
+        fn detach(&self, port: u32) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(1));
+            self.0.detach(port)
+        }
+        fn attached(&self) -> Result<Vec<Plugged>, String> {
+            self.0.attached()
+        }
+    }
+
+    /// Closed at any moment of the start, also in the middle of plugging in.
+    #[test]
+    fn hundreds_of_starts_and_quick_ends_leave_nothing_behind() {
+        let starts: Vec<_> = (0..8u32).map(|lane| std::thread::spawn(move || {
+            for i in 0..60 {
+                let (f, noted) = (Fake::default(), Arc::new(Mutex::new(Vec::new())));
+                let n = noted.clone();
+                let k = Keeper::start(Box::new(Slow(f.clone(), Arc::new(AtomicU32::new(lane * 1000 + i * 10)))), Lines::default(), Vec::new(), Box::new(move |p| *n.lock().unwrap() = p));
+                let wanted = all(&[(Key::Channel(GAME), "SiR Game"), (Key::Channel(CHAT), "SiR Chat"), (Key::Mic, "SiR Mic"), (Key::Channel(2), "SiR Media")]);
+                k.want(wanted.clone());
+                if i % 6 == 0 {
+                    // This one may finish. A refusal holds up none of the others.
+                    let end = Instant::now() + Duration::from_secs(10);
+                    while k.states().len() < 4 || k.states().values().any(|s| *s == CardState::Starting) {
+                        assert!(Instant::now() < end, "stuck at {:?}", k.states());
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let on = k.states().values().filter(|s| **s == CardState::On).count();
+                    assert_eq!(on, f.ports.lock().unwrap().len());
+                } else {
+                    std::thread::sleep(Duration::from_millis((i * 7 % 40) as u64));
+                }
+                drop(k);
+                assert!(f.ports.lock().unwrap().is_empty() && noted.lock().unwrap().is_empty(), "left behind");
+            }
+        })).collect();
+        starts.into_iter().for_each(|s| s.join().unwrap());
     }
 
     #[test]

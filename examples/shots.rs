@@ -79,6 +79,14 @@ fn shots() -> Vec<Shot> {
         }),
         ..shot("settings-shortcuts-refused", Settings(Tab::Shortcuts), DEFAULT, 1.0, 4, false)
     });
+    all.push(Shot {
+        set: Box::new(|s| {
+            let mut st = s.status.lock().unwrap();
+            st.progress = Some((3, 5));
+            st.cards.insert(sir_audio::cards::Key::Mic, sir_audio::cards::CardState::Starting);
+        }),
+        ..shot("starting", Channel(MIC), DEFAULT, 1.0, 4, false)
+    });
     let stuck = |s: &State| {
         if let Some(a) = s.status.lock().unwrap().apps.iter_mut().find(|a| a.channel.is_some()) {
             a.stuck = true;

@@ -6,6 +6,22 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
+## [0.9.2] - 2026-12-29
+
+### Fixed
+- **Taking over Windows' sound could take about 10 to 17 seconds after the app opened.** The app waited for all of its devices before it became the default for any of them, and Windows often paused for 2 or 4 seconds before each one. Now sound, calls and recording are each taken over as soon as their own device is there. The channel for new apps, Chat and SiR Mic go first. The app also no longer asks Windows' sound service to report every change, which is when those pauses began, in 0.6.1; it watches Windows' own list of devices instead.
+- An app that Windows wouldn't move right after a device appeared is tried again after a third of a second instead of two.
+- Headphones that turn up only after you sign in to Windows are used at once instead of after three seconds.
+- When Windows switched to one of several new devices by itself, switching back could take longer with each one.
+
+### Changed
+- While the app starts, the sidebar shows how many of its devices are ready, such as "Starting: 3 of 5 devices". A device counts only once Windows can use it.
+- The log says when each device was ready, and when Windows took more than a second to answer.
+
+### Not confirmed yet
+- The faster start was tested with made-up devices, not yet timed on a real PC. If Windows itself pauses between devices, the later ones can still take a few seconds; the first ones no longer wait for them.
+- Added microphones, voice changers in them, and other qualities than 24-bit 48 kHz were tested with a made-up driver and made-up sound, not yet in everyday use with real devices.
+
 ## [0.9.1] - 2026-12-29
 
 ### Fixed
@@ -14,7 +30,17 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - A single key that Windows doesn't let the app listen for is now marked in yellow, with the reason.
 - "Start with Windows" showed as on when it had been switched off in the Task Manager.
 
+### Known faults
+- After the start it can take 10 seconds or more until the app takes over Windows' sound (fixed in 0.9.2).
+
 ## [0.9.0] - 2026-12-29
+
+### Known faults
+- **Shortcuts on single keys, such as + on the number pad, can stop working** once the app's window has been opened, although Settings still shows them (fixed in 0.9.1). Until you update, set them again after opening the window, or use shortcuts with Ctrl or Alt.
+- After the start it can take 10 seconds or more until the app takes over Windows' sound (fixed in 0.9.2).
+
+### Not confirmed yet
+- Added microphones, voice changers in them, and other qualities than 24-bit 48 kHz were tested with a made-up driver and made-up sound, not yet in everyday use with real devices.
 
 ### Added
 - **More microphones of your own**, up to eight besides SiR Mic. Each shows up in Windows under its own name, such as "SiR Voice", and has its own icon, colour, volume, mute, shortcuts, level meter, equalizer and effects, and a list of the apps that use it. It can be made from SiR Mic, your microphone without any processing, another mic that is plugged in, another of your added mics, or a mix of up to six of them. SiR Mic stays the default microphone.

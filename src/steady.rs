@@ -2,7 +2,8 @@
 //! Windows' default devices should be, and when to try something again. No
 //! Windows calls in here, so all of it can be tested.
 use crate::config::{Config, DefaultDevices};
-use crate::params::ChannelId;
+use crate::cards::{Key, Wanted};
+use crate::params::{ChannelId, CHAT};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -105,14 +106,19 @@ impl Moves {
             m.wrong_since.get_or_insert(now);
         } else {
             m.wrong_since = None;
-            if now - *m.right_since.get_or_insert(now) > 30 * SECOND {
+            if now - *m.right_since.get_or_insert(now) > 30 * SECOND && m.done {
                 m.tries = 0;
             }
         }
         if m.done && !wrong {
             return false;
         }
-        let wait = if m.tries == 0 { Duration::ZERO } else { SECOND * (1 << m.tries.min(6)).min(60) };
+        let wait = if m.tries == 0 {
+            Duration::ZERO
+        } else if !m.done && m.tries < 5 {
+            // Windows says no for a moment to a device that is only just there.
+            Duration::from_millis(150 << m.tries)
+        } else { SECOND * (1 << m.tries.min(6)).min(60) };
         if m.last.is_some_and(|t| now - t < wait) {
             return false;
         }
@@ -155,12 +161,17 @@ pub struct DefaultKeeper {
     held: [bool; 4],
     left: [bool; 4],
     tries: [(u32, Option<Instant>); 4],
+    /// When it was last waited for.
+    waited: [Option<Instant>; 4],
 }
 
 pub struct Devices<'a> {
     pub now: &'a DefaultDevices,
     /// Which of `now` are ours.
     pub ours: [bool; 4],
+    /// The one wanted here is on its way. Until then nothing is touched, and
+    /// what Windows falls back to is nobody's choice.
+    pub coming: [bool; 4],
     /// Devices came or went a moment ago, so a change may be Windows' doing.
     pub settling: bool,
     /// Ours that the user made the default with a button in the app.
@@ -175,6 +186,12 @@ impl DefaultKeeper {
     pub fn step(&mut self, before: &mut DefaultDevices, want: &DefaultDevices, d: &Devices, time: Instant) -> Vec<(usize, String)> {
         let mut set = Vec::new();
         for i in 0..4 {
+            if d.coming[i] {
+                self.waited[i] = Some(time);
+                continue;
+            }
+            // If it never came, what Windows did meanwhile is put right.
+            let settling = d.settling || self.waited[i].is_some_and(|t| time - t < 10 * SECOND);
             let now = &d.now[i];
             if self.want[i] != want[i] {
                 self.want[i] = want[i].clone();
@@ -184,7 +201,7 @@ impl DefaultKeeper {
             let Some(target) = &want[i] else {
                 if !d.ours[i] {
                     before[i] = now.clone();
-                } else if let (true, Some(b), Some(n)) = (d.settling, &before[i], now) {
+                } else if let (true, Some(b), Some(n)) = (settling, &before[i], now) {
                     // Windows likes to switch to what was just plugged in.
                     if !d.chosen.contains(n) && self.may_try(i, time) {
                         set.push((i, b.clone()));
@@ -203,7 +220,7 @@ impl DefaultKeeper {
                 }
                 continue;
             }
-            if self.held[i] && !d.settling && now.is_some() && (self.tries[i].0 == 0 || self.tries[i].0 > 3) {
+            if self.held[i] && !settling && now.is_some() && (self.tries[i].0 == 0 || self.tries[i].0 > 3) {
                 self.left[i] = true;
                 if !d.ours[i] {
                     before[i] = real;
@@ -246,6 +263,42 @@ impl DefaultKeeper {
     pub fn retake(&mut self) {
         (self.left, self.held, self.tries) = Default::default();
     }
+
+    /// A device came or went. Windows likes to jump to a new one, and that is
+    /// put right at once, however many came just before it.
+    pub fn news(&mut self) {
+        self.tries = Default::default();
+    }
+}
+
+/// Which of ours should be the default for sound, calls, recording and recording
+/// calls, and which of those are still on their way. `main` is where new apps go;
+/// `there` are those Windows has ready. Each is taken as soon as it is there,
+/// without waiting for the others.
+pub fn roles(main: Option<ChannelId>, mic: bool, there: &BTreeMap<Key, String>, on_its_way: impl Fn(Key) -> bool) -> (DefaultDevices, [bool; 4]) {
+    let (mut want, mut coming) = (DefaultDevices::default(), [false; 4]);
+    let mut take = |i: usize, key: Key| {
+        (want[i], coming[i]) = (there.get(&key).cloned(), on_its_way(key));
+        want[i].is_some() || coming[i]
+    };
+    if let Some(main) = main {
+        take(0, Key::Channel(main));
+        if !take(1, Key::Channel(CHAT)) {
+            take(1, Key::Channel(main));
+        }
+    }
+    if mic {
+        take(2, Key::Mic);
+        take(3, Key::Mic);
+    }
+    (want, coming)
+}
+
+/// Those that Windows' defaults wait for go first.
+pub fn in_order(mut cards: Vec<Wanted>, main: Option<ChannelId>) -> Vec<Wanted> {
+    let first = [main.map(Key::Channel), Some(Key::Channel(CHAT)), Some(Key::Mic)];
+    cards.sort_by_key(|w| first.iter().position(|k| *k == Some(w.0)).unwrap_or(first.len()));
+    cards
 }
 
 /// What the defaults should be once ours are gone: what they were, or else the
@@ -302,15 +355,20 @@ pub struct Presence {
     id: Option<String>,
     here: bool,
     changing: Option<Instant>,
+    /// It was there before.
+    seen: bool,
 }
 
 impl Presence {
     pub fn update(&mut self, id: Option<&str>, here: bool, now: Instant) -> bool {
         if self.id.as_deref() != id {
             // A device that was just chosen: take the first answer.
-            (self.id, self.here, self.changing) = (id.map(Into::into), here, None);
+            *self = Self { id: id.map(Into::into), here, changing: None, seen: here };
         } else if here == self.here {
             self.changing = None;
+        } else if here && !self.seen {
+            // Right after signing in, devices are still turning up.
+            (self.here, self.seen, self.changing) = (true, true, None);
         } else if now - *self.changing.get_or_insert(now) >= 3 * SECOND {
             (self.here, self.changing) = (here, None);
         }
@@ -324,7 +382,119 @@ pub type CardIds = BTreeMap<ChannelId, String>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{AUX, CHAT, GAME, MEDIA};
+
+    /// Numbers that only look random, so that a failure can be repeated.
+    struct Dice(u32);
+
+    impl Dice {
+        fn roll(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            (self.0 >> 8) as f32 / 16_777_216.0
+        }
+    }
+
+    /// Hundreds of starts against a made-up Windows: devices turn up in any
+    /// order, late or never, Windows jumps to new ones by itself, and the app
+    /// may be closed at any moment.
+    #[test]
+    fn every_start_takes_the_defaults_and_every_end_gives_them_back() {
+        let keys = [Key::Channel(GAME), Key::Channel(CHAT), Key::Channel(MEDIA), Key::Channel(AUX), Key::Mic];
+        let id = |k: Key| format!("sir {k:?}");
+        let (outputs, inputs) = (["phones".to_string(), "spare".into()], ["mic".to_string()]);
+        let (none, t) = (BTreeSet::new(), Instant::now());
+        for seed in 0..2000 {
+            let mut dice = Dice(seed * 7919 + 1);
+            let slowest = [0.5, 5.0, 25.0][seed as usize % 3];
+            // When each is there, if ever, and whether the driver refused it.
+            let when: BTreeMap<Key, (f32, bool)> = keys.iter().map(|k| {
+                let r = dice.roll();
+                (*k, (if r > 0.93 { f32::MAX } else { 0.5 + dice.roll() * slowest }, r > 0.96))
+            }).collect();
+            let end = if dice.roll() < 0.3 { dice.roll() * 8.0 } else { 60.0 };
+            let real = ids(["phones", "phones", "mic", "mic"]);
+            let (mut now, mut before, mut k) = (real.clone(), real.clone(), DefaultKeeper::default());
+            let (mut there, mut changed, mut jumped) = (BTreeMap::new(), 0.0, 0.0);
+            let mut s = 0.0;
+            while s < end {
+                for (key, _) in when.iter().filter(|w| w.1 .0 <= s) {
+                    if there.insert(*key, id(*key)).is_none() {
+                        changed = s;
+                        k.news();
+                        for i in if *key == Key::Mic { 2..4 } else { 0..2 } {
+                            if dice.roll() < 0.4 {
+                                now[i] = Some(id(*key));
+                                jumped = s;
+                            }
+                        }
+                    }
+                }
+                let on_its_way = |key: Key| s < 20.0 && keys.contains(&key) && !there.contains_key(&key) && !when[&key].1;
+                let (want, coming) = roles(Some(GAME), true, &there, on_its_way);
+                let d = Devices { coming, ..look(&now, s - changed < 15.0, &none) };
+                for (i, to) in k.step(&mut before, &want, &d, at(t, s)) {
+                    assert!(to == "phones" || to == "mic" || there.values().any(|x| *x == to), "start {seed}: {to} isn't there");
+                    // Now and then Windows says no; after two of those it takes 6 s.
+                    if dice.roll() > 0.1 {
+                        now[i] = Some(to);
+                    }
+                }
+                assert_eq!(before, real, "start {seed}: a device of ours, or a passing one, was noted as the old default");
+                // Taken within a moment of being there, whatever the others do.
+                if s > 2.0 {
+                    if let Some(w) = when.get(&Key::Channel(GAME)).filter(|w| s - w.0 > 7.0 && s - jumped > 7.0) {
+                        assert_eq!(now[0], Some(id(Key::Channel(GAME))), "start {seed}: at {s} s, there since {} s", w.0);
+                    }
+                }
+                s += 0.06;
+            }
+            if end > 59.0 {
+                let is = |k: Key| there.contains_key(&k);
+                let sound = if is(keys[0]) { id(keys[0]) } else { "phones".into() };
+                let calls = if is(keys[1]) { id(keys[1]) } else { sound.clone() };
+                let mic = if is(Key::Mic) { id(Key::Mic) } else { "mic".into() };
+                assert_eq!(now, ids([&sound, &calls, &mic, &mic]), "start {seed}");
+            }
+            let ours = now.each_ref().map(|d| d.as_ref().is_some_and(|d| d.starts_with("sir")));
+            for (i, to) in give_back(&before, &now, ours, Some("phones"), Some("mic"), &outputs, &inputs) {
+                now[i] = Some(to);
+            }
+            assert_eq!(now, real, "start {seed}: not given back after {end} s");
+        }
+    }
+
+    #[test]
+    fn a_default_waits_only_for_its_own_device() {
+        let there = BTreeMap::from([(Key::Channel(GAME), "game".to_string())]);
+        let (want, coming) = roles(Some(GAME), true, &there, |k| k != Key::Channel(GAME));
+        assert_eq!((want[0].as_deref(), coming), (Some("game"), [false, true, true, true]));
+        // Without a Chat channel, calls go where everything goes.
+        let (want, coming) = roles(Some(GAME), false, &there, |_| false);
+        assert_eq!((want[1].as_deref(), want[2].clone(), coming), (Some("game"), None, [false; 4]));
+        assert_eq!(roles(None, false, &there, |_| true), Default::default());
+        let cards = Config::default().wanted_cards();
+        let order: Vec<Key> = in_order(cards.clone(), Some(MEDIA)).iter().map(|w| w.0).collect();
+        assert_eq!(order[..3], [Key::Channel(MEDIA), Key::Channel(CHAT), Key::Mic]);
+        assert_eq!(order.len(), cards.len());
+    }
+
+    #[test]
+    fn a_refusal_right_after_the_start_is_soon_tried_again() {
+        let (t, mut m) = (Instant::now(), Moves::default());
+        let tries: Vec<i32> = (0..100).filter(|i| m.due(7, "chat", false, at(t, *i as f32 * 0.06)) && { m.result(7, false); true }).collect();
+        assert!(tries.len() >= 4 && tries[1] <= 6, "{tries:?}");
+        assert!((0..20_000).filter(|i| m.due(7, "chat", false, at(t, 6.0 + *i as f32 * 0.06))).count() < 30);
+    }
+
+    #[test]
+    fn a_device_that_turns_up_after_signing_in_is_used_at_once() {
+        let (t, mut p) = (Instant::now(), Presence::default());
+        assert!(!p.update(Some("out"), false, t) && !p.update(Some("out"), false, at(t, 9.0)));
+        assert!(p.update(Some("out"), true, at(t, 9.1)));
+        assert!(p.update(Some("out"), false, at(t, 9.2)), "gone for a moment");
+        assert!(!p.update(Some("out"), false, at(t, 12.5)) && !p.update(Some("out"), true, at(t, 12.6)));
+    }
+
+    use crate::params::{AUX, GAME, MEDIA};
 
     fn at(t: Instant, s: f32) -> Instant {
         t + Duration::from_secs_f32(s)
@@ -413,7 +583,7 @@ mod tests {
 
     fn look<'a>(now: &'a DefaultDevices, settling: bool, chosen: &'a BTreeSet<String>) -> Devices<'a> {
         let ours = now.each_ref().map(|d| d.as_ref().is_some_and(|d| d.starts_with("sir")));
-        Devices { now, ours, settling, chosen, spare: Some("spare"), output: Some("phones") }
+        Devices { now, ours, coming: [false; 4], settling, chosen, spare: Some("spare"), output: Some("phones") }
     }
 
     #[test]

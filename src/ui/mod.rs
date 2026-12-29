@@ -353,10 +353,11 @@ impl App {
                 c.running = !c.running;
             }
             ui.add_space(8.0);
-            let (color, text) = match (c.running, status.live) {
-                (false, _) => (pal().faint, "Mixer is off"),
-                (true, true) => (pal().live, "Mixer is on"),
-                (true, false) => (pal().warn, "Starting"),
+            let (color, text) = match (c.running, status.live, status.progress) {
+                (false, ..) => (pal().faint, "Mixer is off".into()),
+                (true, _, Some((n, all))) => (pal().warn, format!("Starting: {n} of {all} devices")),
+                (true, true, _) => (pal().live, "Mixer is on".into()),
+                (true, false, _) => (pal().warn, "Starting".to_string()),
             };
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());

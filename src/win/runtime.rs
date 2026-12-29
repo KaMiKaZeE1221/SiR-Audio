@@ -371,7 +371,7 @@ impl Ours {
         }
         // "Not ours" is checked again now and then: a new device may not have
         // had all its details yet.
-        let wait = if self.known.contains_key(id) { 5000 } else { 200 };
+        let wait = if self.known.contains_key(id) && !devices::settling() { 5000 } else { 200 };
         if self.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(wait)) {
             self.looked = Some(Instant::now());
             self.known = [false, true].into_iter().flat_map(devices::hardware_ids).map(|(id, device)| (id, usbip::card_of(&device))).collect();
@@ -858,9 +858,10 @@ impl Defaults {
     }
 
     /// Call often. `on` is how many of ours are plugged in.
-    fn check(&mut self, state: &State, c: &Config, ours: &mut Ours, on: usize, real: &[String], want: &DefaultDevices) {
+    fn check(&mut self, state: &State, c: &Config, ours: &mut Ours, on: usize, real: &[String], want: &DefaultDevices, coming: [bool; 4]) {
         if on != self.there.0 || real != self.there.1 {
             (self.there, self.changed) = ((on, real.to_vec()), Instant::now());
+            self.keeper.news();
         }
         if state.retake.swap(false, Relaxed) {
             self.keeper.retake();
@@ -870,6 +871,7 @@ impl Defaults {
         let look = steady::Devices {
             now: &now,
             ours: now.each_ref().map(|d| d.as_ref().is_some_and(|id| ours.key(id).is_some())),
+            coming,
             // Later than this it was the user, in Windows' own settings.
             settling: self.changed.elapsed() < Duration::from_secs(15),
             chosen: &c.cards.chosen,
@@ -1105,9 +1107,12 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let mut asked = (Vec::new(), Instant::now());
     let mut cards: Vec<Wanted> = Vec::new();
     let mut cards_since = Instant::now();
+    let born = Instant::now();
+    let (mut ready, mut told_all) = (BTreeSet::new(), false);
     let (mut told_states, mut told_apps) = (BTreeMap::new(), String::new());
     while !stop.load(Relaxed) {
         let c = state.get();
+        let round = Instant::now();
         crate::log::set_level(c.logging);
         let own = c.own_devices(&driver);
         if slow.elapsed() > Duration::from_secs(1) {
@@ -1127,7 +1132,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             mic_apps = mic_users(&recording, &c, |id| ours.key(id));
         }
         let changes = devices::changes();
-        if listed_at.is_none_or(|(n, t)| (n != changes && t.elapsed() > Duration::from_millis(400)) || t.elapsed() > Duration::from_secs(4)) {
+        if listed_at.is_none_or(|(n, t)| (n != changes && t.elapsed() > Duration::from_millis(400)) || t.elapsed() > Duration::from_secs(if devices::settling() { 1 } else { 4 })) {
             listed_at = Some((changes, Instant::now()));
             if let (Ok(o), Ok(i)) = (list_devices(false), list_devices(true)) {
                 let mine = c.wanted_cards();
@@ -1239,8 +1244,9 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         let mut field = Field::default();
         let (mut card_states, mut given_up) = (BTreeMap::new(), false);
         let mut returns = HashMap::new();
+        let mut progress = None;
         if let Some((k, d)) = &mut keeper {
-            k.want(cards.clone());
+            k.want(in_order(cards.clone(), c.catch_all));
             card_states = k.states();
             if card_states != told_states {
                 detail!("Our devices: {card_states:?}");
@@ -1256,26 +1262,33 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             field.cards = ids.iter().filter_map(|(key, id)| if let Key::Channel(ch) = key { Some((*ch, id.clone())) } else { None }).collect();
             returns = ours.known.iter().filter_map(|(id, key)| if let Some(Key::Return(v)) = key { Some((id.clone(), *v)) } else { None }).collect();
             let playing = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
-            let mut want = DefaultDevices::default();
+            let recent = cards_since.elapsed() < Duration::from_secs(20);
+            let coming = |key: Key| recent && cards.iter().any(|w| w.0 == key) && !ids.contains_key(&key) && !matches!(card_states.get(&key), Some(CardState::Failed(_)));
+            for w in cards.iter().filter(|w| ids.contains_key(&w.0)) {
+                if ready.insert(w.0) {
+                    note!("{} is ready in Windows, {:.1} s after the start", w.1, born.elapsed().as_secs_f32());
+                }
+            }
+            ready.retain(|key| ids.contains_key(key));
+            if cards.iter().any(|w| coming(w.0)) {
+                progress = Some((ready.len(), cards.len()));
+                told_all = false;
+            } else if !std::mem::replace(&mut told_all, true) {
+                note!("{} of {} sound devices are ready, {:.1} s after the start", ready.len(), cards.len(), born.elapsed().as_secs_f32());
+            }
             // Without a channel for new apps, Windows' output stays as it is.
-            let main = c.catch_all.filter(|id| field.cards.contains_key(id));
-            if let (true, true, Some(main)) = (c.cards.take_defaults, playing, main) {
-                want[0] = field.cards.get(&main).cloned();
-                want[1] = field.cards.get(&crate::params::CHAT).cloned().or(want[0].clone());
-            }
-            if c.cards.take_defaults && playing && c.devices.mic.is_some() {
-                want[2] = ids.get(&Key::Mic).cloned();
-                want[3] = want[2].clone();
-            }
+            let take = c.cards.take_defaults && playing;
+            let main = c.catch_all.filter(|id| take && cards.iter().any(|w| w.0 == Key::Channel(*id)));
+            let (want, coming) = steady::roles(main, take && c.devices.mic.is_some(), &ids, coming);
             let real: Vec<String> = outputs.iter().chain(&inputs).map(|d| d.id.clone()).collect();
-            // While the ones that matter are out for a new name or quality,
-            // whatever Windows falls back to is nobody's choice.
-            let coming = |key: Key| cards.iter().any(|w| w.0 == key) && !ids.contains_key(&key) && !matches!(card_states.get(&key), Some(CardState::Failed(_)));
-            let between = cards_since.elapsed() < Duration::from_secs(20) && c.cards.take_defaults && (c.catch_all.is_some_and(|id| coming(Key::Channel(id))) || coming(Key::Mic));
-            if live.is_some() && !between {
+            if live.is_some() {
                 let up = card_states.values().filter(|s| **s == CardState::On).count();
-                d.check(state, &c, &mut ours, up * 100 + ids.len(), &real, &want);
+                d.check(state, &c, &mut ours, up * 100 + ids.len(), &real, &want, coming);
                 given_up = want[0].is_some() && d.keeper.given_up();
+            }
+            // Plugged in, but Windows is still busy with it.
+            if recent {
+                card_states.iter_mut().filter(|(key, s)| **s == CardState::On && !ids.contains_key(key)).for_each(|(_, s)| *s = CardState::Starting);
             }
             titles.check(&ours, &cards);
             formats.check(&ids, &cards);
@@ -1380,6 +1393,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             st.driver = driver.clone();
             // Nothing about a card that is only just being asked for.
             st.cards = card_states;
+            st.progress = progress;
             st.formats = formats.now.clone();
             st.loops = shut.clone();
             st.voice_players = players;
@@ -1388,7 +1402,11 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             }
         }
         state.save(false);
-        sleep(Duration::from_millis(200));
+        if round.elapsed() > Duration::from_secs(1) {
+            note!("Windows took {:.1} s to answer about its sound devices", round.elapsed().as_secs_f32());
+        }
+        // More often while devices are coming.
+        sleep(Duration::from_millis(if progress.is_some() { 50 } else { 200 }));
     }
     if let (Some(l), Ok(r)) = (live, &routing) {
         l.stop(state, r);
@@ -1404,6 +1422,28 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
 mod tests {
     use super::*;
     use crate::params::GAME;
+
+    /// The whole loop with the mixer switched off: it asks Windows everything
+    /// it always asks, and changes and opens nothing.
+    #[test]
+    fn hundreds_of_quick_starts_and_stops() {
+        let lanes: Vec<_> = (0..4u64).map(|lane| spawn(move || {
+            for i in 0..75 {
+                let state = State::new(Config { running: false, ..Default::default() }, None);
+                let stop = Arc::new(AtomicBool::new(false));
+                let (s, flag) = (state.clone(), stop.clone());
+                let mixer = spawn(move || {
+                    devices::init_com();
+                    control(&s, &flag);
+                });
+                sleep(Duration::from_millis((lane * 13 + i * 7) % 60));
+                stop.store(true, Relaxed);
+                mixer.join().unwrap();
+                assert!(!state.status.lock().unwrap().live);
+            }
+        })).collect();
+        lanes.into_iter().for_each(|l| l.join().unwrap());
+    }
 
     #[test]
     fn apps_using_the_mic_are_listed_once() {

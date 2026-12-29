@@ -645,6 +645,8 @@ pub struct Status {
     pub deaf: bool,
     pub driver: DriverState,
     pub cards: BTreeMap<Key, CardState>,
+    /// While our devices are on their way: how many Windows has ready, of how many.
+    pub progress: Option<(usize, usize)>,
     /// The Windows device ids of those that are there.
     pub card_ids: BTreeMap<Key, String>,
     pub default_input: Option<String>,

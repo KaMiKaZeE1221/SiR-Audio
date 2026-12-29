@@ -3,11 +3,13 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{implement, Interface, Result, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::PROPERTYKEY;
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{FILETIME, HANDLE, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 pub fn init_com() {
     unsafe {
@@ -48,55 +50,99 @@ thread_local! {
     static KNOWN: RefCell<Option<Known>> = const { RefCell::new(None) };
 }
 
-#[implement(IMMNotificationClient)]
-struct Bell;
+/// Where Windows writes down every sound device, whether it is there, and when
+/// it was last made a default.
+const LIST: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio");
 
-/// Tells Windows, once, where to announce changes. Windows keeps the address of
-/// the bell but does not keep the bell itself, so it must never go away: up to
-/// 0.6.0 it did, and the app crashed inside Windows at the next change.
+/// When each device's entry was last written. Names and levels are kept further
+/// down and don't count.
+fn written(list: HKEY) -> Vec<(String, i64)> {
+    let mut out = Vec::new();
+    for flow in [w!("Render"), w!("Capture")] {
+        let mut all = HKEY::default();
+        if unsafe { RegOpenKeyExW(list, flow, None, KEY_READ, &mut all) }.is_err() {
+            continue;
+        }
+        for i in 0.. {
+            let mut name = [0u16; 128];
+            let mut len = name.len() as u32;
+            let mut time = FILETIME::default();
+            if unsafe { RegEnumKeyExW(all, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, Some(&mut time)) }.is_err() {
+                break;
+            }
+            out.push((String::from_utf16_lossy(&name[..len as usize]), (time.dwHighDateTime as i64) << 32 | time.dwLowDateTime as i64));
+        }
+        unsafe {
+            let _ = RegCloseKey(all);
+        }
+    }
+    out
+}
+
+/// Calls `ring` after every change below `root\path`, on a thread of its own
+/// that stays for good.
+fn watch(root: HKEY, path: PCWSTR, ring: impl Fn() + Send + 'static) -> Result<()> {
+    let mut key = HKEY::default();
+    let bell = unsafe {
+        RegOpenKeyExW(root, path, None, KEY_READ | KEY_WOW64_64KEY, &mut key).ok()?;
+        CreateEventW(None, false, false, None)?
+    };
+    let (key, bell) = (key.0 as usize, bell.0 as usize);
+    std::thread::spawn(move || unsafe {
+        let (key, bell) = (HKEY(key as *mut _), HANDLE(bell as *mut _));
+        let mut before = written(key);
+        // Asked for before looking, so nothing goes by in between.
+        while RegNotifyChangeKeyValue(key, true, REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET, Some(bell), true).is_ok() {
+            let now = written(key);
+            if now != before {
+                before = now;
+                ring();
+            }
+            WaitForSingleObject(bell, INFINITE);
+            // Several values are written in a row.
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    });
+    Ok(())
+}
+
+/// Starts noticing changes, once.
+///
+/// Not by asking Windows' sound service to call us, as 0.6.1 to 0.9.1 did. It
+/// tells every program that asked about each new device before it goes on to the
+/// next one, and since then a start of ours often took it 2 or 4 seconds for
+/// each. Its own list says the same, and nobody has to wait for us.
 fn listen() -> Result<()> {
     static LISTENING: Mutex<bool> = Mutex::new(false);
     let mut listening = LISTENING.lock().unwrap_or_else(|e| e.into_inner());
     if !*listening {
-        unsafe {
-            // Keeps COM up when the thread that asked first has ended.
-            CoIncrementMTAUsage()?;
-            let list: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let bell: IMMNotificationClient = Bell.into();
-            list.RegisterEndpointNotificationCallback(&bell)?;
-            std::mem::forget((list, bell));
-        }
+        // Keeps COM up when the thread that asked first has ended.
+        unsafe { CoIncrementMTAUsage()? };
+        watch(HKEY_LOCAL_MACHINE, LIST, changed)?;
         *listening = true;
     }
     Ok(())
 }
 
-impl IMMNotificationClient_Impl for Bell_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        changed();
-        Ok(())
-    }
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
-        changed();
-        Ok(())
-    }
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
-        changed();
-        Ok(())
-    }
-    fn OnDefaultDeviceChanged(&self, _: EDataFlow, _: ERole, _: &PCWSTR) -> Result<()> {
-        changed();
-        Ok(())
-    }
-    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> Result<()> {
-        changed();
-        Ok(())
-    }
+/// When that was, in milliseconds since the first look.
+static CHANGED_AT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn clock() -> u32 {
+    static ZERO: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ZERO.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
 
 /// What was known about devices no longer counts.
 pub fn changed() {
+    CHANGED_AT.store(clock(), Relaxed);
     CHANGES.fetch_add(1, Relaxed);
+}
+
+/// Something changed a moment ago. Windows writes that down first and acts on
+/// it later, so answers may still be old.
+pub fn settling() -> bool {
+    let at = CHANGED_AT.load(Relaxed);
+    at != u32::MAX && clock().wrapping_sub(at) < 6000
 }
 
 pub fn changes() -> u32 {
@@ -121,7 +167,7 @@ fn known<T: Clone>(slot: fn(&mut Known) -> &mut Option<T>, ask: impl FnOnce() ->
     let old = KNOWN.with_borrow_mut(|k| {
         let k = k.as_mut()?;
         let now = changes();
-        if k.changes != now || k.since.elapsed() > TRUST {
+        if k.changes != now || k.since.elapsed() > if settling() { Duration::from_millis(150) } else { TRUST } {
             (k.changes, k.since) = (now, Instant::now());
             (k.defaults, k.active, k.managers) = (None, None, [None, None]);
         }
@@ -293,22 +339,55 @@ pub fn sessions(capture: bool) -> Result<Vec<Session>> {
 }
 
 #[cfg(test)]
-static BELLS_GONE: AtomicU32 = AtomicU32::new(0);
-
-#[cfg(test)]
-impl Drop for Bell {
-    fn drop(&mut self) {
-        BELLS_GONE.fetch_add(1, Relaxed);
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The crash of 0.6.0: Windows still had the address of a bell that was gone.
+    /// On a key of its own, laid out like Windows' list.
     #[test]
-    fn what_windows_calls_is_never_freed() {
+    fn a_change_in_the_list_is_noticed() {
+        let path = HSTRING::from(format!(r"Software\SiR Audio Test {}", std::process::id()));
+        let entry = HSTRING::from(format!(r"{}\Render\{{one}}", path.to_string_lossy()));
+        let inner = HSTRING::from(format!(r"{}\Properties", entry.to_string_lossy()));
+        let write = |key: &HSTRING, n: u32| unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, key, w!("DeviceState"), REG_DWORD.0, Some(&n as *const u32 as *const _), 4) }.ok().unwrap();
+        write(&entry, 4);
+        write(&inner, 0);
+        let rings = std::sync::Arc::new(AtomicU32::new(0));
+        let r = rings.clone();
+        watch(HKEY_CURRENT_USER, PCWSTR(path.as_ptr()), move || {
+            r.fetch_add(1, Relaxed);
+        }).unwrap();
+        let wait = |n: u32| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while rings.load(Relaxed) < n && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rings.load(Relaxed)
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        for i in 1..=20 {
+            write(&entry, i % 2);
+            assert_eq!(wait(i), i, "a change went by unnoticed");
+        }
+        // A name or a level isn't worth looking at everything again.
+        write(&inner, 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(rings.load(Relaxed), 20);
+        write(&HSTRING::from(format!(r"{}\Capture\{{two}}", path.to_string_lossy())), 1);
+        assert!(wait(21) >= 21, "a new device went by unnoticed");
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &path) }.ok().unwrap();
+    }
+
+    #[test]
+    fn windows_lets_us_watch_its_list() {
+        let mut key = HKEY::default();
+        unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, LIST, None, KEY_READ | KEY_WOW64_64KEY, &mut key) }.ok().unwrap();
+        // On a PC without any sound device it is empty.
+        let known = written(key);
+        assert!(active_ids().iter().all(|id| known.iter().any(|k| id.to_lowercase().ends_with(&k.0.to_lowercase()))));
+    }
+
+    #[test]
+    fn the_mixer_can_be_switched_off_and_on() {
         // As when the mixer is switched off and on.
         for _ in 0..3 {
             std::thread::spawn(|| {
@@ -318,6 +397,5 @@ mod tests {
                 assert_eq!(defaults(), defaults());
             }).join().unwrap();
         }
-        assert_eq!(BELLS_GONE.load(Relaxed), 0);
     }
 }
