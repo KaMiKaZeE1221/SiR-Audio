@@ -1019,7 +1019,7 @@ fn start_keeper(state: &Arc<State>, lines: &Lines) -> Option<Keeper> {
         s.save(true);
     };
     let left = state.peek(|c| c.cards.plugged.clone());
-    Some(Keeper::start(Box::new(usbip::Usbip::find()?), lines.clone(), left, Box::new(note)))
+    Some(Keeper::start(Arc::new(usbip::Usbip::find()?), lines.clone(), left, Box::new(note)))
 }
 
 /// Undoes what an earlier run left behind, without starting anything. Returns

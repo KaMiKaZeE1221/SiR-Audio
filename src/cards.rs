@@ -10,9 +10,10 @@ pub use crate::format::Format;
 use crate::format::Shaped;
 use crate::params::ChannelId;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use usbip_audio::uac2::{Uac2Config, Uac2Device, Uac2Streams};
 use usbip_audio::{MonotonicClock, Server};
@@ -262,7 +263,8 @@ pub struct Plugged {
 }
 
 /// The installed driver's side.
-pub trait Driver: Send {
+/// It is asked for many cards at the same time.
+pub trait Driver: Send + Sync {
     fn attach(&self, tcp: u16, bus: &str) -> Result<u32, String>;
     fn detach(&self, port: u32) -> Result<(), String>;
     /// Everything plugged in, by any program.
@@ -287,12 +289,26 @@ struct Card {
     port: u32,
 }
 
+/// A card that the driver is being asked for. The answer comes from a thread of
+/// its own, so that a slow one holds up nobody else.
+struct Coming {
+    name: String,
+    format: Format,
+    bus: String,
+    /// Others were being plugged in at the same time.
+    crowd: bool,
+    answer: JoinHandle<Result<u32, String>>,
+}
+
 /// Plugs cards in and out so that Windows has the wanted ones.
 pub struct Cards {
     server: Server,
-    driver: Box<dyn Driver>,
+    driver: Arc<dyn Driver>,
     lines: Lines,
     plugged: BTreeMap<Key, Card>,
+    coming: BTreeMap<Key, Coming>,
+    /// Refused among many. These get a second try at once, one by one.
+    alone: BTreeSet<Key>,
     failed: BTreeMap<Key, (String, Format, String, Instant)>,
     next: u32,
     /// Told after every change, before anything else happens.
@@ -311,32 +327,77 @@ impl Lines {
 
 impl Cards {
     /// `left` is what an earlier run may have left plugged in.
-    pub fn new(driver: Box<dyn Driver>, lines: Lines, left: &[Plugged], note: Box<dyn Fn(Vec<Plugged>) + Send>) -> Result<Self, String> {
+    pub fn new(driver: Arc<dyn Driver>, lines: Lines, left: &[Plugged], note: Box<dyn Fn(Vec<Plugged>) + Send>) -> Result<Self, String> {
         unplug_left_behind(&*driver, left);
         note(Vec::new());
         let server = Server::start(0, Arc::new(MonotonicClock::new())).map_err(|e| format!("Couldn't open a local port: {e}"))?;
-        Ok(Self { server, driver, lines, plugged: BTreeMap::new(), failed: BTreeMap::new(), next: 1, note })
+        Ok(Self { server, driver, lines, plugged: BTreeMap::new(), coming: BTreeMap::new(), alone: BTreeSet::new(), failed: BTreeMap::new(), next: 1, note })
     }
 
-    /// Does at most one slow thing per call, so the caller can stop in between.
-    /// True if there is more to do.
+    /// Plugs in everything that is missing at the same time, without waiting for
+    /// it. Unplugs at most one per call, so the caller can stop in between. True if
+    /// there is more to do.
     pub fn step(&mut self, wanted: &[Wanted]) -> bool {
         let look = |key: &Key| wanted.iter().find(|w| w.0 == *key).map(|w| (&w.1, w.2));
+        let news = self.arrivals(false);
         self.failed.retain(|key, f| look(key) == Some((&f.0, f.1)) && f.3.elapsed() < RETRY);
+        self.alone.retain(|key| look(key).is_some());
         let stale = self.plugged.iter().find(|(key, card)| look(key) != Some((&card.name, card.format))).map(|(key, _)| *key);
         if let Some(key) = stale {
             self.unplug(key);
             return true;
         }
-        let missing = wanted.iter().find(|w| !self.plugged.contains_key(&w.0) && !self.failed.contains_key(&w.0));
-        let Some((key, name, format)) = missing else { return false };
-        if let Err(why) = self.plug(*key, name, *format) {
-            self.failed.insert(*key, (name.clone(), *format, why, Instant::now()));
+        let idle = |key: &Key| !self.plugged.contains_key(key) && !self.failed.contains_key(key) && !self.coming.contains_key(key);
+        let (again, mut missing): (Vec<_>, Vec<_>) = wanted.iter().filter(|w| idle(&w.0)).partition(|w| self.alone.contains(&w.0));
+        if missing.is_empty() && self.coming.is_empty() {
+            missing.extend(again.first());
         }
-        true
+        let crowd = missing.len() + self.coming.len() > 1;
+        for (key, name, format) in &missing {
+            self.alone.remove(key);
+            if let Err(why) = self.plug(*key, name, *format, crowd) {
+                self.refused(*key, name, *format, why);
+            }
+        }
+        if missing.is_empty() && !news && !self.coming.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !missing.is_empty() || news || !self.coming.is_empty()
     }
 
-    fn plug(&mut self, key: Key, name: &str, format: Format) -> Result<(), String> {
+    fn refused(&mut self, key: Key, name: &str, format: Format, why: String) {
+        note!("Sound device {name} couldn't be added: {why}");
+        self.failed.insert(key, (name.into(), format, why, Instant::now()));
+    }
+
+    /// Takes in what the driver has answered by now, or, with `all`, waits for
+    /// the rest too. True if there was something.
+    fn arrivals(&mut self, all: bool) -> bool {
+        let done: Vec<Key> = self.coming.iter().filter(|c| all || c.1.answer.is_finished()).map(|c| *c.0).collect();
+        for key in &done {
+            let Some(Coming { name, format, bus, crowd, answer }) = self.coming.remove(key) else { continue };
+            match answer.join().unwrap_or_else(|_| Err("Something went wrong while adding it.".into())) {
+                Ok(port) => {
+                    note!("Sound device added: {name}, {}", format.name());
+                    self.plugged.insert(*key, Card { name, format, bus, port });
+                    self.tell();
+                }
+                Err(why) => {
+                    self.server.remove(&bus);
+                    if crowd {
+                        note!("Sound device {name} couldn't be added together with the others, so it is tried again by itself: {why}");
+                        self.alone.insert(*key);
+                    } else {
+                        self.refused(*key, &name, format, why);
+                    }
+                }
+            }
+        }
+        !done.is_empty()
+    }
+
+    /// Asks the driver for a card. The answer comes to `arrivals`.
+    fn plug(&mut self, key: Key, name: &str, format: Format, crowd: bool) -> Result<(), String> {
         let channels = |yes: bool| if yes { 2 } else { 0 };
         let config = Uac2Config {
             vendor_id: USB_ID.0,
@@ -357,17 +418,15 @@ impl Cards {
         let bus = format!("1-{}", self.next);
         self.next += 1;
         self.server.add(&bus, Arc::new(Shaped::new(Uac2Device::new(config, Plug::new(self.lines.get(key), key, format))?, format.bits)));
-        match self.driver.attach(self.server.port(), &bus) {
-            Ok(port) => {
-                note!("Sound device added: {name}, {}", format.name());
-                self.plugged.insert(key, Card { name: name.into(), format, bus, port });
-                self.tell();
+        let (driver, tcp, asked) = (self.driver.clone(), self.server.port(), bus.clone());
+        match std::thread::Builder::new().name("card".into()).spawn(move || driver.attach(tcp, &asked)) {
+            Ok(answer) => {
+                self.coming.insert(key, Coming { name: name.into(), format, bus, crowd, answer });
                 Ok(())
             }
-            Err(why) => {
-                note!("Sound device {name} couldn't be added: {why}");
+            Err(e) => {
                 self.server.remove(&bus);
-                Err(why)
+                Err(e.to_string())
             }
         }
     }
@@ -425,6 +484,8 @@ impl Cards {
 
 impl Drop for Cards {
     fn drop(&mut self) {
+        // What the driver is still busy with has to be unplugged too.
+        self.arrivals(true);
         let keys: Vec<Key> = self.plugged.keys().copied().collect();
         keys.into_iter().for_each(|k| self.unplug(k));
     }
@@ -452,7 +513,7 @@ pub struct Keeper {
 }
 
 impl Keeper {
-    pub fn start(driver: Box<dyn Driver>, lines: Lines, left: Vec<Plugged>, note: Box<dyn Fn(Vec<Plugged>) + Send>) -> Self {
+    pub fn start(driver: Arc<dyn Driver>, lines: Lines, left: Vec<Plugged>, note: Box<dyn Fn(Vec<Plugged>) + Send>) -> Self {
         let (stop, report) = (Arc::new(AtomicBool::new(false)), Report::default());
         let missing = Missing::default();
         let (flag, shared, gone) = (stop.clone(), report.clone(), missing.clone());
@@ -705,9 +766,16 @@ mod tests {
     }
 
     fn cards(f: &Fake, lines: &Lines, wanted: &[Wanted]) -> Cards {
-        let mut c = Cards::new(Box::new(f.clone()), lines.clone(), &[], Box::new(|_| {})).unwrap();
-        while c.step(wanted) {}
+        let mut c = Cards::new(Arc::new(f.clone()), lines.clone(), &[], Box::new(|_| {})).unwrap();
+        in_turn(&mut c, wanted);
         c
+    }
+
+    /// One after another, so that a test knows which port each one gets.
+    fn in_turn(c: &mut Cards, wanted: &[Wanted]) {
+        for n in 1..=wanted.len() {
+            while c.step(&wanted[..n]) {}
+        }
     }
 
     fn connect(f: &Fake, i: usize) -> Usb {
@@ -1150,9 +1218,9 @@ mod tests {
         f.ports.lock().unwrap().push(other.clone());
         let notes: Arc<Mutex<Vec<Vec<Plugged>>>> = Default::default();
         let n = notes.clone();
-        let mut c = Cards::new(Box::new(f.clone()), lines, &[], Box::new(move |p| n.lock().unwrap().push(p))).unwrap();
+        let mut c = Cards::new(Arc::new(f.clone()), lines, &[], Box::new(move |p| n.lock().unwrap().push(p))).unwrap();
         let first = all(&[(Key::Channel(GAME), "SiR Game"), (Key::Channel(CHAT), "SiR Chat"), (Key::Mic, "SiR Mic")]);
-        while c.step(&first) {}
+        in_turn(&mut c, &first);
         assert_eq!(*f.log.lock().unwrap(), ["attach 2", "attach 3", "attach 4"]);
         assert!(c.states(&first).values().all(|s| *s == CardState::On));
         // Chat renamed, mic switched off.
@@ -1172,7 +1240,7 @@ mod tests {
         // Port 2 went to another program since; port 3 is still ours.
         *f.ports.lock().unwrap() = vec![p(1, 3240, "1-1"), p(2, 3240, "1-2"), p(3, 50_000, "1-2")];
         let left = [p(2, 50_000, "1-1"), p(3, 50_000, "1-2")];
-        drop(Cards::new(Box::new(f.clone()), Lines::default(), &left, Box::new(|_| {})));
+        drop(Cards::new(Arc::new(f.clone()), Lines::default(), &left, Box::new(|_| {})));
         assert_eq!(*f.log.lock().unwrap(), ["detach 3"]);
     }
 
@@ -1194,7 +1262,7 @@ mod tests {
     #[test]
     fn stopping_the_keeper_unplugs_everything() {
         let f = Fake::default();
-        let k = Keeper::start(Box::new(f.clone()), Lines::default(), Vec::new(), Box::new(|_| {}));
+        let k = Keeper::start(Arc::new(f.clone()), Lines::default(), Vec::new(), Box::new(|_| {}));
         let wanted = all(&[(Key::Channel(GAME), "SiR Game"), (Key::Mic, "SiR Mic")]);
         k.want(wanted);
         let start = Instant::now();
@@ -1204,6 +1272,105 @@ mod tests {
         }
         drop(k);
         assert!(f.ports.lock().unwrap().is_empty());
+    }
+
+    /// A driver that answers only when told to, and keeps count.
+    #[derive(Clone, Default)]
+    struct Held {
+        fake: Fake,
+        open: Arc<AtomicBool>,
+        now: Arc<AtomicU32>,
+        /// Which ones were asked for, and how many were being asked for then.
+        asked: Arc<Mutex<Vec<(String, u32)>>>,
+        bad: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Driver for Held {
+        fn attach(&self, tcp: u16, bus: &str) -> Result<u32, String> {
+            let n = self.now.fetch_add(1, Relaxed) + 1;
+            self.asked.lock().unwrap().push((bus.into(), n));
+            let end = Instant::now() + Duration::from_secs(10);
+            while !self.open.load(Relaxed) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let r = if self.bad.lock().unwrap().contains(&bus) { Err("not now".into()) } else { self.fake.attach(tcp, bus) };
+            self.now.fetch_sub(1, Relaxed);
+            r
+        }
+        fn detach(&self, port: u32) -> Result<(), String> {
+            self.fake.detach(port)
+        }
+        fn attached(&self) -> Result<Vec<Plugged>, String> {
+            self.fake.attached()
+        }
+    }
+
+    fn eight() -> Vec<Wanted> {
+        (0..8).map(|i| (Key::Channel(i), format!("SiR {i}"), Format::default())).collect()
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn all_are_plugged_in_at_the_same_time() {
+        let (d, wanted) = (Held::default(), eight());
+        let mut c = Cards::new(Arc::new(d.clone()), Lines::default(), &[], Box::new(|_| {})).unwrap();
+        assert!(c.step(&wanted), "waited for the driver");
+        until("not all were asked for", || d.now.load(Relaxed) == 8);
+        assert!(c.step(&wanted) && c.states(&wanted).values().all(|s| *s == CardState::Starting));
+        d.open.store(true, Relaxed);
+        while c.step(&wanted) {}
+        assert!(c.states(&wanted).values().all(|s| *s == CardState::On));
+        assert_eq!(d.asked.lock().unwrap().len(), 8, "asked twice");
+        // Each is still the device it was, whatever port it got.
+        let mut serials: Vec<String> = (0..8).map(|i| connect(&d.fake, i).text(3)).collect();
+        let mut want: Vec<String> = wanted.iter().map(|w| w.0.serial(&w.1)).collect();
+        (serials.sort(), want.sort());
+        assert_eq!(serials, want);
+    }
+
+    /// The third is refused, then refused again by itself, and left alone after that.
+    #[test]
+    fn one_that_fails_holds_up_nobody() {
+        for refusals in [1, 2] {
+            let (d, wanted) = (Held::default(), eight());
+            *d.bad.lock().unwrap() = ["1-3", "1-9"][..refusals].to_vec();
+            let mut c = Cards::new(Arc::new(d.clone()), Lines::default(), &[], Box::new(|_| {})).unwrap();
+            c.step(&wanted);
+            until("not all were asked for", || d.now.load(Relaxed) == 8);
+            d.open.store(true, Relaxed);
+            while c.step(&wanted) {}
+            let states = c.states(&wanted);
+            let third = if refusals == 1 { CardState::On } else { CardState::Failed("not now".into()) };
+            assert_eq!(states[&Key::Channel(2)], third);
+            assert_eq!(states.values().filter(|s| **s == CardState::On).count(), 9 - refusals);
+            let asked = d.asked.lock().unwrap();
+            assert_eq!((asked.len(), &asked[8]), (9, &("1-9".to_string(), 1)), "the second try is by itself");
+        }
+    }
+
+    #[test]
+    fn quitting_while_all_are_starting_leaves_nothing_behind() {
+        let (d, noted) = (Held::default(), Arc::new(Mutex::new(Vec::new())));
+        *d.bad.lock().unwrap() = vec!["1-5"];
+        let n = noted.clone();
+        let k = Keeper::start(Arc::new(d.clone()), Lines::default(), Vec::new(), Box::new(move |p| *n.lock().unwrap() = p));
+        k.want(eight());
+        until("not all were asked for", || d.now.load(Relaxed) == 8);
+        let quit = std::thread::spawn(move || drop(k));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!quit.is_finished(), "left before the driver was done");
+        d.open.store(true, Relaxed);
+        quit.join().unwrap();
+        assert!(d.fake.ports.lock().unwrap().is_empty() && noted.lock().unwrap().is_empty());
+        assert_eq!(d.fake.log.lock().unwrap().iter().filter(|l| l.starts_with("detach")).count(), 7);
+        assert_eq!(d.asked.lock().unwrap().len(), 8, "started another one while quitting");
     }
 
     /// A driver that is slow and now and then refuses.
@@ -1232,7 +1399,7 @@ mod tests {
             for i in 0..60 {
                 let (f, noted) = (Fake::default(), Arc::new(Mutex::new(Vec::new())));
                 let n = noted.clone();
-                let k = Keeper::start(Box::new(Slow(f.clone(), Arc::new(AtomicU32::new(lane * 1000 + i * 10)))), Lines::default(), Vec::new(), Box::new(move |p| *n.lock().unwrap() = p));
+                let k = Keeper::start(Arc::new(Slow(f.clone(), Arc::new(AtomicU32::new(lane * 1000 + i * 10)))), Lines::default(), Vec::new(), Box::new(move |p| *n.lock().unwrap() = p));
                 let wanted = all(&[(Key::Channel(GAME), "SiR Game"), (Key::Channel(CHAT), "SiR Chat"), (Key::Mic, "SiR Mic"), (Key::Channel(2), "SiR Media")]);
                 k.want(wanted.clone());
                 if i % 6 == 0 {

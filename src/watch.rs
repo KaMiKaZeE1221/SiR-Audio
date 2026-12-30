@@ -52,8 +52,10 @@ fn patience(met: bool, tries: u32) -> Duration {
 /// After this long without trouble, earlier trouble is forgotten.
 const CALM: Duration = Duration::from_secs(600);
 
+/// With when one last came for the first time: they are all plugged in together,
+/// but Windows sets them up one after another.
 #[derive(Default)]
-pub struct Watch(BTreeMap<Key, Guard>);
+pub struct Watch(BTreeMap<Key, Guard>, Option<Instant>);
 
 impl Watch {
     pub fn round(&mut self, wanted: &[Wanted], look: impl Fn(Key) -> Seen, now: Instant) -> Vec<News> {
@@ -75,6 +77,7 @@ impl Watch {
                     }
                     if !g.met {
                         (g.met, g.since) = (true, now);
+                        self.1 = Some(now);
                     }
                     g.off = false;
                     g.last_try = None;
@@ -91,7 +94,12 @@ impl Watch {
                 Seen::Gone => {
                     g.off = false;
                     let gone = *g.gone.get_or_insert(now);
-                    if now - g.last_try.unwrap_or(gone) >= patience(g.met, g.tries) {
+                    let since = match g.last_try {
+                        Some(t) => t,
+                        None if g.met => gone,
+                        None => self.1.map_or(gone, |t| t.max(gone)),
+                    };
+                    if now - since >= patience(g.met, g.tries) {
                         news.push(News::Lost(key, g.tries));
                         (g.tries, g.last_try, g.met) = (g.tries + 1, Some(now), false);
                     }
@@ -122,6 +130,7 @@ mod tests {
     use crate::format::Format;
 
     const MIC: Key = Key::Mic;
+    const SECOND: Duration = Duration::from_secs(1);
 
     fn card(name: &str) -> Vec<Wanted> {
         vec![(MIC, name.into(), Format::default()), (Key::Stream, "SiR Stream".into(), Format::default())]
@@ -145,6 +154,17 @@ mod tests {
         assert_eq!(news[0], (33, News::Lost(MIC, 0)));
         assert!(matches!(news[1], (35, News::Back(MIC, d)) if d.as_secs() == 5), "{news:?}");
         assert!(!w.lost(MIC) && !w.soon_back(MIC));
+    }
+
+    /// Many new ones at once: the last has to wait for its turn in Windows.
+    #[test]
+    fn a_long_queue_is_no_loss() {
+        let (mut w, t) = (Watch::default(), Instant::now());
+        let cards: Vec<Wanted> = (0..12).map(|i| (Key::Channel(i), format!("SiR {i}"), Format::default())).collect();
+        // One every 10 s, except for the last, which never comes.
+        let at = |k: Key, s: u32| if (0..11).any(|i| k == Key::Channel(i) && s >= 10 * (i as u32 + 1)) { Seen::There } else { Seen::Gone };
+        let news: Vec<(u32, News)> = (0..200).flat_map(|s| w.round(&cards, |k| at(k, s), t + SECOND * s).into_iter().map(move |n| (s, n)).collect::<Vec<_>>()).collect();
+        assert_eq!(news, [(140, News::Lost(Key::Channel(11), 0)), (170, News::Lost(Key::Channel(11), 1))]);
     }
 
     #[test]

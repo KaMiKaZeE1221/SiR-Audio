@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.3] - 2026-12-30
+
+### Changed
+- All of the app's own sound devices are plugged in at the same time when it starts, not one after another. If one doesn't work, the others don't wait for it, and it gets a second try by itself right away.
+
+### Known issues
+- After some starts, Windows' sound service answers only every 4 seconds while it sets up the devices. It can then take 10 seconds or more until all are ready, however quickly they are plugged in.
+
 ## [1.0.2] - 2026-12-30
 
 First published as 0.10.2 on 2026-12-29.

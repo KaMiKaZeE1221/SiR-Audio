@@ -17,7 +17,7 @@ You can leave the driver out. The rest works without it, with a spare output or 
 
 After that the app tells you when there is a new version, and installs it when you click. An update keeps your settings.
 
-**To check a download**, run `Get-FileHash .\SiR-Audio-Setup-1.0.2.exe` in PowerShell, with the name of your file, and compare the result with the SHA-256 on its [release page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases). Versions before 0.8.0 are source only. You can also [build it yourself](#build).
+**To check a download**, run `Get-FileHash .\SiR-Audio-Setup-1.0.3.exe` in PowerShell, with the name of your file, and compare the result with the SHA-256 on its [release page](https://github.com/KaMiKaZeE1221/SiR-Audio/releases). Versions before 0.8.0 are source only. You can also [build it yourself](#build).
 
 **To remove it**, use **Settings > Apps > Installed apps** in Windows. Apps get their earlier outputs back. The driver has an entry of its own there, as other programs may use it. Your settings stay in `%APPDATA%\SiR Audio`.
 
