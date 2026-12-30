@@ -3,12 +3,15 @@
 ## [1.0.3] - 2026-12-30
 
 ### Fixed
-- Starting could take 15 to 30 seconds until all of the app's sound devices were ready. Windows' sound service stands still for 4 seconds, again and again, when new devices come too quickly one after another. They are now plugged in a moment apart, so 8 devices are ready in about 3 seconds.
-- Apps with a channel of their own were sent there several times, because Windows refused while it stood still.
+- The app starts much faster when you have several sound devices. With 8 of them it could take 25 to 33 seconds until all were ready, and now it takes about 3. Windows paused for 4 seconds, again and again, when new devices came too quickly one after another, so they are now plugged in a moment apart.
+- Windows no longer refuses to send an app to its own channel while the devices are starting.
 
 ### Changed
-- A sound device that the driver doesn't answer about no longer holds up the others for long, and one that was refused gets a second try right away.
-- The advanced log shows which questions to Windows took long, what Windows asked of the app's devices without success, and which build is running.
+- A sound device that doesn't answer no longer holds up the others for long, and one that was refused gets a second try right away.
+- The advanced log also shows which answers from Windows took long, and which build is running.
+
+### Known issues
+- On a much slower PC the devices might need more time between them than they get now. Starting then takes longer, as before.
 
 ## [1.0.2] - 2026-12-30
 
