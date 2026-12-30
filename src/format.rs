@@ -52,6 +52,8 @@ impl Format {
 pub struct Shaped<S: Uac2Streams> {
     inner: Uac2Device<S>,
     bits: u8,
+    /// For the log.
+    name: String,
 }
 
 /// USB descriptors, by their type.
@@ -60,8 +62,8 @@ const CLASS_INTERFACE: u8 = 0x24;
 const FORMAT_TYPE: u8 = 2;
 
 impl<S: Uac2Streams> Shaped<S> {
-    pub fn new(inner: Uac2Device<S>, bits: u8) -> Self {
-        Self { inner, bits }
+    pub fn new(inner: Uac2Device<S>, bits: u8, name: &str) -> Self {
+        Self { inner, bits, name: name.into() }
     }
 
     fn narrow(&self) -> bool {
@@ -109,7 +111,13 @@ impl<S: Uac2Streams> UsbDevice for Shaped<S> {
             d.truncate(setup.length as usize);
             return Ok(d);
         }
-        self.inner.control(setup, data)
+        let start = std::time::Instant::now();
+        let answer = self.inner.control(setup, data);
+        let took = start.elapsed().as_millis();
+        if answer.is_err() || took > 100 {
+            detail!("USB: {} {} a request after {took} ms: {:02x} {:02x} {:04x} {:04x} {}", self.name, if answer.is_ok() { "answered" } else { "refused" }, setup.request_type, setup.request, setup.value, setup.index, setup.length);
+        }
+        answer
     }
 
     fn iso_endpoint(&self, address: u8) -> Option<IsoEndpoint> {
@@ -189,12 +197,12 @@ mod tests {
     fn the_usual_format_is_described_as_before() {
         for playback in [0, 2] {
             let plain = device(48_000, playback).configuration_descriptor();
-            let ours = Shaped::new(device(48_000, playback), 24);
+            let ours = Shaped::new(device(48_000, playback), 24, "");
             assert_eq!(ours.configuration_descriptor(), plain);
             let ask = |length| Setup { request_type: 0x80, request: 6, value: 0x200, index: 0, length };
             assert_eq!(ours.control(ask(9), &[]).unwrap(), plain[..9]);
             assert_eq!(ours.control(ask(999), &[]).unwrap(), plain);
-            let small = Shaped::new(device(48_000, playback), 16).configuration_descriptor();
+            let small = Shaped::new(device(48_000, playback), 16, "").configuration_descriptor();
             assert_eq!(small.len(), plain.len());
             assert_eq!(small.iter().zip(&plain).filter(|(a, b)| a != b).count(), 3, "sample size, bits and packet size");
         }

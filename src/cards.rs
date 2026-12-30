@@ -417,7 +417,7 @@ impl Cards {
         };
         let bus = format!("1-{}", self.next);
         self.next += 1;
-        self.server.add(&bus, Arc::new(Shaped::new(Uac2Device::new(config, Plug::new(self.lines.get(key), key, format))?, format.bits)));
+        self.server.add(&bus, Arc::new(Shaped::new(Uac2Device::new(config, Plug::new(self.lines.get(key), key, format))?, format.bits, name)));
         let (driver, tcp, asked) = (self.driver.clone(), self.server.port(), bus.clone());
         match std::thread::Builder::new().name("card".into()).spawn(move || driver.attach(tcp, &asked)) {
             Ok(answer) => {
@@ -1142,6 +1142,44 @@ mod tests {
         for sound in &sums {
             let (level, rest) = tone(&steady(sound), 300.0);
             assert!((level - 0.1).abs() < 0.01 && rest < 0.01, "{level}, {rest}");
+        }
+    }
+
+    /// Everything Windows' driver asks while it sets up a device, at every quality,
+    /// also what we don't have: that has to be refused, not left unanswered.
+    #[test]
+    fn every_request_gets_a_quick_answer() {
+        for (key, records) in [(Key::Channel(GAME), false), (Key::Mic, true)] {
+            for bits in Format::BITS {
+                for rate in Format::rates(records) {
+                    let (f, lines) = (Fake::default(), Lines::default());
+                    let _c = cards(&f, &lines, &[(key, "SiR Test".into(), Format { bits, rate })]);
+                    let mut u = connect(&f, 0);
+                    let mut asks: Vec<[u8; 8]> = (1..=15).map(|kind| [0x80, 6, 0, kind, 0, 0, 255, 0]).collect();
+                    asks.extend((0..=8).chain([0xEE]).map(|i| [0x80, 6, i, 3, 9, 4, 255, 0]));
+                    asks.extend([[0x80, 0, 0, 0, 0, 0, 2, 0], [0x81, 10, 0, 0, 1, 0, 1, 0], [0xC0, 0x20, 0, 0, 4, 0, 16, 0], [0x82, 0, 0, 0, 1, 0, 2, 0], [0x02, 1, 0, 0, 1, 0, 0, 0]]);
+                    // Current value and range of all there is in each unit.
+                    for unit in 0..16 {
+                        for control in 1..=4 {
+                            asks.extend([[0xA1, 1, 0, control, 0, unit, 4, 0], [0xA1, 2, 0, control, 0, unit, 14, 0]]);
+                        }
+                    }
+                    for on in [1, 0, 1, 0] {
+                        asks.push([1, 11, on, 0, 1, 0, 0, 0]);
+                    }
+                    for setup in asks {
+                        let len = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+                        let start = Instant::now();
+                        u.submit(setup[0] & 0x80 != 0, 0, len, u32::MAX, setup, &[]);
+                        let h = u.read(48);
+                        assert_eq!((at(&h, 0), at(&h, 4)), (3, u.seq));
+                        if setup[0] & 0x80 != 0 {
+                            u.read(at(&h, 24) as usize);
+                        }
+                        assert!(start.elapsed() < Duration::from_millis(100), "{setup:02x?} at {bits} bits, {rate} Hz took {:?}", start.elapsed());
+                    }
+                }
+            }
         }
     }
 

@@ -17,11 +17,14 @@ $version = [regex]::Match((Get-Content "$root\Cargo.toml" -Raw), '(?m)^version =
 Push-Location $root
 # Settings for quick test builds must not end up in the real one.
 $kept = @{}
-foreach ($n in 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO', 'SIR_AUDIO_USB_ID', 'SIR_AUDIO_USB_OWNER', 'CARGO_ENCODED_RUSTFLAGS') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+# In the log, to tell two builds of the same version apart.
+$mark = (& git -C $root rev-parse --short HEAD) + $(if (& git -C $root status --porcelain) { '+' })
+foreach ($n in 'SIR_AUDIO_BUILD', 'CARGO_TARGET_DIR', 'CARGO_PROFILE_RELEASE_LTO', 'SIR_AUDIO_USB_ID', 'SIR_AUDIO_USB_OWNER', 'CARGO_ENCODED_RUSTFLAGS') { $kept[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
 # Leaves this PC's folder names out of the program. Set here, the flags replace
 # the ones in .cargo\config.toml, so that one is repeated.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 $flags = '-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$root=sir-audio"
+[Environment]::SetEnvironmentVariable('SIR_AUDIO_BUILD', $mark)
 [Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', ($flags -join [char]0x1f))
 try { cargo build --release --bin sir-audio } finally {
     Pop-Location

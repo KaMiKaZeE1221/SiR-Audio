@@ -19,7 +19,7 @@ pub fn list_devices(capture: bool) -> Res<Vec<DeviceInfo>> {
     let dir = if capture { Direction::Capture } else { Direction::Render };
     let en = DeviceEnumerator::new()?;
     let mut out = Vec::new();
-    for d in &en.get_device_collection(dir)? {
+    for d in &super::devices::timed("listing all devices", || en.get_device_collection(dir))? {
         let d = d?;
         out.push(DeviceInfo { id: d.get_id()?, name: d.get_friendlyname().unwrap_or_else(|_| "Unknown device".into()) });
     }

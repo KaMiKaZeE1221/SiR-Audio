@@ -78,7 +78,7 @@ impl AppRouting {
         let mut result = HRESULT(0);
         for (role, device) in ROLES.into_iter().zip(devices) {
             let id = device.map_or(HSTRING::new(), |d| HSTRING::from(format!("{PREFIX}{d}{RENDER_SUFFIX}")));
-            let hr = unsafe { (self.vtbl().set)(self.raw, pid, RENDER, role, hstring_ptr(&id)) };
+            let hr = super::devices::timed("moving an app", || unsafe { (self.vtbl().set)(self.raw, pid, RENDER, role, hstring_ptr(&id)) });
             // Voice apps ask for this role; older Windows versions may refuse it.
             if hr.is_err() && role != COMMUNICATIONS {
                 result = hr;
@@ -101,9 +101,9 @@ impl AppRouting {
     /// The endpoint id chosen for a process, if any.
     fn get(&self, pid: u32, role: i32) -> Result<Option<String>, HRESULT> {
         let mut out = HSTRING::new();
-        let hr = unsafe {
+        let hr = super::devices::timed("asking where an app plays", || unsafe {
             (self.vtbl().get)(self.raw, pid, RENDER, role, &mut out as *mut _ as *mut *mut c_void)
-        };
+        });
         if hr.is_err() {
             return Err(hr);
         }
@@ -158,7 +158,7 @@ pub fn device_format(id: &str) -> Option<crate::format::Format> {
         let (config, slots) = policy_config().ok()?;
         let get: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *mut *mut WAVEFORMATEX) -> HRESULT = std::mem::transmute(*slots.add(GET_FORMAT_SLOT));
         let mut found: *mut WAVEFORMATEX = std::ptr::null_mut();
-        get(config.as_raw(), PCWSTR(id.as_ptr()), 0, &mut found).ok().ok()?;
+        super::devices::timed("reading a quality", || get(config.as_raw(), PCWSTR(id.as_ptr()), 0, &mut found)).ok().ok()?;
         if found.is_null() {
             return None;
         }
@@ -198,7 +198,7 @@ pub fn set_device_format(id: &str, format: crate::format::Format) -> windows::co
     unsafe {
         let (config, slots) = policy_config()?;
         let set: unsafe extern "system" fn(*mut c_void, PCWSTR, *const WAVEFORMATEXTENSIBLE, *const WAVEFORMATEXTENSIBLE) -> HRESULT = std::mem::transmute(*slots.add(SET_FORMAT_SLOT));
-        set(config.as_raw(), PCWSTR(id.as_ptr()), &device, &mix).ok()
+        super::devices::timed("setting a quality", || set(config.as_raw(), PCWSTR(id.as_ptr()), &device, &mix)).ok()
     }
 }
 
@@ -214,7 +214,7 @@ pub fn set_name(id: &str, name: &str) -> windows::core::Result<()> {
         let (config, slots) = policy_config()?;
         let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32, *const PROPERTYKEY, *const TextValue) -> HRESULT = std::mem::transmute(*slots.add(SET_PROPERTY_SLOT));
         let value = TextValue { kind: LPWSTR, unused: [0; 3], text: name.as_ptr(), more: 0 };
-        set(config.as_raw(), PCWSTR(id.as_ptr()), 0, &super::devices::MAIN_NAME, &value).ok()
+        super::devices::timed("setting a name", || set(config.as_raw(), PCWSTR(id.as_ptr()), 0, &super::devices::MAIN_NAME, &value)).ok()
     }
 }
 
@@ -226,7 +226,7 @@ fn set_default(id: &str, roles: &[i32]) -> windows::core::Result<()> {
         let (config, slots) = policy_config()?;
         let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT = std::mem::transmute(*slots.add(SET_DEFAULT_SLOT));
         for role in roles {
-            set(config.as_raw(), PCWSTR(id.as_ptr()), *role).ok()?;
+            super::devices::timed("setting a default", || set(config.as_raw(), PCWSTR(id.as_ptr()), *role)).ok()?;
         }
     }
     super::devices::changed();

@@ -17,7 +17,7 @@ use crate::params::{ChannelId, Denoise, Source};
 use crate::dsp::noise::MicCleaner;
 use crate::routing::capture_roots;
 use crate::steady::{self, *};
-use crate::watch::{News, Seen as Known, Watch};
+use crate::watch::{Hush, News, Seen as Known, Watch};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
@@ -1075,7 +1075,7 @@ fn setup(c: &Config, own: bool) -> (bool, Option<DeviceRef>, Option<DeviceRef>, 
 }
 
 fn control(state: &Arc<State>, stop: &AtomicBool) {
-    note!("SiR Audio {} started", env!("CARGO_PKG_VERSION"));
+    note!("SiR Audio {} started, build {}", env!("CARGO_PKG_VERSION"), option_env!("SIR_AUDIO_BUILD").unwrap_or("for tests"));
     devices::remember();
     // Left over from a crash or a power cut.
     unmute_spare(state);
@@ -1109,6 +1109,10 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
     let mut cards: Vec<Wanted> = Vec::new();
     let mut cards_since = Instant::now();
     let (mut watch, mut switches) = (Watch::default(), None);
+    // Nothing is asked of Windows' sound service while our devices are coming.
+    let (mut hush, mut quiet) = (Hush::default(), None::<Instant>);
+    let mut behind: HashMap<String, Key> = HashMap::new();
+    let (mut arrived, mut looked_at) = (BTreeSet::new(), None);
     let born = Instant::now();
     let (mut ready, mut told_all) = (BTreeSet::new(), false);
     let (mut told_states, mut told_apps) = (BTreeMap::new(), String::new());
@@ -1124,7 +1128,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 always!("{} turned {} in the app", new.0, if new.1 { "on" } else { "off" });
             }
         }
-        if slow.elapsed() > Duration::from_secs(1) {
+        if quiet.is_none() && slow.elapsed() > Duration::from_secs(1) {
             slow = Instant::now();
             drop_missing(state);
             if searched.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
@@ -1141,7 +1145,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
             mic_apps = mic_users(&recording, &c, |id| ours.key(id));
         }
         let changes = devices::changes();
-        if listed_at.is_none_or(|(n, t)| (n != changes && t.elapsed() > Duration::from_millis(400)) || t.elapsed() > Duration::from_secs(if devices::settling() { 1 } else { 4 })) {
+        if quiet.is_none() && listed_at.is_none_or(|(n, t)| (n != changes && t.elapsed() > Duration::from_millis(400)) || t.elapsed() > Duration::from_secs(if devices::settling() { 1 } else { 4 })) {
             listed_at = Some((changes, Instant::now()));
             if let (Ok(o), Ok(i)) = (list_devices(false), list_devices(true)) {
                 let mine = c.wanted_cards();
@@ -1263,6 +1267,47 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
                 told_states = card_states.clone();
             }
             let on = |key: &Key| card_states.get(key) == Some(&CardState::On);
+            // Which ones Windows has by now, from its own list.
+            let up = cards.iter().filter(|w| on(&w.0)).count();
+            let look = Some((devices::changes(), up));
+            let listed: BTreeSet<Key> = if quiet.is_none() && look == looked_at && arrived.len() == cards.len() {
+                arrived.clone()
+            } else {
+                devices::listed().into_iter().filter_map(|(_, device)| {
+                    if !behind.contains_key(&device) {
+                        behind.insert(device.clone(), usbip::card_of(&device)?);
+                    }
+                    behind.get(&device).copied()
+                }).filter(|key| on(key) && cards.iter().any(|w| w.0 == *key)).collect()
+            };
+            looked_at = look;
+            for w in cards.iter().filter(|w| listed.contains(&w.0) && !arrived.contains(&w.0)) {
+                detail!("{} is in Windows' list, {:.2} s after the start", w.1, born.elapsed().as_secs_f32());
+            }
+            arrived = listed;
+            let wanted = cards.iter().filter(|w| !matches!(card_states.get(&w.0), Some(CardState::Failed(_)))).count();
+            if hush.keep(up, arrived.len(), wanted, time) {
+                if quiet.is_none() {
+                    detail!("Waiting for devices, without asking Windows anything");
+                    quiet = Some(time);
+                }
+                {
+                    let mut st = state.status.lock().unwrap();
+                    (st.outputs, st.inputs) = (outputs.clone(), inputs.clone());
+                    st.live = live.as_ref().is_some_and(|l| l.running.load(Relaxed));
+                    (st.error, st.driver) = (error.clone(), driver.clone());
+                    card_states.iter_mut().filter(|(key, s)| **s == CardState::On && !arrived.contains(key)).for_each(|(_, s)| *s = CardState::Starting);
+                    st.progress = (arrived.len() < cards.len()).then_some((arrived.len(), cards.len()));
+                    st.cards = card_states;
+                }
+                sleep(Duration::from_millis(30));
+                continue;
+            }
+            if let Some(t) = quiet.take() {
+                detail!("Done waiting after {:.2} s: Windows has {} of {}", t.elapsed().as_secs_f32(), arrived.len(), wanted);
+                // What was known is from before.
+                devices::changed();
+            }
             // Makes sure that new ones are recognised.
             let active: HashSet<String> = devices::active_ids().into_iter().collect();
             for id in &active {

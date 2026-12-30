@@ -124,6 +124,35 @@ impl Watch {
     }
 }
 
+/// While our devices are coming, Windows' sound service is left alone. It sets
+/// them up one after another, and when it was asked things meanwhile, both often
+/// stood still for 4 seconds, again and again. So everything about new devices is
+/// done in one go, once all are there or no more seem to come.
+#[derive(Default)]
+pub struct Hush {
+    seen: (usize, usize, usize),
+    /// When that last changed, and when this wait began.
+    news: Option<(Instant, Instant)>,
+}
+
+impl Hush {
+    /// The last one may still be being set up.
+    const SETTLED: Duration = Duration::from_millis(300);
+    const NO_MORE: Duration = Duration::from_millis(1500);
+    const MOST: Duration = Duration::from_secs(10);
+
+    /// How many are plugged in, how many Windows has, and how many there should
+    /// be. True as long as it is better to be quiet.
+    pub fn keep(&mut self, on: usize, there: usize, wanted: usize, now: Instant) -> bool {
+        let quiet = |news: Option<(Instant, Instant)>, there, wanted| news.is_some_and(|(last, first)| now - last < if there >= wanted { Self::SETTLED } else { Self::NO_MORE } && now - first < Self::MOST);
+        if self.seen != (on, there, wanted) {
+            let first = self.news.filter(|_| quiet(self.news, self.seen.1, self.seen.2)).map_or(now, |n| n.1);
+            (self.seen, self.news) = ((on, there, wanted), Some((now, first)));
+        }
+        quiet(self.news, there, wanted)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +194,27 @@ mod tests {
         let at = |k: Key, s: u32| if (0..11).any(|i| k == Key::Channel(i) && s >= 10 * (i as u32 + 1)) { Seen::There } else { Seen::Gone };
         let news: Vec<(u32, News)> = (0..200).flat_map(|s| w.round(&cards, |k| at(k, s), t + SECOND * s).into_iter().map(move |n| (s, n)).collect::<Vec<_>>()).collect();
         assert_eq!(news, [(140, News::Lost(Key::Channel(11), 0)), (170, News::Lost(Key::Channel(11), 1))]);
+    }
+
+    /// When it is quiet, in ms, if `there` says how many of 8 are there by then.
+    fn hush(until: u64, there: impl Fn(u64) -> usize) -> Vec<(u64, bool)> {
+        let (mut h, t) = (Hush::default(), Instant::now());
+        let all: Vec<(u64, bool)> = (0..until / 10).map(|i| (i * 10, h.keep(8, there(i * 10), 8, t + Duration::from_millis(i * 10)))).collect();
+        all.iter().enumerate().filter(|(i, a)| *i == 0 || all[i - 1].1 != a.1).map(|(_, a)| *a).collect()
+    }
+
+    #[test]
+    fn windows_is_left_alone_until_all_are_there() {
+        // As in a quick start: the first after 1 s, then one every 80 ms.
+        assert_eq!(hush(20_000, |ms| (ms.saturating_sub(920) / 80).min(8) as usize), [(0, true), (1560 + 300, false)]);
+        // Two never come.
+        assert_eq!(hush(20_000, |ms| (ms / 100).min(6) as usize), [(0, true), (600 + 1500, false)]);
+        // None does.
+        assert_eq!(hush(20_000, |_| 0), [(0, true), (1500, false)]);
+        // Slowly, but steadily: not for ever.
+        assert_eq!(hush(11_000, |ms| (ms / 1400) as usize)[..2], [(0, true), (10_000, false)]);
+        // One is added later, and it is quiet again for that.
+        assert_eq!(hush(20_000, |ms| if ms < 9000 { 7 } else { 8 }), [(0, true), (1500, false), (9000, true), (9300, false)]);
     }
 
     #[test]

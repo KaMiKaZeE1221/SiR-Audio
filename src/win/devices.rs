@@ -17,6 +17,18 @@ pub fn init_com() {
     }
 }
 
+/// Runs a call into Windows' sound service. Slow ones are in the advanced log,
+/// and while devices come and go nearly all of them.
+pub fn timed<T>(what: &str, call: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = call();
+    let took = start.elapsed();
+    if took >= Duration::from_millis(if settling() { 5 } else { 100 }) {
+        detail!("Sound service: {what} took {} ms", took.as_millis());
+    }
+    result
+}
+
 unsafe fn take(p: PWSTR) -> String {
     let s = p.to_string().unwrap_or_default();
     CoTaskMemFree(Some(p.0 as *const _));
@@ -77,6 +89,50 @@ fn written(list: HKEY) -> Vec<(String, i64)> {
         }
     }
     out
+}
+
+/// Which devices are there according to that list, with the Windows id of the
+/// device behind each. Never asks the sound service, so it can't be held up by it
+/// or hold it up.
+pub fn listed() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    unsafe {
+        let mut list = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, LIST, None, KEY_READ | KEY_WOW64_64KEY, &mut list).is_err() {
+            return found;
+        }
+        for (flow, prefix) in [("Render", "{0.0.0.00000000}."), ("Capture", "{0.0.1.00000000}.")] {
+            let mut all = HKEY::default();
+            if RegOpenKeyExW(list, &HSTRING::from(flow), None, KEY_READ, &mut all).is_err() {
+                continue;
+            }
+            for i in 0.. {
+                let mut name = [0u16; 128];
+                let mut len = name.len() as u32;
+                if RegEnumKeyExW(all, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+                    break;
+                }
+                let name = String::from_utf16_lossy(&name[..len as usize]);
+                let (mut state, mut size) = (0u32, 4u32);
+                let entry = HSTRING::from(name.as_str());
+                if RegGetValueW(all, &entry, w!("DeviceState"), RRF_RT_REG_DWORD, None, Some(&mut state as *mut u32 as *mut _), Some(&mut size)).is_err() || state != DEVICE_STATE_ACTIVE.0 {
+                    continue;
+                }
+                let mut text = [0u16; 512];
+                let mut size = size_of_val(&text) as u32;
+                let details = HSTRING::from(format!(r"{name}\Properties"));
+                if RegGetValueW(all, &details, w!("{b3f8fa53-0004-438e-9003-51a46e139bfc},2"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size)).is_err() {
+                    continue;
+                }
+                let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+                let text = String::from_utf16_lossy(&text[..end]);
+                found.push((format!("{prefix}{name}"), text.split_once('.').map_or(text.clone(), |t| t.1.to_string())));
+            }
+            let _ = RegCloseKey(all);
+        }
+        let _ = RegCloseKey(list);
+    }
+    found
 }
 
 /// Calls `ring` after every change below `root\path`, on a thread of its own
@@ -193,7 +249,7 @@ pub fn active_ids() -> Vec<String> {
             Ok((0..all.GetCount()?).filter_map(|i| Some(take(all.Item(i).ok()?.GetId().ok()?))).collect())
         }
     };
-    known(|k| &mut k.active, || [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect())
+    known(|k| &mut k.active, || timed("listing devices", || [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect()))
 }
 
 /// Outputs and inputs that were turned off in Windows' settings.
@@ -204,7 +260,7 @@ pub fn turned_off() -> Vec<String> {
             Ok((0..all.GetCount()?).filter_map(|i| Some(take(all.Item(i).ok()?.GetId().ok()?))).collect())
         }
     };
-    [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect()
+    timed("listing devices that are off", || [eRender, eCapture].into_iter().flat_map(|f| list(f).unwrap_or_default()).collect())
 }
 
 /// For the log: a device's full name.
@@ -215,7 +271,7 @@ pub fn name(id: &str) -> String {
 /// Windows' default devices.
 pub fn defaults() -> DefaultDevices {
     let read = |flow, role| unsafe { Some(take(enumerator().ok()?.GetDefaultAudioEndpoint(flow, role).ok()?.GetId().ok()?)) };
-    known(|k| &mut k.defaults, || [read(eRender, eConsole), read(eRender, eCommunications), read(eCapture, eConsole), read(eCapture, eCommunications)])
+    known(|k| &mut k.defaults, || timed("reading the defaults", || [read(eRender, eConsole), read(eRender, eCommunications), read(eCapture, eConsole), read(eCapture, eCommunications)]))
 }
 
 fn endpoint_volume(id: &str) -> Result<IAudioEndpointVolume> {
@@ -240,12 +296,12 @@ pub const MAIN_NAME: PROPERTYKEY =
 
 pub fn main_name(id: &str) -> Result<String> {
     use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
-    unsafe {
+    timed("reading a name", || unsafe {
         let mut value = enumerator()?.GetDevice(&HSTRING::from(id))?.OpenPropertyStore(STGM_READ)?.GetValue(&MAIN_NAME)?;
         let text = PropVariantToStringAlloc(&value).map(|p| take(p));
         let _ = PropVariantClear(&mut value);
         text
-    }
+    })
 }
 
 /// Every active output or input, with the Windows id of the device behind it.
@@ -272,7 +328,7 @@ pub fn hardware_ids(capture: bool) -> Vec<(String, String)> {
             Ok((0..all.GetCount()?).filter_map(|i| read(&all.Item(i).ok()?).ok()).collect())
         }
     };
-    list().unwrap_or_default()
+    timed("reading what is behind each device", || list().unwrap_or_default())
 }
 
 pub fn set_endpoint_level(id: &str, level: f32) -> Result<()> {
@@ -316,7 +372,7 @@ pub fn sessions(capture: bool) -> Result<Vec<Session>> {
     let mut out = Vec::new();
     let mut failed = Ok(());
     let slot: fn(&mut Known) -> &mut Option<Vec<(String, IAudioSessionManager2)>> = if capture { |k| &mut k.managers[1] } else { |k| &mut k.managers[0] };
-    let all = known(slot, || managers(capture).unwrap_or_else(|e| {
+    let all = known(slot, || timed("asking each device for its apps", || managers(capture)).unwrap_or_else(|e| {
         failed = Err(e);
         Vec::new()
     }));
@@ -326,7 +382,7 @@ pub fn sessions(capture: bool) -> Result<Vec<Session>> {
     failed?;
     for (id, mgr) in all {
         let read = unsafe {
-            (|| -> Result<()> {
+            timed("listing the apps of a device", || -> Result<()> {
                 let list = mgr.GetSessionEnumerator()?;
                 for s in 0..list.GetCount()? {
                     let Ok(ctl) = list.GetSession(s) else { continue };
@@ -339,7 +395,7 @@ pub fn sessions(capture: bool) -> Result<Vec<Session>> {
                     out.push(Session { pid, active: state == AudioSessionStateActive, device: id.clone(), volume: ctl.cast()? });
                 }
                 Ok(())
-            })()
+            })
         };
         // Gone or restarted, so asked for anew next time.
         if read.is_err() {
@@ -386,6 +442,18 @@ mod tests {
         write(&HSTRING::from(format!(r"{}\Capture\{{two}}", path.to_string_lossy())), 1);
         assert!(wait(21) >= 21, "a new device went by unnoticed");
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &path) }.ok().unwrap();
+    }
+
+    /// What is behind a device is read from the list exactly as Windows tells it.
+    #[test]
+    fn the_list_says_the_same_as_the_sound_service() {
+        init_com();
+        let sorted = |mut v: Vec<(String, String)>| {
+            v.sort();
+            v
+        };
+        let told = sorted([false, true].into_iter().flat_map(hardware_ids).collect());
+        assert_eq!(sorted(listed()), told);
     }
 
     #[test]
