@@ -1,6 +1,8 @@
 # Changelog
 
-## [0.10.2] - 2026-12-29
+## [1.0.2] - 2026-12-30
+
+First published as 0.10.2 on 2026-12-29.
 
 ### Added
 - **Ready-made layouts for the dashboard's own pages.** The + under My pages opens a gallery with a live preview of each: Full mixer, Gaming, Stream deck, Streaming, Music, Voice changer, Discord call, Meters, One-handed and Big buttons. They are made from your own channels, mics, sounds and voices, fill the screen of the phone or tablet, and lay themselves out again when you turn it or add a channel. Once you edit one, it stays the way you made it.
@@ -17,7 +19,9 @@
 ### Known issues
 - The layouts were tested in a browser at the sizes of phones and tablets, not on real ones.
 
-## [0.10.1] - 2026-12-29
+## [1.0.1] - 2026-12-30
+
+First published as 0.10.1 on 2026-12-29.
 
 ### Added
 - **Export and import of all settings**, in Settings > General: one file with channels, mics, effects, presets, apps, shortcuts, voices, appearance, dashboard pages and the soundboard, with or without its audio. Before an import you see what is in the file, what changes in Windows and what doesn't fit this PC, and choose everything or only parts. Voices and sounds can also be added to yours. Your settings are backed up first and come back with one click. A damaged file changes nothing.
@@ -38,11 +42,13 @@
 - **SiR Mic could be turned off by accident**, with a switch on the Mic page that looked like those of the effects. It is a button now, the app asks first, and the mixer shows when SiR Mic is off, with a button to turn it on. The same question protects SiR Stream and the switch for all devices.
 
 ### Known issues
-- Going from a page of your own to the dashboard's standard Basic view can change the widths of tiles on that page (fixed in 0.10.2).
+- Going from a page of your own to the dashboard's standard Basic view can change the widths of tiles on that page (fixed in 1.0.2).
 - Bringing back a lost device was only tested with made-up devices.
 - HE-AAC, the kind some radio stations use, should work in M4A files but wasn't tried.
 
-## [0.10.0] - 2026-12-29
+## [1.0.0] - 2026-12-30
+
+First published as 0.10.0 on 2026-12-29.
 
 ### Added
 - **A soundboard.** Add MP3, OGG (Vorbis and Opus), WAV and FLAC files by dropping them on the page or choosing them. The app keeps its own copies. Sounds sit on boards you name and arrange, with search, icons and colours. Each has its volume, start and end on a waveform, fades, repeat, a shortcut, and one of five ways to play: once, restart, start and stop, while held, or overlapping. Sounds can be made equally loud, and one button or shortcut stops them all.
@@ -57,8 +63,8 @@
 - Going back to 0.9.2 works; it ignores the new shortcuts, and the next change you make there forgets sounds and voices. The sound files stay.
 
 ### Known issues
-- **AI noise cancellation makes your voice jittery while you type** (fixed in 0.10.1).
-- SiR Mic can be turned off by accident with the "Own sound device" switch on the Mic page (0.10.1 asks first). Turn it back on there.
+- **AI noise cancellation makes your voice jittery while you type** (fixed in 1.0.1).
+- SiR Mic can be turned off by accident with the "Own sound device" switch on the Mic page (1.0.1 asks first). Turn it back on there.
 
 ## [0.9.2] - 2026-12-29
 
