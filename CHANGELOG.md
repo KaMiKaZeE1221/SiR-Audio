@@ -6,7 +6,9 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
-## [0.10.1] - 2026-12-29
+## [1.0.1] - 2026-12-30
+
+First published as 0.10.1 on 2026-12-29.
 
 ### Added
 - **Export and import of all settings**, in Settings > General: one file with channels, mics, effects, presets, apps, shortcuts, voices, appearance, dashboard pages and the soundboard, with or without its audio. Before an import you see what is in the file, what changes in Windows and what doesn't fit this PC, and choose everything or only parts. Voices and sounds can also be added to yours. Your settings are backed up first and come back with one click. A damaged file changes nothing.
@@ -31,11 +33,13 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 - Bringing back a lost device, and importing while the mixer runs, were tested with made-up devices.
 - HE-AAC, the kind some radio stations use, should work in M4A files but wasn't tried.
 
-## [0.10.0] - 2026-12-29
+## [1.0.0] - 2026-12-30
+
+First published as 0.10.0 on 2026-12-29.
 
 ### Known faults
-- **AI noise cancellation makes your voice jittery while you type** (fixed in 0.10.1).
-- SiR Mic can be turned off by accident with the "Own sound device" switch on the Mic page (0.10.1 asks first). Turn it back on there.
+- **AI noise cancellation makes your voice jittery while you type** (fixed in 1.0.1).
+- SiR Mic can be turned off by accident with the "Own sound device" switch on the Mic page (1.0.1 asks first). Turn it back on there.
 
 ### Added
 - **A soundboard.** Add MP3, OGG (Vorbis and Opus), WAV and FLAC files by dropping them on the page or choosing them. The app keeps its own copies. Sounds sit on boards you name and arrange, with search, icons and colours. Each has its volume, start and end on a waveform, fades, repeat, a shortcut, and one of five ways to play: once, restart, start and stop, while held, or overlapping. Sounds can be made equally loud, and one button or shortcut stops them all.
