@@ -928,13 +928,14 @@ function header() {
   look();
   document.body.classList.toggle('basic', flat());
   bar.hidden = false;
+  bar.classList.toggle('twofold', !simple() && at === 'tiles' && !editing);
   const other = (mode, label) => el('button.do', { onclick: () => setMode(mode), title: mode === 'basic' ? 'Only what you use every day' : 'All settings, and pages of your own' }, label);
   const shows = simple() ? basicTabs() : [];
   const title = shows.length > 1 ? el('div.tabs', { role: 'tablist' }, shows.map(([k, label]) => el('button.tab' + (k === tab ? '.on' : ''), { role: 'tab', 'aria-selected': k === tab, onclick: () => { tab = k; main.scrollTop = 0; header(); measure(); build(); } }, label))) : el('div.title', {}, 'SiR Audio');
-  if (simple()) return bar.replaceChildren(...[title, viewer ? el('span.chip', {}, 'View only') : null, other('advanced', 'Advanced')].filter(Boolean));
+  if (simple()) return bar.replaceChildren(...[title, viewer ? el('span.chip', {}, 'View only') : null, awakeButton(), other('advanced', 'Advanced')].filter(Boolean));
   const tool = (name, label, go) => el('button.tool', { onclick: go, 'aria-label': label, title: label }, sign(name));
   const back = wide || !at || editing ? null : el('button.tool', { onclick: () => go(above()), 'aria-label': 'Back to all sections', title: 'Back' }, sign('left'));
-  if (!editing && at !== 'tiles') return bar.replaceChildren(...[back, el('div.title', {}, sectionName()), viewer ? el('span.chip', {}, 'View only') : null, other('basic', 'Basic')].filter(Boolean));
+  if (!editing && at !== 'tiles') return bar.replaceChildren(...[back, el('div.title', {}, sectionName()), viewer ? el('span.chip', {}, 'View only') : null, awakeButton(), other('basic', 'Basic')].filter(Boolean));
   const old = bar.querySelector('.tabs'), left = old ? old.scrollLeft : 0;
   const tabs = el('div.tabs', { role: 'tablist' }, pages().map((p, i) =>
     el('button.tab' + (i === page ? '.on' : ''), { role: 'tab', 'aria-selected': i === page, onclick: () => {
@@ -942,7 +943,7 @@ function header() {
       page = i; main.scrollTop = 0; header(); build();
     }, title: !editing && i === home() ? 'Your Basic view' : null }, p.name, editing && i === page ? sign('edit') : !editing && i === home() ? sign('phone') : null)));
   if (editing) bar.replaceChildren(tabs, undoer(), tool('add', 'Add something', addSheet), tool('close', 'Cancel', cancelEdit), el('button.do.main', { onclick: finishEdit }, 'Done'));
-  else bar.replaceChildren(...[back, tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), tool('add', 'Add a page', gallery), other('basic', 'Basic')].filter(Boolean));
+  else bar.replaceChildren(...[back, el('div.title.narrow', {}, sectionName()), tabs, viewer ? el('span.chip', {}, 'View only') : null, tool('edit', 'Edit this page', startEdit), tool('add', 'Add a page', gallery), awakeButton(), other('basic', 'Basic')].filter(Boolean));
   tabs.scrollLeft = left;
   const on = tabs.querySelector('.on');
   if (on && (on.offsetLeft < tabs.scrollLeft || on.offsetLeft + on.offsetWidth > tabs.scrollLeft + tabs.clientWidth)) tabs.scrollLeft = on.offsetLeft - 20;
@@ -1020,7 +1021,7 @@ function chips(list, now, set, swatch) {
 /** What only this device looks like, for the Appearance section. */
 function deviceLook() {
   const l = layout.look;
-  const set = k => v => { l[k] = v; save(); skin(); header(); if (k === 'awake') stayAwake(); refresh(); };
+  const set = k => v => { l[k] = v; save(); skin(); header(); refresh(); };
   const like = list => [['app', 'Like the app'], ...list.map(i => [i.id, i.label])];
   const colours = [...new Set(hello.themes.map(t => t.styles.Studio.accent)), '#e5484d', '#f2784b', '#e8b339', '#46c07a', '#4a9df0', '#8b7cf6', '#e26fb4'].slice(0, 14);
   const parse = c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
@@ -1033,7 +1034,7 @@ function deviceLook() {
     el('h3', {}, 'Size'), chips([['small', 'Small'], ['normal', 'Normal'], ['large', 'Large']], l.size, set('size')),
     el('h3', {}, 'Basic shows'), homeChoice(),
     el('h3', {}, 'Also in Basic'), basicChoice(),
-    el('h3', {}, 'Keep the screen on'), chips([[true, 'Yes'], [false, 'No']], l.awake, set('awake')),
+    el('h3', {}, 'Keep the screen on'), chips([[true, 'Yes'], [false, 'No']], l.awake, setAwake),
     el('div.hint', {}, "Not every browser allows this. If the screen still turns off, change it in the device's own settings."),
     el('h3', {}, 'Pages and look'),
     el('div.actions', {},
@@ -1471,6 +1472,19 @@ async function stayAwake() {
 }
 // Only allowed after a touch.
 addEventListener('pointerup', stayAwake);
+/** The same choice in the bar and under Appearance. */
+function setAwake(on) {
+  layout.look.awake = on;
+  save();
+  header();
+  stayAwake();
+  refresh();
+  note(on ? 'The screen stays on' : 'The screen turns off as usual');
+}
+function awakeButton() {
+  const on = layout.look.awake, label = 'Keep the screen on: ' + (on ? 'yes' : 'no');
+  return el('button.tool.awake' + (on ? '.on' : ''), { 'aria-pressed': String(on), 'aria-label': 'Keep the screen on', title: label, onclick: () => setAwake(!on) }, sign(on ? 'awake' : 'asleep'));
+}
 // A second finger moves a second fader, instead of zooming the page.
 addEventListener('gesturestart', e => e.preventDefault());
 

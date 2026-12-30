@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.4] - 2026-12-30
+
+### Added
+- Dashboard: a button next to Basic/Advanced keeps the screen of your phone or tablet on while the page is open. A sun means it stays on, a moon that it turns off as usual. It is the same choice as "Keep the screen on" under Appearance, now one touch away on every page, and each device remembers its own.
+
+### Changed
+- Dashboard: on narrow phones, the names of your pages have a line of their own below the buttons.
+
 ## [1.0.3] - 2026-12-30
 
 ### Fixed

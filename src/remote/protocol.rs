@@ -1103,7 +1103,7 @@ pub fn hello(d: &super::Device) -> Value {
         ("play", icons::PLAY), ("app", icons::APP), ("out", icons::LEFT_OUT), ("drop", icons::DROP), ("spare", icons::SPARE), ("phone", icons::PHONE),
         ("devices", icons::DEVICES), ("preset", icons::PRESET),
         ("changer", icons::CHANGER), ("voice", icons::VOICE), ("quality", icons::QUALITY), ("loop", icons::LOOP), ("draw", icons::DRAW), ("select", icons::SELECT),
-        ("board", icons::BOARD), ("stop", icons::STOP), ("folder", icons::FOLDER), ("keys", icons::KEYS),
+        ("board", icons::BOARD), ("stop", icons::STOP), ("folder", icons::FOLDER), ("keys", icons::KEYS), ("awake", icons::AWAKE), ("asleep", icons::ASLEEP),
     ].into_iter().map(|(k, v)| (k.to_string(), v.into())).collect();
     json!({
         "t": "hello", "name": d.name, "view": d.view_only, "layout": d.layout, "version": env!("CARGO_PKG_VERSION"),
