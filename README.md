@@ -142,7 +142,7 @@ Advanced has 32 third-octave bands. Neighbouring filters overlap, so gains are s
 
 The strong engine is [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet), followed by RNNoise for what is left of steady noise; the light one is RNNoise alone. Everything runs on this PC. On made-up speech with key clicks, the pauses got 8 dB quieter with RNNoise and over 80 dB quieter with the strong engine, which takes 5 to 11% of one processor core and adds 20 to 30 ms.
 
-Loud key presses can hide a voice from the network for a few hundredths of a second. **Keep my voice smooth**, on by default, fills those gaps from the original sound, which adds 5 ms. With made-up keyboards, moments in which the voice lost more than 9 dB went from 16 to 31% of the time in 0.10.0 to about 1% or less; a loud key can be faintly heard under a word instead. `cargo run --release --example noise` measures it. Neither can tell your voice from others in the room.
+Loud key presses can hide a voice from the network for a few hundredths of a second. **Keep my voice smooth**, on by default, fills those gaps from the original sound, which adds 5 ms. With made-up keyboards, moments in which the voice lost more than 9 dB went from 16 to 31% of the time in 1.0.0 to about 1% or less; a loud key can be faintly heard under a word instead. `cargo run --release --example noise` measures it. Neither can tell your voice from others in the room.
 
 ### The dashboard
 
