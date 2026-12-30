@@ -273,7 +273,7 @@ function skin() {
 let cols = 4, row = 84, lying = true;
 /** The same for pages that don't have a grid of their own. */
 let across = 4, cell = 84;
-let room = 0;
+let room = 0, high = 0;
 function gridFor(width) {
   const size = { small: .8, normal: 1, large: 1.3 }[layout ? layout.look.size : 'normal'], w = width - 16;
   const n = clamp(Math.round(w / (92 * size)), w < 340 ? 3 : 4, BROAD);
@@ -281,6 +281,7 @@ function gridFor(width) {
 }
 function measure() {
   room = main.clientWidth;
+  high = main.clientHeight;
   // Turning the screen can change what is shown as well as how much fits.
   const other = state && !editing && look();
   if (state && flat()) { measurePlain(); if (other) build(); return; }
@@ -860,8 +861,8 @@ function build() {
     const busy = nav && side.contains(document.activeElement), down = side.scrollTop;
     if (!busy || nav.shape !== shape()) { nav = navigation(); nav.shape = shape(); side.replaceChildren(nav.e); side.scrollTop = down; }
   } else nav = null;
-  // The list takes room from the page.
-  if (main.clientWidth !== room) measure();
+  // The list takes room from the page, and so does the bar: when the page opens, it isn't there yet.
+  if (main.clientWidth !== room || main.clientHeight !== high) measure();
   document.body.classList.toggle('edit', !!editing);
   if (!editing && (simple() ? tab === 'sounds' || tab === 'voices' : at !== 'mixer' && at !== 'tiles')) { tiles = []; return buildPanel(); }
   waiting = !simple() && at === 'mixer' && !det.app;

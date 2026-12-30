@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Dashboard: Basic fits the screen of a phone as soon as the page opens. Until now its rows were a little too high at first, so ChatMix was cut off until you switched to Advanced and back.
+
 ## [1.0.4] - 2026-12-30
 
 ### Added
