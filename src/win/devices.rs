@@ -91,50 +91,6 @@ fn written(list: HKEY) -> Vec<(String, i64)> {
     out
 }
 
-/// Which devices are there according to that list, with the Windows id of the
-/// device behind each. Never asks the sound service, so it can't be held up by it
-/// or hold it up.
-pub fn listed() -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    unsafe {
-        let mut list = HKEY::default();
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, LIST, None, KEY_READ | KEY_WOW64_64KEY, &mut list).is_err() {
-            return found;
-        }
-        for (flow, prefix) in [("Render", "{0.0.0.00000000}."), ("Capture", "{0.0.1.00000000}.")] {
-            let mut all = HKEY::default();
-            if RegOpenKeyExW(list, &HSTRING::from(flow), None, KEY_READ, &mut all).is_err() {
-                continue;
-            }
-            for i in 0.. {
-                let mut name = [0u16; 128];
-                let mut len = name.len() as u32;
-                if RegEnumKeyExW(all, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
-                    break;
-                }
-                let name = String::from_utf16_lossy(&name[..len as usize]);
-                let (mut state, mut size) = (0u32, 4u32);
-                let entry = HSTRING::from(name.as_str());
-                if RegGetValueW(all, &entry, w!("DeviceState"), RRF_RT_REG_DWORD, None, Some(&mut state as *mut u32 as *mut _), Some(&mut size)).is_err() || state != DEVICE_STATE_ACTIVE.0 {
-                    continue;
-                }
-                let mut text = [0u16; 512];
-                let mut size = size_of_val(&text) as u32;
-                let details = HSTRING::from(format!(r"{name}\Properties"));
-                if RegGetValueW(all, &details, w!("{b3f8fa53-0004-438e-9003-51a46e139bfc},2"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size)).is_err() {
-                    continue;
-                }
-                let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
-                let text = String::from_utf16_lossy(&text[..end]);
-                found.push((format!("{prefix}{name}"), text.split_once('.').map_or(text.clone(), |t| t.1.to_string())));
-            }
-            let _ = RegCloseKey(all);
-        }
-        let _ = RegCloseKey(list);
-    }
-    found
-}
-
 /// Calls `ring` after every change below `root\path`, on a thread of its own
 /// that stays for good.
 fn watch(root: HKEY, path: PCWSTR, ring: impl Fn() + Send + 'static) -> Result<()> {
@@ -442,18 +398,6 @@ mod tests {
         write(&HSTRING::from(format!(r"{}\Capture\{{two}}", path.to_string_lossy())), 1);
         assert!(wait(21) >= 21, "a new device went by unnoticed");
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &path) }.ok().unwrap();
-    }
-
-    /// What is behind a device is read from the list exactly as Windows tells it.
-    #[test]
-    fn the_list_says_the_same_as_the_sound_service() {
-        init_com();
-        let sorted = |mut v: Vec<(String, String)>| {
-            v.sort();
-            v
-        };
-        let told = sorted([false, true].into_iter().flat_map(hardware_ids).collect());
-        assert_eq!(sorted(listed()), told);
     }
 
     #[test]

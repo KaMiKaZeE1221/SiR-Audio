@@ -78,6 +78,13 @@ fn hardware(id: (u16, u16)) -> String {
 const BUFFER: usize = 960;
 /// How long to leave a card alone after it failed.
 const RETRY: Duration = Duration::from_secs(30);
+/// Time between two cards. Windows' sound service needs about 80 ms for a new
+/// device. When the next one is there before it is done with the last, it sleeps
+/// for 4 seconds, and that over and over: 8 devices at once took 13 to 29 seconds.
+/// From 100 ms apart that never happened. The rest is for slower PCs.
+const APART: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 200 });
+/// How long the others wait for one that the driver doesn't answer about.
+const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 40 } else { 1000 });
 
 /// What a card is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -311,6 +318,9 @@ pub struct Cards {
     alone: BTreeSet<Key>,
     failed: BTreeMap<Key, (String, Format, String, Instant)>,
     next: u32,
+    /// When the driver was last asked for a card, and when it last answered.
+    asked: Option<Instant>,
+    answered: Option<Instant>,
     /// Told after every change, before anything else happens.
     note: Box<dyn Fn(Vec<Plugged>) + Send>,
 }
@@ -331,12 +341,12 @@ impl Cards {
         unplug_left_behind(&*driver, left);
         note(Vec::new());
         let server = Server::start(0, Arc::new(MonotonicClock::new())).map_err(|e| format!("Couldn't open a local port: {e}"))?;
-        Ok(Self { server, driver, lines, plugged: BTreeMap::new(), coming: BTreeMap::new(), alone: BTreeSet::new(), failed: BTreeMap::new(), next: 1, note })
+        Ok(Self { server, driver, lines, plugged: BTreeMap::new(), coming: BTreeMap::new(), alone: BTreeSet::new(), failed: BTreeMap::new(), next: 1, asked: None, answered: None, note })
     }
 
-    /// Plugs in everything that is missing at the same time, without waiting for
-    /// it. Unplugs at most one per call, so the caller can stop in between. True if
-    /// there is more to do.
+    /// Plugs in what is missing, one shortly after the other, without waiting for
+    /// Windows to be done with it. Plugs or unplugs at most one per call, so the
+    /// caller can stop in between. True if there is more to do.
     pub fn step(&mut self, wanted: &[Wanted]) -> bool {
         let look = |key: &Key| wanted.iter().find(|w| w.0 == *key).map(|w| (&w.1, w.2));
         let news = self.arrivals(false);
@@ -353,14 +363,18 @@ impl Cards {
             missing.extend(again.first());
         }
         let crowd = missing.len() + self.coming.len() > 1;
-        for (key, name, format) in &missing {
-            self.alone.remove(key);
-            if let Err(why) = self.plug(*key, name, *format, crowd) {
-                self.refused(*key, name, *format, why);
+        let since = |t: Option<Instant>, least| t.is_none_or(|t| t.elapsed() >= least);
+        let turn = since(self.asked, APART) && since(self.answered, APART) && (self.coming.is_empty() || since(self.asked, PATIENCE));
+        match missing.first().filter(|_| turn) {
+            Some((key, name, format)) => {
+                self.alone.remove(key);
+                self.asked = Some(Instant::now());
+                if let Err(why) = self.plug(*key, name, *format, crowd) {
+                    self.refused(*key, name, *format, why);
+                }
             }
-        }
-        if missing.is_empty() && !news && !self.coming.is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
+            None if !news && !(missing.is_empty() && self.coming.is_empty()) => std::thread::sleep(Duration::from_millis(5)),
+            None => {}
         }
         !missing.is_empty() || news || !self.coming.is_empty()
     }
@@ -392,6 +406,9 @@ impl Cards {
                     }
                 }
             }
+        }
+        if !done.is_empty() {
+            self.answered = Some(Instant::now());
         }
         !done.is_empty()
     }
@@ -1347,7 +1364,7 @@ mod tests {
         (0..8).map(|i| (Key::Channel(i), format!("SiR {i}"), Format::default())).collect()
     }
 
-    fn until(what: &str, done: impl Fn() -> bool) {
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
         let end = Instant::now() + Duration::from_secs(10);
         while !done() {
             assert!(Instant::now() < end, "{what}");
@@ -1356,11 +1373,10 @@ mod tests {
     }
 
     #[test]
-    fn all_are_plugged_in_at_the_same_time() {
+    fn a_driver_that_is_slow_holds_up_nobody_for_long() {
         let (d, wanted) = (Held::default(), eight());
         let mut c = Cards::new(Arc::new(d.clone()), Lines::default(), &[], Box::new(|_| {})).unwrap();
-        assert!(c.step(&wanted), "waited for the driver");
-        until("not all were asked for", || d.now.load(Relaxed) == 8);
+        until("not all were asked for", || c.step(&wanted) && d.now.load(Relaxed) == 8);
         assert!(c.step(&wanted) && c.states(&wanted).values().all(|s| *s == CardState::Starting));
         d.open.store(true, Relaxed);
         while c.step(&wanted) {}
@@ -1373,6 +1389,40 @@ mod tests {
         assert_eq!(serials, want);
     }
 
+    /// Windows gets time for each, also when one is refused, lost or added later.
+    #[test]
+    fn they_come_one_shortly_after_the_other() {
+        #[derive(Clone, Default)]
+        struct Timed(Fake, Arc<Mutex<Vec<(Instant, Instant)>>>);
+        impl Driver for Timed {
+            fn attach(&self, tcp: u16, bus: &str) -> Result<u32, String> {
+                let start = Instant::now();
+                std::thread::sleep(Duration::from_millis(3));
+                let r = if bus == "1-3" { Err("not now".into()) } else { self.0.attach(tcp, bus) };
+                self.1.lock().unwrap().push((start, Instant::now()));
+                r
+            }
+            fn detach(&self, port: u32) -> Result<(), String> {
+                self.0.detach(port)
+            }
+            fn attached(&self) -> Result<Vec<Plugged>, String> {
+                self.0.attached()
+            }
+        }
+        let (d, wanted) = (Timed::default(), eight());
+        let mut c = Cards::new(Arc::new(d.clone()), Lines::default(), &[], Box::new(|_| {})).unwrap();
+        while c.step(&wanted[..6]) {}
+        c.lost(Key::Channel(1));
+        c.lost(Key::Channel(4));
+        while c.step(&wanted) {}
+        assert!(c.states(&wanted).values().all(|s| *s == CardState::On));
+        let times = d.1.lock().unwrap();
+        assert_eq!(times.len(), 6 + 1 + 2 + 2);
+        for t in times.windows(2) {
+            assert!(t[1].0 >= t[0].1 + APART - Duration::from_millis(1), "only {:?} apart", t[1].0 - t[0].1);
+        }
+    }
+
     /// The third is refused, then refused again by itself, and left alone after that.
     #[test]
     fn one_that_fails_holds_up_nobody() {
@@ -1380,8 +1430,7 @@ mod tests {
             let (d, wanted) = (Held::default(), eight());
             *d.bad.lock().unwrap() = ["1-3", "1-9"][..refusals].to_vec();
             let mut c = Cards::new(Arc::new(d.clone()), Lines::default(), &[], Box::new(|_| {})).unwrap();
-            c.step(&wanted);
-            until("not all were asked for", || d.now.load(Relaxed) == 8);
+            until("not all were asked for", || c.step(&wanted) && d.now.load(Relaxed) == 8);
             d.open.store(true, Relaxed);
             while c.step(&wanted) {}
             let states = c.states(&wanted);

@@ -2,16 +2,13 @@
 
 ## [1.0.3] - 2026-12-30
 
-### Changed
-- All of the app's own sound devices are plugged in at the same time when it starts, not one after another. If one doesn't work, the others don't wait for it, and it gets a second try by itself right away.
-- While its devices are coming, the app no longer asks Windows' sound service anything. It watches Windows' list of devices instead, and does the rest in one go once all are there: taking over sound, calls and recording, checking names and quality, and moving apps.
-- The advanced log shows which questions to Windows took long, what Windows asked of the app's devices without success, and which build is running.
-
 ### Fixed
-- Windows often stood still for 4 seconds between two devices, several times in a row, so that it could take 13 seconds until all were ready. It did that while the app asked it about devices that it was still setting up.
+- Starting could take 15 to 30 seconds until all of the app's sound devices were ready. Windows' sound service stands still for 4 seconds, again and again, when new devices come too quickly one after another. They are now plugged in a moment apart, so 8 devices are ready in about 3 seconds.
+- Apps with a channel of their own were sent there several times, because Windows refused while it stood still.
 
-### Known issues
-- That those pauses are gone was not confirmed yet on a PC that had them.
+### Changed
+- A sound device that the driver doesn't answer about no longer holds up the others for long, and one that was refused gets a second try right away.
+- The advanced log shows which questions to Windows took long, what Windows asked of the app's devices without success, and which build is running.
 
 ## [1.0.2] - 2026-12-30
 
