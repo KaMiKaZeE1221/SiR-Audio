@@ -65,6 +65,7 @@ A remote control in the browser, with nothing to install on the phone. It is off
 - **Basic** has large volumes and mutes, and buttons for sounds and voices if you want them.
 - **Advanced** has the app's settings, from the equalizer to where each app plays.
 - **My pages** are pages of your own. Press **+** for ten ready-made layouts, such as Gaming, Stream deck, Discord call and One-handed. They are built from your own channels, sounds and voices, and fit themselves to the screen. Change anything, save a page as a layout for all your devices, or make it the Basic view.
+- The sun button at the top keeps the screen on while the page is open. Each device remembers its own choice.
 - Drag a tile and every place it can go lights up. Pull its corner and it lays itself out for its new size.
 
 | Basic | A page as the Basic view | Advanced | Voices |
