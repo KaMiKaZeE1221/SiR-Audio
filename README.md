@@ -41,7 +41,7 @@ A remote control for the mixer, in the browser, with nothing to install on the p
 - **The installer isn't signed**, so Windows may say "Windows protected your PC". Choose **More info**, then **Run anyway**.
 - **It installs for your own user account.** Only the sound device driver (USBip) needs permission from Windows. You can leave the driver out; everything except the app's own sound devices works without it.
 - **While the driver installs, everything on USB drops out for a few seconds**: mouse, keyboard, headset, drives. Finish recordings, calls and file copies first. The driver may ask for a restart, but nothing restarts by itself.
-- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-0.10.0.exe` in PowerShell.
+- **To check the download**, compare its SHA-256 with the one on its release page: `Get-FileHash .\SiR-Audio-Setup-1.0.0.exe` in PowerShell.
 
 Versions before 0.8.0 are source only. You can also [build it yourself](#build).
 

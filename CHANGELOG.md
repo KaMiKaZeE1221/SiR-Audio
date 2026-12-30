@@ -6,7 +6,9 @@ All notable changes to SiR Audio are listed here. The format follows [Keep a Cha
 
 "Known faults" were found after a version was made. The version that fixed each one is named.
 
-## [0.10.0] - 2026-12-29
+## [1.0.0] - 2026-12-30
+
+First published as 0.10.0 on 2026-12-29.
 
 ### Added
 - **A soundboard.** Add MP3, OGG (Vorbis and Opus), WAV and FLAC files by dropping them on the page or choosing them. The app keeps its own copies. Sounds sit on boards you name and arrange, with search, icons and colours. Each has its volume, start and end on a waveform, fades, repeat, a shortcut, and one of five ways to play: once, restart, start and stop, while held, or overlapping. Sounds can be made equally loud, and one button or shortcut stops them all.
