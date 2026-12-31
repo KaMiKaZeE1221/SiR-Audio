@@ -105,7 +105,7 @@ pub struct App {
     conflict: Option<(Action, Hotkey, Action)>,
     /// The sound device that somebody wants to turn off, or all of them. Apps
     /// lose it, so that is asked first.
-    turning_off: Option<Option<CardKey>>,
+    turning_off: Option<Off>,
     /// Exporting and importing all settings.
     moving: moving::Moving,
     /// Put the cursor in the name field on the next frame.
@@ -662,11 +662,17 @@ pub fn muted_mark() -> IconData {
     eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon/icon-muted-128.png")).expect("the app's own icon is valid")
 }
 
+/// What is about to be turned off, once that is confirmed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Off {
+    All,
+    Mic,
+}
+
 fn card_wanted(c: &Config, key: CardKey) -> bool {
     c.cards.on && match key {
-        CardKey::Channel(_) | CardKey::Voice(_) | CardKey::Return(_) => true,
         CardKey::Mic => c.cards.mic,
-        CardKey::Stream => c.cards.stream,
+        _ => true,
     }
 }
 
@@ -681,19 +687,17 @@ fn driver_problem(status: &Status) -> Option<String> {
 }
 
 impl App {
-    /// Turns our device for the mic or the stream mix on, or asks whether to
-    /// turn it off.
-    fn switch_card(&mut self, c: &mut Config, key: CardKey, on: bool) {
-        if on { c.want_card(key, true) } else { self.turning_off = Some(Some(key)) }
+    /// Turns our device for the mic on, or asks whether to turn it off.
+    fn switch_mic(&mut self, c: &mut Config, on: bool) {
+        if on { c.cards.mic = true } else { self.turning_off = Some(Off::Mic) }
     }
 
     fn ask_about_card(&mut self, ui: &mut Ui, c: &mut Config) {
         let Some(which) = self.turning_off else { return };
-        let (keep, stop) = if which.is_some() { ("Keep it on", "Turn it off") } else { ("Keep them on", "Turn them off") };
+        let (keep, stop) = if which == Off::Mic { ("Keep it on", "Turn it off") } else { ("Keep them on", "Turn them off") };
         let (title, text) = match which {
-            Some(CardKey::Mic) => ("Turn SiR Mic off?", "It disappears from Windows. Discord, OBS and games that use it won't hear you until they get another microphone."),
-            Some(_) => ("Turn SiR Stream off?", "It disappears from Windows. A program that streams from it goes silent."),
-            None => ("Turn all of SiR Audio's sound devices off?", "SiR Game, SiR Mic and all others disappear from Windows, and the mixer needs a spare output instead. Apps that use them need another device."),
+            Off::Mic => ("Turn SiR Mic off?", "It disappears from Windows. Discord, OBS and games that use it won't hear you until they get another microphone."),
+            Off::All => ("Turn all of SiR Audio's sound devices off?", "SiR Game, SiR Mic and all others disappear from Windows, and the mixer needs a spare output instead. Apps that use them need another device."),
         };
         let mut answer = None;
         let shown = Modal::new(Id::unique("turning off")).show(ui.ctx(), |ui| {
@@ -715,8 +719,8 @@ impl App {
         }
         if let Some(off) = answer {
             match which {
-                Some(key) if off => c.want_card(key, false),
-                None if off => c.cards.on = false,
+                Off::Mic if off => c.cards.mic = false,
+                Off::All if off => c.cards.on = false,
                 _ => {}
             }
             self.turning_off = None;
@@ -729,6 +733,8 @@ fn card_line(ui: &mut Ui, c: &Config, status: &Status, key: CardKey) {
     let name = c.wanted_cards().into_iter().find(|w| w.0 == key).map(|w| w.1).unwrap_or_default();
     let (glyph, color, text) = if !c.cards.on {
         (icons::INFO, pal().dim, "Sound devices are turned off in Settings.".into())
+    } else if !card_wanted(c, key) {
+        (icons::WARN, pal().warn, "Turned off. You can turn it on again on the Mic page.".into())
     } else if let Some(p) = driver_problem(status) {
         (icons::INFO, pal().dim, p)
     } else if !c.running {
@@ -757,6 +763,8 @@ mod tests {
         size: Vec2,
         time: f64,
         copied: Vec<String>,
+        /// The last picture, from back to front.
+        shapes: Vec<Shape>,
     }
 
     impl Window {
@@ -765,7 +773,7 @@ mod tests {
             crate::demo::fill_status(&state);
             let ctx = Context::default();
             let app = App::new(&ctx, state.clone());
-            Self { ctx, app, state, size, time: 0.0, copied: Vec::new() }
+            Self { ctx, app, state, size, time: 0.0, copied: Vec::new(), shapes: Vec::new() }
         }
 
         fn frame(&mut self, events: Vec<Event>) {
@@ -779,6 +787,11 @@ mod tests {
             };
             let app = &mut self.app;
             let out = self.ctx.run_ui(input, |ui| app.draw(ui));
+            fn flat(shape: Shape, to: &mut Vec<Shape>) {
+                if let Shape::Vec(all) = shape { all.into_iter().for_each(|s| flat(s, to)) } else { to.push(shape) }
+            }
+            self.shapes.clear();
+            out.shapes.into_iter().for_each(|s| flat(s.shape, &mut self.shapes));
             self.copied.extend(out.platform_output.commands.into_iter().filter_map(|c| if let OutputCommand::CopyText(t) = c { Some(t) } else { None }));
         }
 
@@ -800,6 +813,11 @@ mod tests {
             }
             self.button(to, false);
             self.frame(vec![]);
+        }
+
+        /// The middle of a text, wherever it is by now.
+        fn text(&self, what: &str) -> Option<Pos2> {
+            self.shapes.iter().find_map(|s| if let Shape::Text(t) = s { (t.galley.text() == what).then(|| t.visual_bounding_rect().center()) } else { None })
         }
 
         fn names(&self) -> Vec<ChannelId> {
@@ -1091,13 +1109,40 @@ mod tests {
         w.app.page = Page::Settings(Tab::Devices);
         (0..4).for_each(|_| w.frame(vec![]));
         let mic = |w: &Window| w.state.peek(|c| (c.cards.on, c.cards.mic));
-        w.click(pos2(1184.0, 779.0));
-        assert_eq!((mic(&w), w.app.turning_off), ((true, true), Some(Some(CardKey::Mic))));
+        // Its switch and that of the stream mix were here once.
+        for y in [779.0, 815.0] {
+            w.click(pos2(1184.0, y));
+            assert_eq!((mic(&w), w.app.turning_off), ((true, true), None));
+            w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        }
+        w.app.page = Page::Channel(MIC);
+        w.size.y = 2300.0;
+        (0..4).for_each(|_| w.frame(vec![]));
+        let off = w.text("Turn off\u{2026}").expect("the button on the Mic page");
+        w.click(off);
+        assert_eq!((mic(&w), w.app.turning_off), ((true, true), Some(Off::Mic)));
         w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         (0..3).for_each(|_| w.frame(vec![]));
         assert_eq!((mic(&w), w.app.turning_off), ((true, true), None));
+        w.click(off);
+        (0..3).for_each(|_| w.frame(vec![]));
+        let sure = w.text("Turn it off").expect("the question");
+        w.click(sure);
+        assert_eq!((mic(&w), w.app.turning_off), ((true, false), None));
+        // Back again, from the mixer and from its page.
+        for page in [Page::Mixer, Page::Channel(MIC)] {
+            w.state.edit(|c| c.cards.mic = false);
+            w.app.page = page;
+            (0..4).for_each(|_| w.frame(vec![]));
+            let on = w.text("Turn it on").expect("a way back");
+            w.click(on);
+            assert_eq!((mic(&w), w.app.turning_off), ((true, true), None));
+        }
+        w.app.page = Page::Settings(Tab::Devices);
+        w.size.y = 1300.0;
+        (0..4).for_each(|_| w.frame(vec![]));
         w.click(pos2(1184.0, 378.0));
-        assert_eq!((mic(&w), w.app.turning_off), ((true, true), Some(None)));
+        assert_eq!((mic(&w), w.app.turning_off), ((true, true), Some(Off::All)));
     }
 
     #[test]
@@ -1113,6 +1158,48 @@ mod tests {
         w.frame(vec![Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         (0..3).for_each(|_| w.frame(vec![]));
         assert!(w.state.get() == before && matches!(w.state.moving.stage(), Stage::Idle));
+    }
+
+    /// The mic and Master have a background of their own, that once covered the
+    /// line before them.
+    #[test]
+    fn a_line_between_all_neighbours_in_the_mixer() {
+        use crate::looks::*;
+        for (channels, mics, width) in [(6, 0, 1240.0), (4, 2, 1240.0), (6, 0, 1373.0), (12, 3, 980.0)] {
+            let mut w = Window::new(channels, vec2(width, 800.0));
+            w.state.edit(|c| { crate::demo::add_mics(&mut c.params, mics); });
+            let n = w.state.peek(|c| c.params.strips().len());
+            for turn in 0..n + Theme::ALL.len() + Style::ALL.len() {
+                w.state.edit(|c| {
+                    if turn < n {
+                        c.params.move_strip(Target::Mic, turn);
+                        c.params.move_strip(Target::Master, (turn * 5 + 2) % n);
+                    } else {
+                        c.looks.theme = Theme::ALL[turn % Theme::ALL.len()];
+                        c.looks.style = Style::ALL[turn % Style::ALL.len()];
+                    }
+                });
+                // Until everything slid into its place.
+                (0..8).for_each(|_| w.frame(vec![]));
+                let line = pal().line;
+                assert_ne!(line, pal().fixed);
+                let tall: Vec<(usize, f32)> = w.shapes.iter().enumerate().filter_map(|(i, s)| match s {
+                    Shape::LineSegment { points: [a, b], stroke } if a.x == b.x && (b.y - a.y).abs() > 400.0 && stroke.color == line => Some((i, a.x)),
+                    _ => None,
+                }).collect();
+                let mut xs: Vec<f32> = tall.iter().map(|l| l.1).collect();
+                xs.sort_by(f32::total_cmp);
+                // All but the last have one, as far apart as the strips are. Those
+                // that are scrolled out of view aren't drawn.
+                let seen = n.min(((width - 214.0) / (xs[1] - xs[0])) as usize);
+                assert!(xs.len() >= seen - 1, "{} lines for {seen}, turn {turn}", xs.len());
+                assert!(xs.windows(3).all(|x| (x[1] - x[0] - (x[2] - x[1])).abs() < 0.1), "{xs:?}");
+                for (i, x) in tall {
+                    let covered = w.shapes[i..].iter().any(|s| matches!(s, Shape::Rect(r) if r.fill.a() > 0 && r.rect.height() > 400.0 && r.rect.x_range().expand(0.5).contains(x)));
+                    assert!(!covered, "the line at {x} is covered, turn {turn}");
+                }
+            }
+        }
     }
 
     /// Master and the mic move like the channels do.

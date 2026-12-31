@@ -98,7 +98,7 @@ impl App {
                 if on {
                     c.cards.on = true;
                 } else if c.cards.on {
-                    self.turning_off = Some(None);
+                    self.turning_off = Some(super::Off::All);
                 }
             });
             if !c.cards.on {
@@ -147,25 +147,11 @@ impl App {
                     let (rect, _) = ui.allocate_exact_size(vec2((ui.available_width() * 0.28).clamp(130.0, 260.0), 34.0), Sense::hover());
                     icon(ui.painter(), pos2(rect.left() + 12.0, rect.center().y), glyph, 19.0, color);
                     line(ui.painter(), Rect::from_min_max(rect.min + vec2(32.0, 0.0), rect.max), Align::Min, &name, plain(14.5), pal().text);
-                    let mut on = card_wanted(c, key);
+                    let w = (ui.available_width() * 0.45).clamp(120.0, 240.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Channels can't work without theirs.
-                        if matches!(key, CardKey::Mic | CardKey::Stream) {
-                            switch(ui, &mut on, color, &format!("Sound device for {name}"));
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if on {
-                                let w = (ui.available_width() * 0.45).clamp(120.0, 240.0);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    super::channel::format_pick(ui, c, Some(key), w);
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| card_line(ui, c, status, key));
-                                });
-                            }
-                        });
+                        super::channel::format_pick(ui, c, Some(key), w);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| card_line(ui, c, status, key));
                     });
-                    if on != card_wanted(c, key) {
-                        self.switch_card(c, key, on);
-                    }
                 });
             }
         });
@@ -421,10 +407,8 @@ impl App {
                     }
                 }
                 #[cfg(windows)]
-                if let Phase::Found(l) | Phase::Ready(l, _) = &phase {
-                    if button(ui, icons::LOG, "What's new", Look::Plain).clicked() {
-                        update::open_page(&l.page());
-                    }
+                if button(ui, icons::GLOBE, "Open the latest release", Look::Plain).on_hover_text("Its page on GitHub, in your browser, with what's new and the installer.").clicked() {
+                    update::open_page(&update::newest_page());
                 }
             });
         });

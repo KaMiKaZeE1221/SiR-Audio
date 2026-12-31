@@ -771,7 +771,7 @@ fn blend(mine: &Config, found: &Found, choice: &Choice, here: &Here, files: &Has
             d.stream_out = None;
         }
         c.guessed = true;
-        (c.cards.on, c.cards.mic, c.cards.stream, c.cards.take_defaults) = (from.cards.on, from.cards.mic, from.cards.stream, from.cards.take_defaults);
+        (c.cards.on, c.cards.mic, c.cards.take_defaults) = (from.cards.on, from.cards.mic, from.cards.take_defaults);
     }
     // Files from before there were any leave those that are here.
     if choice.has(Part::Pages) && !from.layouts.is_empty() {

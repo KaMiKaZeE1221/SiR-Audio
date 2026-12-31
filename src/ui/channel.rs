@@ -358,7 +358,7 @@ impl App {
             }
         });
         if let Some(on) = switched {
-            self.switch_card(c, key, on);
+            self.switch_mic(c, on);
         }
     }
 

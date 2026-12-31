@@ -57,6 +57,7 @@ pub const LEFT_OUT: &str = p::PROHIBIT;
 pub const SAVE: &str = p::FLOPPY_DISK;
 pub const EXPORT: &str = p::EXPORT;
 pub const PHONE: &str = p::DEVICE_MOBILE;
+pub const GLOBE: &str = p::GLOBE;
 /// The screen of a phone stays on, or turns off as usual.
 pub const AWAKE: &str = p::SUN;
 pub const ASLEEP: &str = p::MOON;

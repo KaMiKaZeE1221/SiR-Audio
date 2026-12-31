@@ -1118,7 +1118,7 @@ fn control(state: &Arc<State>, stop: &AtomicBool) {
         crate::log::set_level(c.logging);
         let own = c.own_devices(&driver);
         // Such a device is gone for all apps, so it can always be found later why.
-        let now_switches = [("All of SiR Audio's own sound devices were", c.cards.on), ("SiR Mic was", c.cards.mic), ("SiR Stream was", c.cards.stream)];
+        let now_switches = [("All of SiR Audio's own sound devices were", c.cards.on), ("SiR Mic was", c.cards.mic)];
         for (new, old) in now_switches.iter().zip(switches.replace(now_switches).unwrap_or(now_switches)) {
             if new.1 != old.1 {
                 always!("{} turned {} in the app", new.0, if new.1 { "on" } else { "off" });

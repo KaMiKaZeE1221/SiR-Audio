@@ -21,14 +21,15 @@ pub struct Latest {
     sha256: [u8; 32],
 }
 
+/// The newest release, wherever that is by now. Nothing in it comes from the network.
+pub fn newest_page() -> String {
+    format!("https://github.com/{REPOSITORY}/releases/latest")
+}
+
 impl Latest {
     /// Not taken from the file, so that it can't name anything else.
     fn installer(&self) -> String {
         format!("SiR-Audio-Setup-{}.exe", self.version)
-    }
-
-    pub fn page(&self) -> String {
-        format!("https://github.com/{REPOSITORY}/releases/tag/V{}_Release", self.version)
     }
 
     fn path(&self) -> String {
@@ -391,6 +392,7 @@ mod tests {
         let sum = hex(&Sha256::digest(b"app"));
         let good = read(&yml("0.7.0", "SiR-Audio-Setup-0.7.0.exe", 3, &sum)).unwrap();
         assert_eq!((good.version.as_str(), good.size), ("0.7.0", 3));
+        assert_eq!(newest_page(), "https://github.com/KaMiKaZeE1221/SiR-Audio/releases/latest");
         assert!(good.path().starts_with("/KaMiKaZeE1221/SiR-Audio/releases/download/V0.7.0_Release/"));
         assert!(read(&yml("0.7.0", "SiR-Audio-Setup-0.7.0.exe", 3, "")).is_none(), "no checksum");
         assert!(read(&yml("0.7.0", "SiR-Audio-Setup-0.7.0.exe", 3, &"é".repeat(32))).is_none());

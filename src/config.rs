@@ -250,7 +250,6 @@ pub type AppChoice = [Option<String>; 3];
 pub struct CardSettings {
     pub on: bool,
     pub mic: bool,
-    pub stream: bool,
     /// Those in Windows right now, to clean up after a crash.
     pub plugged: Vec<Plugged>,
     /// Windows' default devices from before ours were there, for as long as
@@ -280,7 +279,7 @@ impl CardSettings {
 
 impl Default for CardSettings {
     fn default() -> Self {
-        Self { on: true, mic: true, stream: true, plugged: Vec::new(), defaults: None, take_defaults: true, chosen: BTreeSet::new(), format: Format::default(), formats: Vec::new() }
+        Self { on: true, mic: true, plugged: Vec::new(), defaults: None, take_defaults: true, chosen: BTreeSet::new(), format: Format::default(), formats: Vec::new() }
     }
 }
 
@@ -466,7 +465,7 @@ impl Config {
         if !s.on {
             return Vec::new();
         }
-        let extra = [(s.mic, Key::Mic, "SiR Mic"), (s.stream, Key::Stream, "SiR Stream")];
+        let extra = [(s.mic, Key::Mic, "SiR Mic"), (true, Key::Stream, "SiR Stream")];
         let short = |n: &str| n.trim().chars().take(60).collect::<String>();
         let mut all: Vec<Wanted> = self.params.channels.iter().map(|c| (Key::Channel(c.id), format!("SiR {}", short(&c.name))))
             .chain(extra.into_iter().filter(|e| e.0).map(|e| (e.1, e.2.to_string())))
@@ -482,16 +481,6 @@ impl Config {
             all.push((Key::Voice(v.id), name, s.format_of(Key::Voice(v.id))));
         }
         all
-    }
-
-    /// Switches the device for the mic or the stream mix on or off. Channels
-    /// always have one: it is how sound gets into them.
-    pub fn want_card(&mut self, key: Key, on: bool) {
-        match key {
-            Key::Mic => self.cards.mic = on,
-            Key::Stream => self.cards.stream = on,
-            Key::Channel(_) | Key::Voice(_) | Key::Return(_) => {}
-        }
     }
 
     /// Apps play into our own devices. Without them the mixer falls back to
@@ -524,7 +513,7 @@ impl Config {
         }
         untouched!(
             devices, guessed, running, rules, catch_all, presets, hotkeys, show_volume, popup, check_updates, close_to_tray, minimize_to_tray,
-            start_minimized, cards.on, cards.mic, cards.stream, cards.take_defaults, cards.chosen, cards.format, cards.formats, logging, lost_keys, looks, dashboard, keep_voice,
+            start_minimized, cards.on, cards.mic, cards.take_defaults, cards.chosen, cards.format, cards.formats, logging, lost_keys, looks, dashboard, keep_voice,
         );
         *self = window;
     }
@@ -1026,16 +1015,25 @@ mod tests {
         assert!(c.device_problem(true).is_none());
     }
 
+    /// Up to 1.0.4 the stream mix had a switch of its own, that is gone now.
+    #[test]
+    fn a_stream_device_that_was_off_comes_back() {
+        let old = r#"{"cards":{"on":true,"mic":false,"stream":false,"take_defaults":false}}"#;
+        let c: Config = serde_json::from_str(old).unwrap();
+        let names: Vec<_> = c.wanted_cards().into_iter().map(|w| w.1).collect();
+        assert!(names.contains(&"SiR Stream".into()) && !names.contains(&"SiR Mic".into()), "{names:?}");
+        assert!(!c.cards.take_defaults);
+    }
+
     #[test]
     fn every_channel_gets_a_sound_device() {
         let mut c = Config::default();
         let names = |c: &Config| c.wanted_cards().into_iter().map(|w| w.1).collect::<Vec<_>>();
         assert_eq!(names(&c), ["SiR Game", "SiR Chat", "SiR Media", "SiR Aux", "SiR Mic", "SiR Stream"]);
-        c.want_card(Key::Stream, false);
         c.params.channel_mut(CHAT).unwrap().name = "Friends ".into();
         let id = c.params.add_channel().unwrap();
         c.params.channel_mut(id).unwrap().name = "Radio".into();
-        assert_eq!(names(&c), ["SiR Game", "SiR Friends", "SiR Media", "SiR Aux", "SiR Radio", "SiR Mic"]);
+        assert_eq!(names(&c), ["SiR Game", "SiR Friends", "SiR Media", "SiR Aux", "SiR Radio", "SiR Mic", "SiR Stream"]);
         c.cards.on = false;
         assert!(c.wanted_cards().is_empty());
     }
@@ -1181,11 +1179,18 @@ mod tests {
         assert_eq!(c.channel_for("spotify.exe"), Some(AUX));
     }
 
+    /// All that was in a file, but the switch of the stream device, gone since 1.0.5.
+    fn all_but_the_stream_switch(text: &str) -> Value {
+        let mut old: Value = serde_json::from_str(text).unwrap();
+        assert!(old["cards"].as_object_mut().unwrap().remove("stream").is_some());
+        old
+    }
+
     /// A file as 0.8.0 wrote it: all of it stays, and what is new is off.
     #[test]
     fn settings_from_0_8_0_lose_nothing() {
         let text = include_str!("../tests/config-0.8.0.json");
-        let old: Value = serde_json::from_str(text).unwrap();
+        let old = all_but_the_stream_switch(text);
         let (c, converted) = Config::read(text).unwrap();
         assert!(!converted);
         assert!(keeps(&serde_json::to_value(&c).unwrap(), &old));
@@ -1205,7 +1210,7 @@ mod tests {
     #[test]
     fn settings_from_0_9_0_lose_nothing() {
         let text = include_str!("../tests/config-0.9.0.json");
-        let old: Value = serde_json::from_str(text).unwrap();
+        let old = all_but_the_stream_switch(text);
         let (c, converted) = Config::read(text).unwrap();
         assert!(!converted && keeps(&serde_json::to_value(&c).unwrap(), &old));
         let key = |key| Hotkey { ctrl: false, alt: false, shift: false, key };
@@ -1219,7 +1224,7 @@ mod tests {
     #[test]
     fn settings_from_0_9_2_lose_nothing() {
         let text = include_str!("../tests/config-0.9.2.json");
-        let old: Value = serde_json::from_str(text).unwrap();
+        let old = all_but_the_stream_switch(text);
         let (c, converted) = Config::read(text).unwrap();
         assert!(!converted && keeps(&serde_json::to_value(&c).unwrap(), &old));
         assert!(c.params.voices.len() == 2 && c.hotkeys.len() == old["hotkeys"].as_array().unwrap().len());

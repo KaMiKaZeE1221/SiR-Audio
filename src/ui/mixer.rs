@@ -198,6 +198,7 @@ impl App {
         let out = ScrollArea::horizontal().id_salt("strips").auto_shrink(false).show(&mut inside, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(width * n, rect.height()), Sense::hover());
             let landing = self.drop_strip(ui, area, width, &all, c);
+            let mut edges = Vec::new();
             for (own, target) in all.iter().copied().enumerate() {
                 // While one is dragged, the others already make room for it.
                 let i = match landing {
@@ -220,13 +221,17 @@ impl App {
                     self.strip(ui, strip, c, status, target);
                 }
                 if strip.right() < rect.right() - 2.0 {
-                    ui.painter().vline(strip.right(), Rangef::new(strip.top() + 1.0, strip.bottom() - 1.0), Stroke::new(1.0, pal().line));
+                    edges.push(strip.right());
                 }
                 if dragging::<DraggedStrip>(ui) {
                     place(ui, strip.shrink2(vec2(3.0, 4.0)), rd(10.0), pal().accent, landing.is_some_and(|(from, _)| from == own));
                 } else if dragging::<DraggedApp>(ui) && !matches!(target, Target::Channel(_)) {
                     no_place(ui, strip, corners, if fixed { pal().fixed } else { pal().panel });
                 }
+            }
+            // Last, or the background of the mic and Master would cover the line before them.
+            for x in edges {
+                ui.painter().vline(x, area.y_range().shrink(1.0), Stroke::new(1.0, pal().line));
             }
         });
         // A shadow where more strips are hidden.
@@ -395,7 +400,7 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add(Label::new(RichText::new("SiR Mic is turned off, so no app can choose it.").size(12.5).color(pal().warn)).wrap());
                     if button(ui, icons::POWER, "Turn it on", Look::Plain).clicked() {
-                        c.want_card(CardKey::Mic, true);
+                        c.cards.mic = true;
                     }
                 });
             }

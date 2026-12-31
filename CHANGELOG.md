@@ -1,8 +1,15 @@
 # Changelog
 
-## [Unreleased]
+## [1.0.5] - 2026-12-31
+
+### Added
+- A button in Settings > General opens the latest release on GitHub in your browser. It is always there, next to "Look now", and replaces "What's new".
+
+### Changed
+- Settings > Devices: the switches at the end of the Mic and Stream mix rows are gone, so all the quality boxes line up. SiR Mic can still be turned off on the Mic page. SiR Stream had no other switch and is now always there while SiR Audio's own sound devices are on. If you had turned it off, it comes back.
 
 ### Fixed
+- Mixer: the line between the mic and the channel before it was missing, and so was the one before Master when it wasn't the first. Now there is a line between all of them, in any order.
 - Dashboard: Basic fits the screen of a phone as soon as the page opens. Until now its rows were a little too high at first, so ChatMix was cut off until you switched to Advanced and back.
 
 ## [1.0.4] - 2026-12-30
